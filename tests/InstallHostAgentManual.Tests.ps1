@@ -112,7 +112,8 @@ Describe 'Manual HostAgent installation service and path guards' {
         Mock Read-Host { throw 'Unexpected password prompt.' }
         $password = $null
         if ($AccountName -eq '<domain>\<account>') {
-            $password = ConvertTo-SecureString 'fixture-only' -AsPlainText -Force
+            $password = New-Object System.Security.SecureString
+            foreach ($character in 'fixture-only'.ToCharArray()) { $password.AppendChar($character) }
         }
 
         Install-OrUpdateService -Name 'OMP.HostAgent.1.2.3' -ExecutablePath 'HostAgent.exe' `
