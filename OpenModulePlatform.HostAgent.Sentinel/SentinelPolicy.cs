@@ -20,11 +20,60 @@ namespace OpenModulePlatform.HostAgent.Sentinel
         public Observation(int eventId, string message) { EventId = eventId; Message = message; }
     }
 
+    internal enum StartRecoveryAction
+    {
+        Monitor,
+        Attempt = 110,
+        Recovered = 111
+    }
+
     internal static class SentinelPolicy
     {
         private static readonly Regex AgentName = new Regex(@"\AOMP\.HostAgent\.\d+\.\d+\.\d+\z",
             RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
         public static bool IsAgent(string name) => name != null && AgentName.IsMatch(name);
+
+        public static bool IsStopped(AgentSnapshot agent)
+            => agent != null && agent.Status == "Stopped" && !agent.ProcessAlive;
+
+        public static StartRecoveryAction EvaluateStartRecovery(AgentSnapshot agent, bool failedStart,
+            int attemptsUsed, bool awaitingRecovery, SentinelSettings settings)
+        {
+            if (!settings.StartHostAgentAfterFailedStart || agent == null) return StartRecoveryAction.Monitor;
+            if (awaitingRecovery && agent.Status == "Running" && agent.ProcessAlive) return StartRecoveryAction.Recovered;
+            if (failedStart && IsStopped(agent) && attemptsUsed < settings.StartAttempts) return StartRecoveryAction.Attempt;
+            return StartRecoveryAction.Monitor;
+        }
+
+        public static bool HasFailedStart(string serviceName, string displayName,
+            IEnumerable<(int EventId, string[] Insertions)> newestFirst)
+        {
+            foreach (var record in newestFirst)
+            {
+                // SCM uses insertion strings, often the display name. In 7009 the first
+                // insertion is the timeout. Compare the service field exactly, without
+                // matching localized message text or confusing different versions.
+                var nameIndex = record.EventId == 7009 ? 1 : 0;
+                if (record.Insertions.Length <= nameIndex) continue;
+                var name = record.Insertions[nameIndex];
+                if (!string.Equals(serviceName, name, StringComparison.OrdinalIgnoreCase)
+                    && (string.IsNullOrEmpty(displayName) || !string.Equals(displayName, name, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+
+                switch (record.EventId)
+                {
+                    case 7000:
+                    case 7009:
+                    case 7038:
+                    case 7041:
+                        return true;
+                    case 7036:
+                        // A newer state transition (including Running or Stopped) supersedes the failure.
+                        return false;
+                }
+            }
+            return false;
+        }
 
         public static Observation Evaluate(IEnumerable<AgentSnapshot> services)
         {

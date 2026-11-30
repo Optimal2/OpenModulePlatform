@@ -1,12 +1,17 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Configuration;
 using System.Data;
 using System.Data.SqlClient;
 using System.Diagnostics;
+using System.Diagnostics.Eventing.Reader;
+using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Management;
 using System.Runtime.InteropServices;
+using System.Security;
 using System.ServiceProcess;
 using System.Threading;
 
@@ -53,12 +58,68 @@ namespace OpenModulePlatform.HostAgent.Sentinel
                 var connectionString = ValidateConnection(settings);
                 var state = new SentinelState(File.Exists(stateFile), DateTime.UtcNow,
                     settings.StartupGraceSeconds, settings.FaultConfirmations);
+                var recheckDelay = TimeSpan.FromSeconds(settings.FaultRecheckSeconds);
+                var startGrace = TimeSpan.FromSeconds(Math.Max(settings.StartupGraceSeconds, settings.FaultRecheckSeconds));
+                DateTime? bootUtc = null;
+                StartAttemptLedger attempts = null;
+                string attemptedAgent = null;
+                bool recheckStart;
                 do
                 {
-                    var observation = ReadAgent();
+                    recheckStart = false;
+                    var snapshots = ReadAgent();
+                    var agent = snapshots.Count == 1 ? snapshots[0] : null;
+                    if (settings.StartHostAgentAfterFailedStart && agent != null)
+                    {
+                        if (!string.Equals(attemptedAgent, agent.Name, StringComparison.OrdinalIgnoreCase)) attemptedAgent = null;
+                        if (SentinelPolicy.EvaluateStartRecovery(agent, false, 0, attemptedAgent != null, settings)
+                            == StartRecoveryAction.Recovered)
+                        {
+                            WriteEvent((int)StartRecoveryAction.Recovered, "HostAgent " + agent.Name + " is running after a start attempt.");
+                            attemptedAgent = null;
+                        }
+                        if (attemptedAgent != null && agent.Status == "StartPending"
+                            && DateTime.UtcNow - attempts.Get(agent.Name).LastUtc < startGrace)
+                        {
+                            recheckStart = true;
+                            continue;
+                        }
+                        if (SentinelPolicy.IsStopped(agent))
+                        {
+                            bootUtc = bootUtc ?? ReadBootTime();
+                            if (bootUtc.HasValue && ReadFailedStartEvidence(agent.Name, bootUtc.Value))
+                            {
+                                if (attempts == null)
+                                    attempts = new StartAttemptLedger(Path.ChangeExtension(stateFile, "start-attempts.state"), bootUtc.Value);
+                                var prior = attempts.Get(agent.Name);
+                                if (SentinelPolicy.EvaluateStartRecovery(agent, true, prior.Count, false, settings)
+                                    == StartRecoveryAction.Attempt)
+                                {
+                                    recheckStart = true;
+                                    if (DateTime.UtcNow - prior.LastUtc < recheckDelay) continue;
+                                    var outcome = RequestStart(agent.Name, () => attempts.Reserve(agent.Name, DateTime.UtcNow));
+                                    if (outcome != null)
+                                    {
+                                        attemptedAgent = agent.Name;
+                                        WriteEvent((int)StartRecoveryAction.Attempt, "Start attempt " + (prior.Count + 1)
+                                            + "/" + settings.StartAttempts + " for HostAgent " + agent.Name + ". " + outcome);
+                                        continue;
+                                    }
+                                    snapshots = ReadAgent();
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        attemptedAgent = null;
+                    }
+
+                    var observation = SentinelPolicy.Evaluate(snapshots);
                     if (observation.EventId == 0 && settings.DatabaseEnabled)
                         observation = ReadDatabase(connectionString, settings.EffectiveHostKey, settings.HeartbeatStaleMinutes) ?? observation;
                     var events = state.Apply(observation, DateTime.UtcNow, settings.OkHeartbeatMinutes);
+                    if (state.ReportedEventId == 100) attemptedAgent = null;
                     var stop = SentinelState.ShouldStop(state.ReportedEventId, settings.StopSelfWhenHostAgentDown);
                     if (state.Faulted && !File.Exists(stateFile)) File.WriteAllText(stateFile, state.ReportedEventId.ToString());
                     foreach (var eventId in events)
@@ -75,8 +136,8 @@ namespace OpenModulePlatform.HostAgent.Sentinel
                         Stop();
                         return;
                     }
-                } while (!stopping.WaitOne(TimeSpan.FromSeconds(
-                    state.Pending ? settings.FaultRecheckSeconds : settings.PollIntervalSeconds)));
+                } while (!stopping.WaitOne(state.Pending || recheckStart ? recheckDelay
+                    : TimeSpan.FromSeconds(settings.PollIntervalSeconds)));
             }
             catch (Exception ex)
             {
@@ -89,9 +150,9 @@ namespace OpenModulePlatform.HostAgent.Sentinel
             }
         }
 
-        private static Observation ReadAgent()
+        private static List<AgentSnapshot> ReadAgent()
         {
-            var snapshots = new System.Collections.Generic.List<AgentSnapshot>();
+            var snapshots = new List<AgentSnapshot>();
             foreach (var service in ServiceController.GetServices())
             {
                 using (service)
@@ -103,23 +164,7 @@ namespace OpenModulePlatform.HostAgent.Sentinel
                     {
                         snapshot.Status = service.Status.ToString();
                         if (service.Status != ServiceControllerStatus.Running) continue;
-                        using (var query = new ManagementObjectSearcher("SELECT ProcessId FROM Win32_Service WHERE Name='"
-                            + service.ServiceName + "'"))
-                        {
-                            query.Options.Timeout = TimeSpan.FromSeconds(5);
-                            using (var results = query.Get())
-                            foreach (ManagementObject row in results)
-                            using (row)
-                            {
-                                var processId = Convert.ToInt32(row["ProcessId"]);
-                                if (processId <= 0) continue;
-                                using (var process = Process.GetProcessById(processId))
-                                {
-                                    snapshot.StartedUtc = process.StartTime.ToUniversalTime();
-                                    snapshot.ProcessAlive = !process.HasExited;
-                                }
-                            }
-                        }
+                        ReadAgentProcess(snapshot);
                         service.Refresh();
                         snapshot.Status = service.Status.ToString();
                     }
@@ -128,7 +173,116 @@ namespace OpenModulePlatform.HostAgent.Sentinel
                     catch (Win32Exception) { snapshot.ProcessAlive = false; }
                 }
             }
-            return SentinelPolicy.Evaluate(snapshots);
+            return snapshots;
+        }
+
+        private static void ReadAgentProcess(AgentSnapshot snapshot)
+        {
+            using (var query = new ManagementObjectSearcher("SELECT ProcessId FROM Win32_Service WHERE Name='"
+                + snapshot.Name + "'"))
+            {
+                query.Options.Timeout = TimeSpan.FromSeconds(5);
+                using (var results = query.Get())
+                foreach (ManagementObject row in results)
+                using (row)
+                {
+                    var processId = Convert.ToInt32(row["ProcessId"]);
+                    if (processId <= 0) continue;
+                    using (var process = Process.GetProcessById(processId))
+                    {
+                        snapshot.StartedUtc = process.StartTime.ToUniversalTime();
+                        snapshot.ProcessAlive = !process.HasExited;
+                    }
+                }
+            }
+        }
+
+        private static DateTime? ReadBootTime()
+        {
+            try
+            {
+                using (var query = new ManagementObjectSearcher("SELECT LastBootUpTime FROM Win32_OperatingSystem"))
+                {
+                    query.Options.Timeout = TimeSpan.FromSeconds(5);
+                    using (var results = query.Get())
+                    foreach (ManagementObject row in results)
+                    using (row)
+                        return ManagementDateTimeConverter.ToDateTime((string)row["LastBootUpTime"]).ToUniversalTime();
+                }
+            }
+            catch (Exception ex) when (ex is ManagementException || ex is COMException
+                || ex is UnauthorizedAccessException || ex is ArgumentException) { }
+            return null;
+        }
+
+        private static bool ReadFailedStartEvidence(string serviceName, DateTime bootUtc)
+        {
+            try
+            {
+                using (var service = new ServiceController(serviceName))
+                    return SentinelPolicy.HasFailedStart(serviceName, service.DisplayName, ReadScmRecords(bootUtc));
+            }
+            catch (Exception ex) when (ex is EventLogException || ex is UnauthorizedAccessException
+                || ex is SecurityException || ex is InvalidOperationException || ex is Win32Exception)
+            {
+                // Without positive, readable SCM evidence, use the normal alarm path.
+                return false;
+            }
+        }
+
+        private static IEnumerable<(int EventId, string[] Insertions)> ReadScmRecords(DateTime bootUtc)
+        {
+            var query = new EventLogQuery("System", PathType.LogName,
+                "*[System[Provider[@Name='Service Control Manager'] and "
+                + "(EventID=7000 or EventID=7009 or EventID=7036 or EventID=7038 or EventID=7041) and "
+                + "TimeCreated[@SystemTime >= '" + bootUtc.ToString("O", CultureInfo.InvariantCulture) + "']]]")
+            {
+                ReverseDirection = true
+            };
+            using (var reader = new EventLogReader(query))
+            {
+                EventRecord record;
+                while ((record = reader.ReadEvent()) != null)
+                using (record)
+                    yield return (record.Id, record.Properties.Select(property => property.Value as string).ToArray());
+            }
+        }
+
+        private string RequestStart(string serviceName, Action reserveAttempt)
+        {
+            using (var service = new ServiceController(serviceName))
+            {
+                // Recheck immediately before the request in case SCM or an operator has
+                // already restarted HostAgent. A failed check never authorizes a start.
+                try
+                {
+                    if (service.Status != ServiceControllerStatus.Stopped) return null;
+                    var snapshot = new AgentSnapshot { Name = serviceName };
+                    ReadAgentProcess(snapshot);
+                    service.Refresh();
+                    if (snapshot.ProcessAlive || service.Status != ServiceControllerStatus.Stopped) return null;
+                }
+                catch (Exception ex) when (ex is InvalidOperationException || ex is Win32Exception || ex is ArgumentException
+                    || ex is ManagementException || ex is COMException || ex is UnauthorizedAccessException) { return null; }
+                if (stopping.WaitOne(0)) return null;
+
+                reserveAttempt();
+                try
+                {
+                    service.Start();
+                    return "SCM accepted the start request.";
+                }
+                catch (InvalidOperationException ex)
+                {
+                    var error = ex.InnerException as Win32Exception;
+                    return error == null ? "SCM start request failed."
+                        : "SCM start request failed with Win32 error " + error.NativeErrorCode + ".";
+                }
+                catch (Win32Exception ex)
+                {
+                    return "SCM start request failed with Win32 error " + ex.NativeErrorCode + ".";
+                }
+            }
         }
 
         private static string ValidateConnection(SentinelSettings settings)
@@ -175,7 +329,8 @@ namespace OpenModulePlatform.HostAgent.Sentinel
             using (var handle = RegisterEventSource(null, Identity))
             {
                 if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
-                var type = eventId >= 100 ? EventLogEntryType.Error : EventLogEntryType.Information;
+                var type = eventId >= 100 && eventId != (int)StartRecoveryAction.Attempt && eventId != (int)StartRecoveryAction.Recovered
+                    ? EventLogEntryType.Error : EventLogEntryType.Information;
                 if (!ReportEvent(handle, (ushort)type, 0, (uint)eventId, IntPtr.Zero, 1, 0,
                     new[] { message }, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
             }

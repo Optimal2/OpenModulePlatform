@@ -22,6 +22,8 @@ namespace OpenModulePlatform.HostAgent.Sentinel
         // taken FaultRecheckSeconds apart. Faults already reported are repeated at once.
         public int FaultConfirmations { get; private set; }
         public int FaultRecheckSeconds { get; private set; }
+        public bool StartHostAgentAfterFailedStart { get; private set; }
+        public int StartAttempts { get; private set; }
 
         public static SentinelSettings Read(NameValueCollection values)
         {
@@ -36,7 +38,9 @@ namespace OpenModulePlatform.HostAgent.Sentinel
                 HostKey = (values["HostKey"] ?? "").Trim(),
                 StartupGraceSeconds = Number(values, "StartupGraceSeconds", 120, 0, 3600),
                 FaultConfirmations = Number(values, "FaultConfirmations", 2, 1, 10),
-                FaultRecheckSeconds = Number(values, "FaultRecheckSeconds", 10, 1, 3600)
+                FaultRecheckSeconds = Number(values, "FaultRecheckSeconds", 10, 1, 3600),
+                StartHostAgentAfterFailedStart = Boolean(values, "StartHostAgentAfterFailedStart", true),
+                StartAttempts = Number(values, "StartAttempts", 3, 1, int.MaxValue)
             };
         }
 
