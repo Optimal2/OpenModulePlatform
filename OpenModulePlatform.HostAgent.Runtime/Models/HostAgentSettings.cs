@@ -164,6 +164,8 @@ public sealed class HostAgentSettings
 
     public bool DeployServiceApps { get; set; }
 
+    public bool UseDelayedAutoStartForCustomAccounts { get; set; } = true;
+
     public string ServicesRoot { get; set; } = string.Empty;
 
     public string ServiceAppUserName { get; set; } = string.Empty;

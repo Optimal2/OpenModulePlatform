@@ -193,6 +193,8 @@ public sealed class HostAgentInstallOptions
 
     public string ServiceAccountName { get; set; } = string.Empty;
 
+    public bool UseDelayedAutoStartForCustomAccounts { get; set; } = true;
+
     public string ServiceAccountPassword { get; set; } = string.Empty;
 
     public string ServiceAccountCredentialKey { get; set; } = string.Empty;

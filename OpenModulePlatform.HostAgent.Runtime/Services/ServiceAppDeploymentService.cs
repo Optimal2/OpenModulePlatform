@@ -663,7 +663,7 @@ public sealed class ServiceAppDeploymentService
                 AppliedOverlayFileReconciler.ResolveInventoryForWrite(targetPath, desiredOverlayInventoryFiles, overlayRemovalPlan));
             overlayRemovalWarning = CombineWarnings(overlayRemovalWarning, inventoryWriteWarning);
 
-            EnsureWindowsService(deployment, serviceName, targetExecutablePath);
+            EnsureWindowsService(settings, deployment, serviceName, targetExecutablePath);
 
             var postDeployIdentityCheck = EnsureServiceIdentity(
                 settings,
@@ -786,7 +786,7 @@ public sealed class ServiceAppDeploymentService
         Func<AppDeploymentResult, AppDeploymentResult> finalize,
         CancellationToken cancellationToken)
     {
-        EnsureWindowsService(deployment, serviceName, targetExecutablePath);
+        EnsureWindowsService(settings, deployment, serviceName, targetExecutablePath);
 
         var enteredDeployment = leaseAlreadyEntered;
 
@@ -1407,6 +1407,7 @@ public sealed class ServiceAppDeploymentService
     }
 
     private void EnsureWindowsService(
+        HostAgentSettings settings,
         ServiceAppDeploymentDescriptor deployment,
         string serviceName,
         string executablePath)
@@ -1421,7 +1422,8 @@ public sealed class ServiceAppDeploymentService
             ? $"OMP service app instance {deployment.AppInstanceKey}."
             : deployment.Description.Trim();
 
-        _serviceControl.EnsureServiceConfigured(serviceName, executablePath, displayName, description);
+        _serviceControl.EnsureServiceConfigured(
+            serviceName, executablePath, displayName, description, settings.UseDelayedAutoStartForCustomAccounts);
     }
 
     private static string ResolveServiceDisplayName(ServiceAppDeploymentDescriptor deployment, string serviceName)
@@ -1804,7 +1806,8 @@ public sealed class ServiceAppDeploymentService
         var serviceStartPassword = RequiresPassword(desiredIdentity.UserName)
             ? desiredIdentity.Password
             : null;
-        _serviceControl.ChangeServiceStartAccount(serviceName, serviceStartName, serviceStartPassword);
+        _serviceControl.ChangeServiceStartAccount(
+            serviceName, serviceStartName, serviceStartPassword, settings.UseDelayedAutoStartForCustomAccounts);
 
         if (wasRunning)
         {

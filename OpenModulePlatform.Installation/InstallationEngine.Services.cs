@@ -272,7 +272,12 @@ public static partial class InstallationEngine
         string serviceAccountPassword)
     {
         InstallOutput.Info($"> Configure service {serviceIdentity.ServiceName}");
-        var arguments = CreateServiceArguments("config", hostAgent, serviceIdentity, executablePath, serviceAccountPassword);
+        var existingAccountName = hostAgent.UseDelayedAutoStartForCustomAccounts
+            && string.IsNullOrWhiteSpace(hostAgent.ServiceAccountName)
+            ? WindowsServiceControl.Instance.GetServiceStartName(serviceIdentity.ServiceName)
+            : null;
+        var arguments = CreateServiceArguments(
+            "config", hostAgent, serviceIdentity, executablePath, serviceAccountPassword, existingAccountName);
         RunProcess(GetScPath(), arguments);
         SetServiceDescription(hostAgent, serviceIdentity.ServiceName);
     }
@@ -282,8 +287,12 @@ public static partial class InstallationEngine
         HostAgentInstallOptions hostAgent,
         HostAgentBootstrapServiceIdentity serviceIdentity,
         string executablePath,
-        string serviceAccountPassword)
+        string serviceAccountPassword,
+        string? existingAccountName = null)
     {
+        var accountName = string.IsNullOrWhiteSpace(hostAgent.ServiceAccountName)
+            ? existingAccountName
+            : hostAgent.ServiceAccountName;
         var arguments = new List<string>
         {
             verb,
@@ -291,7 +300,7 @@ public static partial class InstallationEngine
             "binPath=",
             CreateHostAgentServiceBinaryPath(executablePath, serviceIdentity.ServiceName),
             "start=",
-            "auto",
+            ServiceStartModePolicy.Resolve("auto", accountName, hostAgent.UseDelayedAutoStartForCustomAccounts),
             "DisplayName=",
             serviceIdentity.DisplayName
         };

@@ -85,20 +85,23 @@ public sealed class WindowsServiceControl : IWindowsServiceControl
         string executablePath,
         string displayName,
         string description)
+        => EnsureServiceConfigured(serviceName, executablePath, displayName, description, useDelayedAutoStartForCustomAccounts: true);
+
+    public void EnsureServiceConfigured(
+        string serviceName,
+        string executablePath,
+        string displayName,
+        string description,
+        bool useDelayedAutoStartForCustomAccounts)
     {
         var binaryPath = Quote(executablePath);
 
         if (GetServiceState(serviceName) is null)
         {
-            RunScChecked(
-                "create",
-                serviceName,
-                "binPath=",
-                binaryPath,
-                "start=",
-                "auto",
-                "DisplayName=",
-                displayName);
+            // The new service starts out as LocalSystem. Credential automation
+            // applies the approved account and its start mode before starting it.
+            RunScChecked(CreateServiceArguments(
+                "create", serviceName, binaryPath, displayName, null, useDelayedAutoStartForCustomAccounts));
             RunScChecked("description", serviceName, description);
             return;
         }
@@ -109,36 +112,51 @@ public sealed class WindowsServiceControl : IWindowsServiceControl
         // even when nothing changed (R5-D4). If the current sc qc output already
         // matches, skip both. Any parse uncertainty falls through to reconfigure,
         // so the worst case is exactly the old behavior.
-        if (ServiceConfigMatches(serviceName, binaryPath, displayName))
+        var result = RunSc("qc", serviceName);
+        var matches = ServiceConfigMatches(result.Output, binaryPath, displayName,
+            useDelayedAutoStartForCustomAccounts, out var accountName);
+        if (result.ExitCode == 0 && matches)
         {
             return;
         }
 
-        RunScChecked(
-            "config",
-            serviceName,
-            "binPath=",
-            binaryPath,
-            "start=",
-            "auto",
-            "DisplayName=",
-            displayName);
+        RunScChecked(CreateServiceArguments(
+            "config", serviceName, binaryPath, displayName, accountName, useDelayedAutoStartForCustomAccounts));
 
         RunScChecked("description", serviceName, description);
     }
 
-    private static bool ServiceConfigMatches(string serviceName, string quotedBinaryPath, string displayName)
-    {
-        var result = RunSc("qc", serviceName);
-        if (result.ExitCode != 0)
-        {
-            return false;
-        }
+    internal static string[] CreateServiceArguments(
+        string verb,
+        string serviceName,
+        string quotedBinaryPath,
+        string displayName,
+        string? accountName,
+        bool useDelayedAutoStartForCustomAccounts)
+        =>
+        [
+            verb,
+            serviceName,
+            "binPath=",
+            quotedBinaryPath,
+            "start=",
+            ServiceStartModePolicy.Resolve("auto", accountName, useDelayedAutoStartForCustomAccounts),
+            "DisplayName=",
+            displayName
+        ];
 
+    internal static bool ServiceConfigMatches(
+        string output,
+        string quotedBinaryPath,
+        string displayName,
+        bool useDelayedAutoStartForCustomAccounts,
+        out string? accountName)
+    {
+        accountName = null;
         string? binPath = null;
         string? startType = null;
         string? display = null;
-        foreach (var line in result.Output.Split('\n'))
+        foreach (var line in output.Split('\n'))
         {
             var separatorIndex = line.IndexOf(':');
             if (separatorIndex < 0)
@@ -160,12 +178,19 @@ public sealed class WindowsServiceControl : IWindowsServiceControl
             {
                 display = value;
             }
+            else if (key.Equals("SERVICE_START_NAME", StringComparison.OrdinalIgnoreCase))
+            {
+                accountName = value;
+            }
         }
 
+        var startMode = ServiceStartModePolicy.Resolve("auto", accountName, useDelayedAutoStartForCustomAccounts);
         return binPath is not null
             && string.Equals(binPath, quotedBinaryPath, StringComparison.OrdinalIgnoreCase)
             && startType is not null
             && startType.Contains("AUTO_START", StringComparison.OrdinalIgnoreCase)
+            && (!useDelayedAutoStartForCustomAccounts
+                || startType.Contains("(DELAYED)", StringComparison.OrdinalIgnoreCase) == (startMode == "delayed-auto"))
             && string.Equals(display, displayName, StringComparison.Ordinal);
     }
 
@@ -229,6 +254,28 @@ public sealed class WindowsServiceControl : IWindowsServiceControl
                 $"Win32_Service.Change failed with return value {returnValue} for Windows service '{serviceName}'.");
         }
     }
+
+    [SupportedOSPlatform("windows")]
+    public void ChangeServiceStartAccount(
+        string serviceName,
+        string startName,
+        string? startPassword,
+        bool useDelayedAutoStartForCustomAccounts)
+    {
+        ChangeServiceStartAccount(serviceName, startName, startPassword);
+
+        var arguments = CreateAccountChangeStartModeArguments(serviceName, startName, useDelayedAutoStartForCustomAccounts);
+        if (arguments is not null)
+        {
+            RunScChecked(arguments);
+        }
+    }
+
+    internal static string[]? CreateAccountChangeStartModeArguments(
+        string serviceName, string startName, bool useDelayedAutoStartForCustomAccounts)
+        => useDelayedAutoStartForCustomAccounts
+            ? ["config", serviceName, "start=", ServiceStartModePolicy.Resolve("auto", startName, useDelayedAutoStartForCustomAccounts)]
+            : null;
 
     [SupportedOSPlatform("windows")]
     private static ManagementObject GetWindowsServiceManagementObject(string serviceName)

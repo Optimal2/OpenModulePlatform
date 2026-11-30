@@ -234,6 +234,14 @@ public static partial class InstallationEngine
         }
 
         hostAgentSettings["DeployServiceApps"] = hostAgent.DeployServiceApps;
+        const string delayedStartSetting = nameof(HostAgentInstallOptions.UseDelayedAutoStartForCustomAccounts);
+        foreach (var key in hostAgentSettings.Select(property => property.Key)
+                     .Where(key => key.Equals(delayedStartSetting, StringComparison.OrdinalIgnoreCase)).ToArray())
+        {
+            hostAgentSettings.Remove(key);
+        }
+
+        hostAgentSettings[delayedStartSetting] = hostAgent.UseDelayedAutoStartForCustomAccounts;
         hostAgentSettings["ServicesRoot"] = hostAgent.ServicesRoot;
         hostAgentSettings["ServiceAppUserName"] = string.IsNullOrWhiteSpace(hostAgent.ServiceAppUserName)
             ? hostAgent.ServiceAccountName

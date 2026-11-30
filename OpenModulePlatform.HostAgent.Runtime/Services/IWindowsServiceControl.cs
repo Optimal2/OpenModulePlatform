@@ -29,6 +29,14 @@ public interface IWindowsServiceControl
         string displayName,
         string description);
 
+    void EnsureServiceConfigured(
+        string serviceName,
+        string executablePath,
+        string displayName,
+        string description,
+        bool useDelayedAutoStartForCustomAccounts)
+        => EnsureServiceConfigured(serviceName, executablePath, displayName, description);
+
     /// <summary>
     /// Stops the service if it is running and deletes it via sc.exe.
     /// Does nothing if the service is already absent.
@@ -46,4 +54,11 @@ public interface IWindowsServiceControl
     /// restarts the service around the change when it is running.
     /// </summary>
     void ChangeServiceStartAccount(string serviceName, string startName, string? startPassword);
+
+    void ChangeServiceStartAccount(
+        string serviceName,
+        string startName,
+        string? startPassword,
+        bool useDelayedAutoStartForCustomAccounts)
+        => ChangeServiceStartAccount(serviceName, startName, startPassword);
 }

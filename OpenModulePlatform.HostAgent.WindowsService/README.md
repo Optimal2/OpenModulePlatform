@@ -39,6 +39,20 @@ Expected first use:
    service runtime folder and creates or updates the Windows service.
 7. Worker Manager can be configured to resolve app-instance artifacts from `omp.HostArtifactStates`.
 
+## Windows Service Startup
+
+By default, the installer and HostAgent configure automatic services running
+under custom accounts for delayed automatic start. This gives Windows more
+time to reach a domain controller before a domain service account signs in at
+boot. Services using LocalSystem, LocalService, NetworkService, or an
+`NT SERVICE\<name>` virtual account retain automatic start.
+
+Set `HostAgent:UseDelayedAutoStartForCustomAccounts` to `false` in the
+HostAgent configuration to use the previous startup behavior for self-upgrades
+and service-app deployment, including WorkerManager. The same setting in the
+`HostAgent` section of `bootstrap.json` controls the installer and is written
+to the installed HostAgent configuration.
+
 ## Credential Store
 
 HostAgent supports a credential-store configuration section for identities used

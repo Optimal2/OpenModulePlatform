@@ -121,7 +121,8 @@ public sealed class HostAgentSelfUpgradeService
             executablePath,
             CreateTakeoverArguments(serviceName, _process.ServiceName),
             resolvedSelfUpgradeSettings,
-            desired.Version);
+            desired.Version,
+            settings.UseDelayedAutoStartForCustomAccounts);
 
         if (settings.SelfUpgrade.StartPreparedService)
         {
@@ -222,6 +223,9 @@ public sealed class HostAgentSelfUpgradeService
             throw;
         }
 
+        var serviceAccountName = settings.UseDelayedAutoStartForCustomAccounts
+            ? WindowsServiceControl.Instance.GetServiceStartName(_process.ServiceName)
+            : null;
         var previousExecutablePath = WindowsServiceQuery.TryGetServiceExecutablePath(previousServiceName);
 
         await _repository.RequestHostAgentQuiesceAsync(
@@ -241,7 +245,14 @@ public sealed class HostAgentSelfUpgradeService
         TryDeletePreviousInstallDirectory(previousServiceName, previousExecutablePath, settings, cancellationToken);
 
         var executablePath = FindHostAgentExecutable(AppContext.BaseDirectory);
-        ConfigureService(_process.ServiceName, executablePath, CreateNormalArguments(_process.ServiceName), version: _process.Version);
+        RunScChecked(CreateServiceArguments(
+            "config",
+            _process.ServiceName,
+            executablePath,
+            CreateNormalArguments(_process.ServiceName),
+            _process.Version,
+            serviceAccountName,
+            settings.UseDelayedAutoStartForCustomAccounts));
         WriteNormalSettings(AppContext.BaseDirectory, _process.ServiceName);
         _process.MarkNormal();
         var currentDesired = await _repository.GetDesiredHostAgentUpgradeAsync(hostKey, cancellationToken);
@@ -584,7 +595,7 @@ public sealed class HostAgentSelfUpgradeService
         string serviceName)
     {
         var targetSettingsPath = Path.Join(installPath, "appsettings.Production.json");
-        var json = LoadCurrentSettingsJson() ?? new JsonObject();
+        var json = LoadCurrentSettingsJson() ?? new JsonObject(SettingsJsonNodeOptions);
         var hostAgent = GetOrCreateObject(json, "HostAgent");
         hostAgent["ServiceName"] = serviceName;
         hostAgent["Version"] = desired.Version;
@@ -592,6 +603,7 @@ public sealed class HostAgentSelfUpgradeService
         hostAgent["TakeoverFromServiceName"] = _process.ServiceName;
         hostAgent["HostKey"] = settings.HostKey;
         hostAgent["HostName"] = settings.HostName;
+        hostAgent[nameof(HostAgentSettings.UseDelayedAutoStartForCustomAccounts)] = settings.UseDelayedAutoStartForCustomAccounts;
         hostAgent.Remove("IisAppPoolPassword");
         ScrubPlainTextIisOverridePasswords(hostAgent);
 
@@ -721,7 +733,7 @@ public sealed class HostAgentSelfUpgradeService
             return;
         }
 
-        var node = JsonNode.Parse(File.ReadAllText(targetSettingsPath), documentOptions: LenientSettingsJsonOptions);
+        var node = JsonNode.Parse(File.ReadAllText(targetSettingsPath), SettingsJsonNodeOptions, LenientSettingsJsonOptions);
         if (node is not JsonObject json)
         {
             return;
@@ -750,19 +762,31 @@ public sealed class HostAgentSelfUpgradeService
         AllowTrailingCommas = true,
     };
 
+    // The configuration provider also compares keys case-insensitively. Apply
+    // the same rule when merging packaged defaults with installer-written overrides.
+    private static readonly JsonNodeOptions SettingsJsonNodeOptions = new() { PropertyNameCaseInsensitive = true };
+
     private static JsonObject? LoadCurrentSettingsJson()
     {
         JsonObject? merged = null;
         foreach (var path in new[] { "appsettings.json", "appsettings.Production.json" }
                      .Select(fileName => Path.Join(AppContext.BaseDirectory, fileName)))
         {
-            if (!File.Exists(path) || JsonNode.Parse(File.ReadAllText(path), documentOptions: LenientSettingsJsonOptions) is not JsonObject json)
+            if (File.Exists(path))
             {
-                continue;
+                merged = MergeSettingsJson(merged, File.ReadAllText(path));
             }
+        }
 
-            merged ??= [];
-            MergeJsonObject(merged, json);
+        return merged;
+    }
+
+    internal static JsonObject? MergeSettingsJson(JsonObject? merged, string json)
+    {
+        if (JsonNode.Parse(json, SettingsJsonNodeOptions, LenientSettingsJsonOptions) is JsonObject source)
+        {
+            merged ??= new JsonObject(SettingsJsonNodeOptions);
+            MergeJsonObject(merged, source);
         }
 
         return merged;
@@ -919,24 +943,24 @@ public sealed class HostAgentSelfUpgradeService
         string executablePath,
         IReadOnlyList<string> arguments,
         HostAgentUpgradeSettings upgradeSettings,
-        string version)
+        string version,
+        bool useDelayedAutoStartForCustomAccounts)
     {
-        if (WindowsServiceQuery.GetServiceState(serviceName) is null)
+        var serviceExists = WindowsServiceQuery.GetServiceState(serviceName) is not null;
+        var accountName = upgradeSettings.ServiceAccountName;
+        if (useDelayedAutoStartForCustomAccounts && serviceExists && string.IsNullOrWhiteSpace(accountName))
         {
-            RunScChecked(
-                "create",
-                serviceName,
-                "binPath=",
-                CreateBinaryPath(executablePath, arguments),
-                "start=",
-                "auto",
-                "DisplayName=",
-                ResolveServiceDisplayName(serviceName, version));
+            accountName = WindowsServiceControl.Instance.GetServiceStartName(serviceName);
         }
-        else
-        {
-            ConfigureService(serviceName, executablePath, arguments, version);
-        }
+
+        RunScChecked(CreateServiceArguments(
+            serviceExists ? "config" : "create",
+            serviceName,
+            executablePath,
+            arguments,
+            version,
+            accountName,
+            useDelayedAutoStartForCustomAccounts));
 
         if (OperatingSystem.IsWindows())
         {
@@ -946,22 +970,25 @@ public sealed class HostAgentSelfUpgradeService
         RunScChecked("description", serviceName, "OpenModulePlatform HostAgent runtime service.");
     }
 
-    private static void ConfigureService(
+    internal static string[] CreateServiceArguments(
+        string verb,
         string serviceName,
         string executablePath,
         IReadOnlyList<string> arguments,
-        string? version = null)
-    {
-        RunScChecked(
-            "config",
+        string? version,
+        string? accountName,
+        bool useDelayedAutoStartForCustomAccounts)
+        =>
+        [
+            verb,
             serviceName,
             "binPath=",
             CreateBinaryPath(executablePath, arguments),
             "start=",
-            "auto",
+            ServiceStartModePolicy.Resolve("auto", accountName, useDelayedAutoStartForCustomAccounts),
             "DisplayName=",
-            ResolveServiceDisplayName(serviceName, version));
-    }
+            ResolveServiceDisplayName(serviceName, version)
+        ];
 
     private static string ResolveServiceDisplayName(string serviceName, string? version)
     {
