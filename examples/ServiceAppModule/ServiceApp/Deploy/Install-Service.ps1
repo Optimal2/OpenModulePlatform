@@ -1,4 +1,10 @@
 # File: OpenModulePlatform.Service.ExampleServiceAppModule/Deploy/Install-Service.ps1
+<#
+.PARAMETER NoDelayedAutoStartForCustomAccounts
+Use immediate Automatic startup when updating a service under a custom account.
+By default, Automatic becomes delayed automatic startup for custom accounts.
+New services use LocalSystem.
+#>
 [CmdletBinding()]
 param(
     [string]$ServiceName = 'OMP.Service.ExampleServiceAppModule',
@@ -9,7 +15,8 @@ param(
     [string]$ExecutableName = 'OpenModulePlatform.Service.ExampleServiceAppModule.exe',
     [ValidateSet('Automatic', 'Manual', 'Disabled')]
     [string]$StartupType = 'Automatic',
-    [switch]$SkipStart
+    [switch]$SkipStart,
+    [switch]$NoDelayedAutoStartForCustomAccounts
 )
 
 Set-StrictMode -Version Latest
@@ -23,6 +30,52 @@ function Test-IsAdministrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($identity)
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Test-BuiltInServiceAccount {
+    param([string]$AccountName)
+
+    if ([string]::IsNullOrWhiteSpace($AccountName)) {
+        return $true
+    }
+
+    $normalized = $AccountName.Trim()
+    $builtInAccounts = @(
+        'LocalSystem',
+        '.\LocalSystem',
+        'NT AUTHORITY\SYSTEM',
+        'LocalService',
+        'LOCAL SERVICE',
+        'NT AUTHORITY\LocalService',
+        'NT AUTHORITY\LOCAL SERVICE',
+        '.\LocalService',
+        'NetworkService',
+        'NETWORK SERVICE',
+        'NT AUTHORITY\NetworkService',
+        'NT AUTHORITY\NETWORK SERVICE',
+        '.\NetworkService'
+    )
+    return ($builtInAccounts -contains $normalized) -or ($normalized -match '^NT SERVICE\\[^\\]+$')
+}
+
+function Get-ServiceStartMode {
+    param(
+        [string]$StartupType,
+        [string]$AccountName,
+        [switch]$NoDelayedAutoStartForCustomAccounts
+    )
+
+    if ($StartupType -eq 'Automatic' -and -not $NoDelayedAutoStartForCustomAccounts -and
+        -not (Test-BuiltInServiceAccount -AccountName $AccountName)) {
+        return 'delayed-auto'
+    }
+
+    $startupMap = @{
+        Automatic = 'auto'
+        Manual    = 'demand'
+        Disabled  = 'disabled'
+    }
+    return $startupMap[$StartupType]
 }
 
 function Wait-ForServiceStatus {
@@ -149,6 +202,18 @@ New-Item -ItemType Directory -Path $targetPath -Force | Out-Null
 
 $existingService = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($null -ne $existingService) {
+    $accountName = ''
+    if ($StartupType -eq 'Automatic' -and -not $NoDelayedAutoStartForCustomAccounts) {
+        $escapedServiceName = $ServiceName.Replace('\', '\\').Replace("'", "\'")
+        $serviceRegistration = Get-CimInstance -ClassName Win32_Service -Property StartName -Filter "Name='$escapedServiceName'"
+        if ($null -eq $serviceRegistration) {
+            throw "Could not read the configured account for service '$ServiceName'."
+        }
+        $accountName = $serviceRegistration.StartName
+    }
+    $startMode = Get-ServiceStartMode -StartupType $StartupType -AccountName $accountName `
+        -NoDelayedAutoStartForCustomAccounts:$NoDelayedAutoStartForCustomAccounts
+
     if ($existingService.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
         Write-Host "Stopping existing service '$ServiceName'..."
         Stop-Service -Name $ServiceName -Force -ErrorAction Stop
@@ -175,13 +240,7 @@ if ($null -eq $existingService) {
 }
 else {
     Write-Host "Updating existing Windows service '$ServiceName'..."
-    $startupMap = @{
-        Automatic = 'auto'
-        Manual    = 'demand'
-        Disabled  = 'disabled'
-    }
-
-    $configOutput = & sc.exe config $ServiceName binPath= $binaryPath start= $startupMap[$StartupType] DisplayName= $DisplayName 2>&1
+    $configOutput = & sc.exe config $ServiceName binPath= $binaryPath start= $startMode DisplayName= $DisplayName 2>&1
     if ($LASTEXITCODE -ne 0) {
         throw "sc.exe config failed with exit code $LASTEXITCODE.`n$configOutput"
     }

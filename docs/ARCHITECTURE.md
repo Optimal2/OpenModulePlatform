@@ -127,7 +127,7 @@ The arrows come from the files cited in the table below and in section 3.
 | `OpenModulePlatform.Web.ContextGuardModule` | One-time application-context hand-off with heartbeat and supersede (`Hosting/ContextGuardEndpointExtensions.cs`). State is in process memory (`InMemoryContextStore`, `InMemoryHandoffStore`). See `CONTEXT_GUARD_MODULE.md`. | `Web.Shared` |
 | `OpenModulePlatform.HostAgent.WindowsService` | Windows service host for the HostAgent (`Program.cs`, service name `OMP.HostAgent` unless `--service-name=` is given). Registers the hosted services listed in section 3. | `HostAgent.Runtime` |
 | `OpenModulePlatform.HostAgent.Runtime` | The HostAgent engine: `HostAgentEngine.RunOnceAsync`, artifact import and provisioning, IIS and service deployment, config file writing, jobs, telemetry (`Services/*`). | `Artifacts`, `shared/*` linked sources |
-| `OpenModulePlatform.HostAgent.Sentinel` | .NET Framework 4.8 watchdog service `OMP.HostAgent.Sentinel`. Writes Application event log entries when HostAgent is down (`Program.cs`, `SentinelPolicy.cs`). Never restarts HostAgent itself. | — |
+| `OpenModulePlatform.HostAgent.Sentinel` | .NET Framework 4.8 watchdog service `OMP.HostAgent.Sentinel`. Logs HostAgent health to the Windows Application log and, by default, attempts to start a stopped HostAgent after SCM records a failed start. | — |
 | `OpenModulePlatform.WorkerManager.WindowsService` | Service `OMP.WorkerManager` (`Program.cs`). Reconciles worker processes on its host and publishes their observed state (`Services/WorkerManagerHostedService.cs`). | `Worker.Abstractions` |
 | `OpenModulePlatform.WorkerProcessHost` | Child process that loads one worker plugin into an `AssemblyLoadContext` (`Plugins/WorkerPluginLoadContext.cs`, `Plugins/WorkerModuleLoader.cs`). | `Worker.Abstractions`, `EventPublisher.Abstractions` |
 | `OpenModulePlatform.Worker.Abstractions` | Public plugin contract: `IWorkerModuleFactory`, `IWorkerModule`, `IWorkerDrainCoordinator`, `WorkerExecutionContext` (`Contracts/`). | — |
@@ -698,7 +698,11 @@ Runbooks: `FRESH_INSTALL.md`, `HOST_AGENT_FIRST_INSTALL.md`,
   HostAgent prunes the table after `SystemLogRetentionDays` (90).
 - The Sentinel writes the Windows Application event log: 1 recovered, 10 OK,
   100 HostAgent down, 101 more than one HostAgent, 102 no HostAgent,
-  103 stale database heartbeat (`SentinelPolicy.cs`).
+  103 stale database heartbeat, 110 start attempt and outcome, 111 recovered
+  after a start attempt, and 200 Sentinel monitoring failure. System log event
+  7023 for Sentinel exit code 100 can show unrelated Win32 error text. The
+  numeric code identifies the intentional alarm when HostAgent remains down.
+  [Sentinel alarm and configuration guide](HOST_AGENT_FIRST_INSTALL.md#alarm-contract-and-configuration)
 - Web requests carry a correlation id (`UseOmpRequestCorrelation`).
 - Details: `LOGGING.md`.
 
@@ -744,7 +748,7 @@ this repository.
 | Worker restarts then stops | Restart cap reached (5 per 300 s). | `omp.WorkerInstanceRuntimeStates`, WorkerManager log |
 | Worker recycled | Private memory above 1536 MB twice in a row. | WorkerProcessHost log |
 | Everyone signed out | Key ring lost or not shared between apps. | `OmpAuth:DataProtectionKeyPath` |
-| Event 101 from Sentinel | Two HostAgent services running after an upgrade. | Services console, `HOST_AGENT.md` |
+| Event 101 from Sentinel | Multiple versioned HostAgent services are registered, including stopped services. | Services console, [Sentinel alarm and configuration guide](HOST_AGENT_FIRST_INSTALL.md#alarm-contract-and-configuration) |
 
 ## 10. Known limits and trade-offs
 

@@ -14,6 +14,10 @@ HostAgent self-upgrade by default, so the service can be stabilized before
 automatic upgrades are re-enabled.
 
 Run from an elevated PowerShell session on the target host.
+
+.PARAMETER NoDelayedAutoStartForCustomAccounts
+Use immediate Automatic startup for custom service accounts. By default, custom
+accounts use delayed automatic startup to allow more time for domain logon at boot.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingPlainTextForPassword', 'CredentialStoreSourcePath', Justification = 'File-system path to a credential-store file, not a secret value.')]
@@ -43,7 +47,9 @@ param(
 
     [switch]$DisableOtherHostAgentServices,
 
-    [switch]$StartService
+    [switch]$StartService,
+
+    [switch]$NoDelayedAutoStartForCustomAccounts
 )
 
 Set-StrictMode -Version Latest
@@ -254,12 +260,18 @@ function Test-BuiltInServiceAccount {
         'LocalSystem',
         '.\LocalSystem',
         'NT AUTHORITY\SYSTEM',
+        'LocalService',
+        'LOCAL SERVICE',
         'NT AUTHORITY\LocalService',
+        'NT AUTHORITY\LOCAL SERVICE',
         '.\LocalService',
+        'NetworkService',
+        'NETWORK SERVICE',
         'NT AUTHORITY\NetworkService',
+        'NT AUTHORITY\NETWORK SERVICE',
         '.\NetworkService'
     )
-    return $builtInAccounts -contains $normalized
+    return ($builtInAccounts -contains $normalized) -or ($normalized -match '^NT SERVICE\\[^\\]+$')
 }
 
 function Copy-DirectoryContents {
@@ -544,8 +556,15 @@ function Install-OrUpdateService {
         [Parameter(Mandatory = $true)][string]$ExecutablePath,
         [Parameter(Mandatory = $true)][string]$DisplayName,
         [string]$AccountName,
-        [securestring]$AccountPassword
+        [securestring]$AccountPassword,
+        [switch]$NoDelayedAutoStartForCustomAccounts
     )
+
+    $builtInAccount = Test-BuiltInServiceAccount -AccountName $AccountName
+    $startMode = 'auto'
+    if (-not $builtInAccount -and -not $NoDelayedAutoStartForCustomAccounts) {
+        $startMode = 'delayed-auto'
+    }
 
     $binaryPath = New-ServiceBinaryPath -ExecutablePath $ExecutablePath -Name $Name
     $arguments = @(
@@ -554,14 +573,14 @@ function Install-OrUpdateService {
         'binPath='
         $binaryPath
         'start='
-        'auto'
+        $startMode
         'DisplayName='
         $DisplayName
     )
 
     $plainPassword = $null
     try {
-        if (-not (Test-BuiltInServiceAccount -AccountName $AccountName)) {
+        if (-not $builtInAccount) {
             if ($null -eq $AccountPassword) {
                 $AccountPassword = Read-Host -Prompt "Password for $AccountName" -AsSecureString
             }
@@ -711,7 +730,8 @@ try {
             -ExecutablePath $installedExecutablePath `
             -DisplayName $displayName `
             -AccountName $resolvedServiceAccountName `
-            -AccountPassword $ServiceAccountPassword
+            -AccountPassword $ServiceAccountPassword `
+            -NoDelayedAutoStartForCustomAccounts:$NoDelayedAutoStartForCustomAccounts
 
         if ($DisableOtherHostAgentServices) {
             Disable-OtherServices -Prefix $servicePrefix -TargetName $targetServiceName

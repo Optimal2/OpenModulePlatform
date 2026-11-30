@@ -5,21 +5,64 @@ Installs the independent, fixed-name HostAgent alarm service on this machine.
 .DESCRIPTION
 Run on the host after upgrading HostAgent to a version that excludes Sentinel
 from superseded-service cleanup. No remote service or database operations are performed.
-Existing configuration is preserved. Remove the service and event source with -Uninstall;
-files and recovery state are retained for inspection.
+An installed Sentinel keeps its current settings until this installer is run again.
+On reinstall, only the two start-attempt settings are updated. Remove the service
+and event source with -Uninstall; files and recovery state are retained for inspection.
+
+.PARAMETER StartHostAgentAfterFailedStart
+Whether Sentinel attempts to start the stopped HostAgent after SCM records a
+failed start. Accepts true or false. Defaults to true.
+
+.PARAMETER StartAttempts
+Number of start attempts, spaced by FaultRecheckSeconds. Defaults to 3.
 #>
 [CmdletBinding()]
 param(
     [switch]$Uninstall,
     [string]$SourceDir = '',
     [string]$InstallDir = '',
-    [string]$OmpRoot = ''
+    [string]$OmpRoot = '',
+    [ValidateSet('true', 'false')]
+    [string]$StartHostAgentAfterFailedStart = 'true',
+    [ValidateRange(1, [int]::MaxValue)]
+    [int]$StartAttempts = 3
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $serviceName = 'OMP.HostAgent.Sentinel'
 $exeName = 'OpenModulePlatform.HostAgent.Sentinel.exe'
+
+function Set-SentinelStartSettings {
+    param(
+        [string]$ConfigPath,
+        [string]$StartHostAgentAfterFailedStart,
+        [int]$StartAttempts
+    )
+
+    $config = New-Object System.Xml.XmlDocument
+    $config.Load($ConfigPath)
+    $appSettings = $config.SelectSingleNode('/configuration/appSettings')
+    if ($null -eq $appSettings) {
+        $appSettings = $config.DocumentElement.AppendChild($config.CreateElement('appSettings'))
+    }
+
+    $values = [ordered]@{
+        StartHostAgentAfterFailedStart = $StartHostAgentAfterFailedStart.ToLowerInvariant()
+        StartAttempts = $StartAttempts.ToString([Globalization.CultureInfo]::InvariantCulture)
+    }
+    foreach ($key in $values.Keys) {
+        $setting = $appSettings.SelectNodes('add') |
+            Where-Object { $_.GetAttribute('key') -eq $key } |
+            Select-Object -First 1
+        if ($null -eq $setting) {
+            $setting = $appSettings.AppendChild($config.CreateElement('add'))
+        }
+        $setting.SetAttribute('key', $key)
+        $setting.SetAttribute('value', $values[$key])
+    }
+    $config.Save($ConfigPath)
+}
 
 # Resolve defaults before elevation so the child does not depend on its working directory.
 if ([string]::IsNullOrWhiteSpace($OmpRoot)) { $OmpRoot = $env:OMP_ROOT }
@@ -54,7 +97,13 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     $shellPath = (Get-Process -Id $PID).Path
     $arguments = @('-NoProfile', '-File', ('"{0}"' -f $PSCommandPath), '-InstallDir', ('"{0}"' -f $InstallDir))
     if ($Uninstall) { $arguments += '-Uninstall' }
-    else { $arguments += @('-SourceDir', ('"{0}"' -f $SourceDir)) }
+    else {
+        $arguments += @(
+            '-SourceDir', ('"{0}"' -f $SourceDir)
+            '-StartHostAgentAfterFailedStart', $StartHostAgentAfterFailedStart
+            '-StartAttempts', $StartAttempts.ToString([Globalization.CultureInfo]::InvariantCulture)
+        )
+    }
     $child = Start-Process -FilePath $shellPath -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -Wait -PassThru
     exit $child.ExitCode
 }
@@ -123,6 +172,9 @@ if ($SourceDir.TrimEnd('\') -ne $InstallDir.TrimEnd('\')) {
         Copy-Item -LiteralPath (Join-Path $SourceDir "$exeName.config") -Destination "$destinationExe.config"
     }
 }
+Set-SentinelStartSettings -ConfigPath "$destinationExe.config" `
+    -StartHostAgentAfterFailedStart $StartHostAgentAfterFailedStart -StartAttempts $StartAttempts
+
 if (-not [Diagnostics.EventLog]::SourceExists($serviceName)) {
     New-EventLog -LogName Application -Source $serviceName
 }
@@ -148,4 +200,4 @@ for ($attempt = 0; $attempt -lt 60; $attempt++) {
     }
     Start-Sleep -Seconds 2
 }
-throw 'No OK event 10 with Sentinel Running within two minutes. Inspect Application events 100-103/200 and SCM; do not rename or relocate binaries to bypass security software.'
+throw 'No OK event 10 with Sentinel Running within two minutes. Inspect Application events 100-103/110/111/200 and SCM; do not rename or relocate binaries to bypass security software.'

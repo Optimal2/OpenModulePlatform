@@ -17,6 +17,11 @@ Describe 'Manual HostAgent installation service and path guards' {
             'Stop-ServiceIfRunning',
             'Invoke-ScChecked',
             'Disable-OtherServices',
+            'ConvertFrom-SecureStringToPlainText',
+            'Install-OrUpdateService',
+            'New-ServiceBinaryPath',
+            'Quote-BinaryPathArgument',
+            'Test-ServiceExists',
             'Test-BuiltInServiceAccount')) {
             $function = $ast.Find({ param($node)
                 $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -26,9 +31,7 @@ Describe 'Manual HostAgent installation service and path guards' {
     }
 
     BeforeEach {
-        $fixtureScript = Join-Path $TestDrive 'manual-hostagent-functions.ps1'
-        [System.IO.File]::WriteAllText($fixtureScript, ($script:functionDefinitions -join [Environment]::NewLine))
-        . $fixtureScript
+        . ([scriptblock]::Create($script:functionDefinitions -join [Environment]::NewLine))
     }
 
     It 'excludes Sentinel from HostAgent service enumeration' {
@@ -59,6 +62,10 @@ Describe 'Manual HostAgent installation service and path guards' {
 
         Should -Invoke Stop-ServiceIfRunning -Times 1 -Exactly -ParameterFilter { $Name -eq 'OMP.HostAgent.1.2.2' }
         Should -Invoke Stop-ServiceIfRunning -Times 0 -Exactly -ParameterFilter { $Name -eq 'OMP.HostAgent.Sentinel' }
+        Should -Invoke Invoke-ScChecked -Times 1 -Exactly -ParameterFilter {
+            $Arguments[0] -eq 'config' -and $Arguments[1] -eq 'OMP.HostAgent.1.2.2' -and
+                $Arguments[2] -eq 'start=' -and $Arguments[3] -eq 'disabled'
+        }
     }
 
     It 'rejects Sentinel as an explicit account reference service' {
@@ -70,17 +77,52 @@ Describe 'Manual HostAgent installation service and path guards' {
         @{ AccountName = 'LocalSystem' },
         @{ AccountName = '.\LocalSystem' },
         @{ AccountName = 'NT AUTHORITY\SYSTEM' },
+        @{ AccountName = 'LocalService' },
+        @{ AccountName = 'LOCAL SERVICE' },
         @{ AccountName = 'NT AUTHORITY\LocalService' },
+        @{ AccountName = 'NT AUTHORITY\LOCAL SERVICE' },
         @{ AccountName = '.\LocalService' },
+        @{ AccountName = 'NetworkService' },
+        @{ AccountName = 'NETWORK SERVICE' },
         @{ AccountName = 'NT AUTHORITY\NetworkService' },
+        @{ AccountName = 'NT AUTHORITY\NETWORK SERVICE' },
         @{ AccountName = '.\NetworkService' },
-        @{ AccountName = 'nt authority\system' }
+        @{ AccountName = 'nt authority\system' },
+        @{ AccountName = ' NT SERVICE\ExampleService ' },
+        @{ AccountName = ' ' },
+        @{ AccountName = '' },
+        @{ AccountName = $null }
     ) {
         Test-BuiltInServiceAccount -AccountName $AccountName | Should -BeTrue
     }
 
     It 'still requires credentials for a non-built-in service account' {
-        Test-BuiltInServiceAccount -AccountName 'EXAMPLE\ServiceAccount' | Should -BeFalse
+        Test-BuiltInServiceAccount -AccountName '<domain>\<account>' | Should -BeFalse
+    }
+
+    It 'uses <ExpectedMode> for <Operation> with account <AccountName> and opt-out <OptOut>' -ForEach @(
+        @{ Operation = 'create'; AccountName = '<domain>\<account>'; OptOut = $false; ExpectedMode = 'delayed-auto' },
+        @{ Operation = 'config'; AccountName = '<domain>\<account>'; OptOut = $false; ExpectedMode = 'delayed-auto' },
+        @{ Operation = 'config'; AccountName = '<domain>\<account>'; OptOut = $true; ExpectedMode = 'auto' },
+        @{ Operation = 'create'; AccountName = 'LocalSystem'; OptOut = $false; ExpectedMode = 'auto' },
+        @{ Operation = 'config'; AccountName = 'NT SERVICE\ExampleService'; OptOut = $false; ExpectedMode = 'auto' }
+    ) {
+        Mock Test-ServiceExists { $Operation -eq 'config' }
+        Mock Invoke-ScChecked {}
+        Mock Read-Host { throw 'Unexpected password prompt.' }
+        $password = $null
+        if ($AccountName -eq '<domain>\<account>') {
+            $password = ConvertTo-SecureString 'fixture-only' -AsPlainText -Force
+        }
+
+        Install-OrUpdateService -Name 'OMP.HostAgent.1.2.3' -ExecutablePath 'HostAgent.exe' `
+            -DisplayName 'HostAgent' -AccountName $AccountName -AccountPassword $password `
+            -NoDelayedAutoStartForCustomAccounts:$OptOut
+
+        Should -Invoke Invoke-ScChecked -Times 1 -Exactly -ParameterFilter {
+            $Arguments[0] -eq $Operation -and $Arguments[4] -eq 'start=' -and
+                $Arguments[5] -eq $ExpectedMode -and $Arguments -notcontains 'depend='
+        }
     }
 
     It 'writes the credential-store setting for the final path rather than staging' {

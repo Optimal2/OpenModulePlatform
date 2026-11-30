@@ -26,7 +26,26 @@ is an operator decision each time, never a routine step and never an automated
 one. Where neither a package nor the Portal can express the change, the
 remaining path is manual SQL run by the operator, not an installer re-run.
 
-## Larmpunkt: HostAgent Sentinel
+## Windows service startup
+
+The installer and HostAgent use **Automatic (Delayed Start)** for services
+configured for automatic startup under custom accounts. LocalSystem
+(including an empty account), LocalService, NetworkService and virtual
+`NT SERVICE\<name>` accounts retain their existing start mode.
+To retain immediate automatic startup, set
+`hostAgent.useDelayedAutoStartForCustomAccounts` to `false` in the bootstrap
+profile or `HostAgent:UseDelayedAutoStartForCustomAccounts` to `false` in
+HostAgent's runtime settings. The manual HostAgent installer and example
+service-app installer expose the same opt-out as
+`-NoDelayedAutoStartForCustomAccounts`.
+
+A domain service account can fail to log on when the machine cannot reach the
+domain yet at boot. Service Control Manager (SCM) reports event 7000 for the
+failed start and does not retry it. Windows service recovery actions apply
+after a service has started, so they do not retry event 7000. Delayed startup
+gives the machine more time to reach the domain.
+
+## HostAgent Sentinel
 
 HostAgent Sentinel provides the fixed Windows service name `OMP.HostAgent.Sentinel`
 and display name `OMP HostAgent Sentinel`. Its executable stays in
@@ -80,8 +99,11 @@ LocalSystem with Automatic startup. LocalSystem avoids additional credentials
 and can inspect SCM/WMI/processes. The installer restricts the executable/config
 and state directories to LocalSystem and Administrators. It registers the
 Application event source and verifies a fresh event 10 within two minutes.
-Existing configuration is preserved on reinstall. Uninstall removes the service
-and event source, retaining payload/configuration/state for inspection:
+An installed Sentinel retains its settings until you run the installer again.
+On reinstall the script writes `-StartHostAgentAfterFailedStart` (default
+`true`) and `-StartAttempts` (default `3`) to the installed configuration
+while preserving the other settings. Uninstall removes the service and event
+source and retains payload, configuration and state for inspection.
 
 ```powershell
 & ".\Install-HostAgentSentinel.ps1" -Uninstall -OmpRoot "<omp-root>"
@@ -89,17 +111,19 @@ and event source, retaining payload/configuration/state for inspection:
 
 ### Alarm contract and configuration
 
-Hos kunden larmar du på tjänsten `OMP.HostAgent.Sentinel` när den inte är Running.
-I Application-loggen larmar du även på källan `OMP.HostAgent.Sentinel`, ID 100–103.
-Configure event 200 as an alarm on Sentinel's own ability to monitor.
+Alert when `OMP.HostAgent.Sentinel` is no longer Running. In the Application
+log, alert on events 100–103 from source `OMP.HostAgent.Sentinel` and use event
+200 to detect Sentinel monitoring failures. Use events 110 and 111 to trace
+HostAgent start attempts and recovery.
 
 | ID | Level | Meaning and action |
 | --- | --- | --- |
-| 100 | Error | One HostAgent exists but is not Running, or its SCM/WMI process is not alive. Sentinel stops by default. |
-| | | Faults 100–103 are reported only after `FaultConfirmations` agreeing samples, and never within `StartupGraceSeconds` of Sentinel's start (see below). |
+| 100 | Error | One HostAgent exists but is not Running, or its SCM/WMI process is not alive. Sentinel stops by default if HostAgent remains down after the configured start attempts. |
 | 101 | Error | Multiple versioned HostAgent services, including stopped/orphaned ones. Sentinel keeps running; resolve the duplicate through normal HostAgent maintenance. |
 | 102 | Error | No service matches the versioned HostAgent identity. Sentinel stops by default. |
 | 103 | Error | Optional database heartbeat is stale/missing, or the query failed. Sentinel keeps running. |
+| 110 | Information | Sentinel made a HostAgent start attempt. The message includes the attempt number and outcome. |
+| 111 | Information | HostAgent recovered after a Sentinel start attempt. |
 | 1 | Information | Recovered from a fault to healthy; emitted once per recovery, including after Sentinel restarts. |
 | 10 | Information | Immediate healthy startup/recovery, then periodic OK; includes HostAgent name and process start time in UTC. |
 | 200 | Error | Invalid configuration or inability to monitor (for example WMI/state-directory failure). Sentinel stops with code 200. |
@@ -110,22 +134,24 @@ Configure event 200 as an alarm on Sentinel's own ability to monitor.
 | --- | --- | --- |
 | `PollIntervalSeconds` | `30` | 1–3600 seconds; check runs immediately on startup, then this delay after each check. |
 | `OkHeartbeatMinutes` | `10` | 1–1440 minutes; evaluated on each polling cycle. |
-| `StopSelfWhenHostAgentDown` | `true` | Stop with SCM exit code 100/102 after logging that condition. Set `false` to keep running and alarm only on events. |
+| `StopSelfWhenHostAgentDown` | `true` | Stop with SCM exit code 100 if HostAgent remains down, or 102 if no HostAgent matches. Set `false` to keep running and report the fault through events. |
+| `StartHostAgentAfterFailedStart` | `true` | Attempt to start a stopped HostAgent when SCM records a failed start for that service during the current boot. Set `false` to disable these attempts. |
+| `StartAttempts` | `3` | Maximum start attempts per HostAgent service and machine boot. The count survives Sentinel restarts. |
 | `CheckDatabaseHeartbeat` | `false` | Enables optional SQL check only when the connection string is also nonempty. |
 | `HeartbeatStaleMinutes` | `15` | 1–10080 minutes; strictly older than this limit is stale. |
 | `DatabaseConnectionString` | empty | Integrated Security only, with an explicit database; no username/password or attached database allowed. |
 | `HostKey` | empty | `omp.Hosts.HostKey` for the heartbeat query. Empty means `Environment.MachineName`, which is also HostAgent's default; set it when `HostAgent:HostKey` is configured to something else, or the check reports 103 for a host that is alive. |
 | `StartupGraceSeconds` | `120` | 0–3600 seconds; a fault first seen within this time after Sentinel started is held, not reported. Covers boot, where Sentinel usually reaches Running before HostAgent. A healthy sample clears the hold; a fault that persists past the grace is reported at the next sample. |
 | `FaultConfirmations` | `2` | 1–10 consecutive samples that must report the same fault before it is logged (and, for 100/102, before Sentinel stops). `1` restores single-sample reporting. |
-| `FaultRecheckSeconds` | `10` | 1–3600 seconds between samples while a fault is unconfirmed, instead of `PollIntervalSeconds`. With the defaults a real fault is reported about 10 seconds after it is first seen, at most 40 seconds after it occurred. |
+| `FaultRecheckSeconds` | `10` | 1–3600 seconds between samples while a fault is unconfirmed, and between start attempts. Outside the startup grace period, the default sampling schedule confirms a persistent fault within about 40 seconds. |
 
-Debouncing applies to fresh faults only. A fault that has already been reported,
-including one remembered in `fault.state` when SCM restarts Sentinel after a
-self-stop, is repeated on every sample without grace or confirmation, so the
-five-minute recovery rhythm is unchanged while HostAgent stays down. A HostAgent
-self-upgrade (a few seconds with two services, then one) therefore no longer
-logs 101 unless the overlap outlasts two samples, and a HostAgent restart shorter
-than `FaultRecheckSeconds` is not reported at all. Restart Sentinel after changing configuration. Matching is strictly
+Fresh faults require confirmation after the startup grace period. A fault that
+has already been reported, including one remembered in `fault.state` when SCM
+restarts Sentinel after a self-stop, is repeated on every sample without grace
+or confirmation. When Sentinel stops itself, SCM schedules its next restart
+after five minutes. An overlapping HostAgent self-upgrade logs 101 when the
+overlap outlasts the configured confirmation period. Restart Sentinel after
+changing configuration. The service name must match
 `^OMP\.HostAgent\.\d+\.\d+\.\d+$` (case-insensitive SCM names); Sentinel itself
 and unversioned/custom-named agents are excluded. Healthy means exactly one match,
 Running, and a live PID. Process start time is used for the OK message; SCM does
@@ -144,13 +170,13 @@ alarm interval, but continuous polling pauses during that interval. A poll-based
 alarm system should sample more frequently than five minutes. Setting
 `StopSelfWhenHostAgentDown=false` leaves event monitoring responsible for all
 HostAgent alarms; configuration/monitoring failures still stop Sentinel.
-The self-stop exit code is the Windows service exit code, which SCM renders in
-the System log as a Win32 error text: event 7023 shows "Cannot create another
-system semaphore" for code 100, "The semaphore timeout period has expired" for
-102, and a 7031 "terminated unexpectedly" precedes the recovery restart. Those
-texts carry no meaning here; the Application event from source
-`OMP.HostAgent.Sentinel` (which names the exit code) and the service state are
-the alarm sources, and the stop is intentional.
+In the Windows System log, SCM event 7023 renders the Sentinel service exit
+code as unrelated Win32 error text. Code `100` may appear as "Cannot create
+another system semaphore". Use the numeric exit code in the event details and
+correlate it with Application event 100 from `OMP.HostAgent.Sentinel`. Code
+`100` is Sentinel's deliberate alarm when HostAgent remains down after the
+configured attempts, or when attempts are disabled. Code `102` means that no
+HostAgent matched. SCM may also log event 7031 before restarting Sentinel.
 Recovery state is retained in `%ProgramData%\OMP\HostAgentSentinel\fault.state`,
 so a real fault is remembered across Sentinel restarts. Only the installer
 registers the event source; the running service never creates one.
@@ -166,19 +192,24 @@ unless that identity is already suitable. Never include secrets in this config.
 
 ### Operator acceptance test
 
-Run this yourself during an approved service window when verifying on a customer host;
-always restore HostAgent and Sentinel after the test.
+Run this during an approved service window and restore both services and their
+settings after the test.
 
 1. Record `Get-CimInstance Win32_Service` for the exact current HostAgent name.
-2. Stop that HostAgent at least `StartupGraceSeconds` (default two minutes)
-   after Sentinel started. With default settings the fault is confirmed by a
-   second sample 10 seconds after the first, so within about 40 seconds (allow
-   90 seconds) verify Application event 100 and Sentinel Stopped with SCM exit
-   code 100.
-3. Start HostAgent, then Sentinel (or wait for the configured recovery action).
-   Verify event 1 followed by 10, and both services Running.
-4. Read evidence with `Get-WinEvent -FilterHashtable @{LogName='Application';
-   ProviderName='OMP.HostAgent.Sentinel'; Id=1,10,100,101,102,103,200}`.
+   For a custom account, verify Automatic (Delayed Start) in Services.
+2. Verify recovery on a test host with start attempts enabled and a controlled
+   HostAgent startup failure. Check for SCM event 7000 for the stopped HostAgent
+   during the current boot. Resolve the cause while attempts remain. Verify
+   event 110 records each attempt and outcome, event 111 records recovery, and
+   both services are Running. A clean stop alone does not produce a start attempt.
+3. To verify the alarm independently, set `StartHostAgentAfterFailedStart` to
+   `false` with `StopSelfWhenHostAgentDown` enabled, restart Sentinel, and stop
+   HostAgent after the startup grace period. Verify Application event 100,
+   Sentinel Stopped and SCM event 7023 for exit code 100.
+4. Start HostAgent, restore Sentinel's configuration and start Sentinel.
+   Verify recovery and a fresh event 10 with both services Running.
+5. Read evidence with `Get-WinEvent -FilterHashtable @{LogName='Application';
+   ProviderName='OMP.HostAgent.Sentinel'; Id=1,10,100,101,102,103,110,111,200}`.
 
 If endpoint protection blocks the new executable/service, stop and have the
 operator resolve the block. Do not silently change the fixed name/path.

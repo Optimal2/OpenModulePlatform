@@ -282,6 +282,10 @@ The supported path is the HostAgent-first installer:
    the other apps.
 4. Open `http://localhost:8088/` and sign in with the principal from step 1.
 
+HostAgent uses delayed automatic startup by default when configured to run
+under a custom account. This gives the machine more time to reach the domain at
+boot. [Windows service startup settings](docs/HOST_AGENT_FIRST_INSTALL.md#windows-service-startup)
+
 Step-by-step detail: [installer/README.md](installer/README.md) and
 [docs/HOST_AGENT_FIRST_INSTALL.md](docs/HOST_AGENT_FIRST_INSTALL.md).
 

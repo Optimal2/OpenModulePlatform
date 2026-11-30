@@ -20,12 +20,25 @@ The supported deployment flow is the HostAgent-first installer:
   package, or universal package when automatic HostAgent self-upgrade cannot be
   trusted. It copies existing production settings and credential-store data,
   installs the service in normal runtime mode, and disables self-upgrade by
-  default. Its service enumeration and account-reference selection exclude the
-  independent `OMP.HostAgent.Sentinel` watchdog; disabling other HostAgent
-  services leaves Sentinel running and enabled.
+  default. On both creation and reconfiguration, it uses delayed automatic
+  startup for custom accounts and immediate automatic startup for built-in
+  accounts. Pass `-NoDelayedAutoStartForCustomAccounts` for immediate automatic
+  startup with a custom account. Delayed startup gives the machine more time to
+  reach the domain at boot. SCM does not retry a failed start (event 7000), and
+  service recovery actions apply only after the service has started. The script
+  excludes Sentinel from service enumeration and account-reference selection.
+  Disabling other HostAgent services leaves Sentinel running and enabled.
 - `hostagent-first.config.sample.psd1` is the neutral package-build config.
   Copy it to `hostagent-first.local.psd1` for local source-package experiments
   that should not be committed.
+
+The standard installer and HostAgent expose
+`UseDelayedAutoStartForCustomAccounts` for the same policy. The standalone
+Sentinel installer exposes `StartHostAgentAfterFailedStart` and `StartAttempts`.
+Sentinel logs attempts as Application event 110 and recovery as 111. For
+Sentinel SCM event 7023, exit code 100 identifies the intentional alarm after
+HostAgent remains down, even when Windows displays unrelated Win32 message
+text. [HostAgent startup and Sentinel configuration](../../docs/HOST_AGENT_FIRST_INSTALL.md#windows-service-startup)
 
 The current package layout keeps shared portable objects in:
 
