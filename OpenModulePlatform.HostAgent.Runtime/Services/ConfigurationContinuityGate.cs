@@ -18,6 +18,12 @@ namespace OpenModulePlatform.HostAgent.Runtime.Services;
 internal static class ConfigurationContinuityGate
 {
     private const string AppSettingsRelativePath = "appsettings.json";
+    internal const string RetiredKeysRelativePath = "appsettings.retired-keys.json";
+
+    private const string InvalidRetiredKeysFileViolation =
+        "the artifact configuration file " + RetiredKeysRelativePath +
+        " is invalid; expected a JSON object with formatVersion 1 and a retiredKeys array of one- or two-segment paths. " +
+        "Correct the file and retry the deployment.";
 
     /// <summary>
     /// The tolerance of the ASP.NET Core JSON configuration provider: an
@@ -131,17 +137,24 @@ internal static class ConfigurationContinuityGate
     /// <summary>
     /// Returns a human-readable violation message naming every lost top-level
     /// section (and every lost second-level key below an object section, e.g.
-    /// "OmpAuth:Oidc"), or null when the deployment may proceed. An absent previous
-    /// file (first deploy), and a new resolution whose rendered content is not valid
-    /// JSON (other validation reports that), both yield null. A previous file that
-    /// exists but cannot be read, or is not a JSON object, fails closed: it is no
-    /// evidence that the host had nothing, so the deployment must not overwrite it.
+    /// "OmpAuth:Oidc") that the artifact did not declare retired, or null when the
+    /// deployment may proceed. An invalid retirement declaration fails even on first
+    /// deploy. With a valid or absent declaration, an absent previous file and an
+    /// invalid new appsettings file (reported by other validation) both yield null.
+    /// An unreadable or non-object previous file fails closed.
     /// </summary>
     public static string? EvaluateViolation(
         string targetPath,
         IReadOnlyList<ArtifactConfigurationFileDescriptor> effectiveFiles,
-        IReadOnlyDictionary<string, string> variables)
+        IReadOnlyDictionary<string, string> variables,
+        ArtifactConfigurationFileDescriptor? retiredKeysFile = null)
     {
+        var retired = retiredKeysFile is null ? null : ReadRetiredKeys(retiredKeysFile.FileContent);
+        if (retiredKeysFile is not null && retired is null)
+        {
+            return InvalidRetiredKeysFileViolation;
+        }
+
         var previousPath = Path.Join(targetPath, AppSettingsRelativePath);
         if (!File.Exists(previousPath))
         {
@@ -201,7 +214,8 @@ internal static class ConfigurationContinuityGate
 
                 var missing = new List<string>();
                 foreach (var section in previous.RootElement.EnumerateObject()
-                             .Where(section => !HostOwnedTopLevelKeys.Contains(section.Name)))
+                             .Where(section => !HostOwnedTopLevelKeys.Contains(section.Name)
+                                 && retired?.Sections.Contains(section.Name) != true))
                 {
                     if (!next.RootElement.TryGetProperty(section.Name, out var nextSection))
                     {
@@ -215,7 +229,11 @@ internal static class ConfigurationContinuityGate
                         foreach (var child in section.Value.EnumerateObject()
                                      .Where(child => !nextSection.TryGetProperty(child.Name, out _)))
                         {
-                            missing.Add(section.Name + ":" + child.Name);
+                            var path = section.Name + ":" + child.Name;
+                            if (retired?.ChildPaths.Contains(path) != true)
+                            {
+                                missing.Add(path);
+                            }
                         }
                     }
                 }
@@ -225,11 +243,8 @@ internal static class ConfigurationContinuityGate
                     return null;
                 }
 
-                // The gate cannot tell an operator's lost section from a package that
-                // dropped one on purpose, so the way past it is operator-controlled and
-                // explicit: either provide the settings again or edit the previously
-                // deployed file (the evidence the gate reads) and deploy again
-                // (independent review, 2026-09-05).
+                // Undeclared losses require an explicit operator decision. The deployed
+                // file remains the evidence until the operator supplies or removes the settings.
                 var previousFile = Path.Join(targetPath, AppSettingsRelativePath);
                 return
                     "the previous deploy had configuration the new artifact resolution no longer provides: " +
@@ -241,6 +256,51 @@ internal static class ConfigurationContinuityGate
                     "(2) if the removal is intended, delete those sections from " + previousFile +
                     " on this host and retry the deployment";
             }
+        }
+    }
+
+    private static (HashSet<string> Sections, HashSet<string> ChildPaths)? ReadRetiredKeys(string content)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(
+                WithoutByteOrderMark(content), new JsonDocumentOptions { AllowDuplicateProperties = false });
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("formatVersion", out var version)
+                || version.ValueKind != JsonValueKind.Number
+                || !version.TryGetInt32(out var versionNumber) || versionNumber != 1
+                || !root.TryGetProperty("retiredKeys", out var keys)
+                || keys.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+
+            var sections = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var childPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var key in keys.EnumerateArray())
+            {
+                if (key.ValueKind != JsonValueKind.String)
+                {
+                    return null;
+                }
+
+                var path = key.GetString()!;
+                var segments = path.Split(':');
+                if (segments.Length > 2 || segments.Any(string.IsNullOrWhiteSpace))
+                {
+                    return null;
+                }
+
+                (segments.Length == 1 ? sections : childPaths).Add(path);
+            }
+
+            return (sections, childPaths);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            // JSON parser diagnostics can expose the declaration's content.
+            return null;
         }
     }
 

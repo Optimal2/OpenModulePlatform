@@ -187,6 +187,14 @@ public sealed class WebAppDeploymentService
                 deployment.ArtifactId,
                 deployment.HostKey,
                 cancellationToken);
+            // The effective declaration supplies the continuity gate only.
+            var retiredKeysFile = configurationFiles.SingleOrDefault(file => CanonicalRelativePath.AreEqual(
+                file.RelativePath, ConfigurationContinuityGate.RetiredKeysRelativePath));
+            if (retiredKeysFile is not null)
+            {
+                configurationFiles = configurationFiles.Where(file => file != retiredKeysFile).ToArray();
+            }
+
             configurationFiles = ArtifactConfigurationFileWriter.WithBuiltInWebAppConfiguration(
                 configurationFiles,
                 deployment,
@@ -317,7 +325,8 @@ public sealed class WebAppDeploymentService
             var continuityViolation = ConfigurationContinuityGate.EvaluateViolation(
                 targetPath,
                 configurationFiles,
-                configurationVariables);
+                configurationVariables,
+                retiredKeysFile);
             if (continuityViolation is not null)
             {
                 deploymentFailure = continuityViolation;

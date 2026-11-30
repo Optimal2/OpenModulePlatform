@@ -223,7 +223,8 @@ For a manifest envelope:
 - only the declared payload is extracted to the artifact store and hashed
 - runtime configuration files are still blocked inside the payload
 - each declared `configurationFiles` entry is read as UTF-8 text
-- `relativePath` becomes the deployed file path relative to the artifact root
+- `relativePath` becomes the deployed file path relative to the artifact root,
+  except for the web app retirement declaration described below
 - the imported files replace the artifact's current
   `omp.ArtifactConfigurationFiles` rows; the packaged content is also stored as
   the row's pristine `PackageFileContent` baseline
@@ -257,6 +258,26 @@ For a manifest envelope:
 Configuration paths and source paths must be relative. Rooted paths, `..`
 segments, invalid path characters, and duplicate relative configuration paths
 are rejected.
+
+### Retired web app settings
+
+To declare settings intentionally removed from `appsettings.json`, add a
+`configurationFiles` entry with `relativePath` set to
+`appsettings.retired-keys.json` and `sourcePath` pointing to the UTF-8 declaration
+in the package envelope, outside the payload. The following declaration retires
+a section and a single key.
+
+```json
+{"formatVersion": 1, "retiredKeys": ["OldSection", "Feature:OldKey"]}
+```
+
+The declaration must use format version `1` and an array of strings. Each path
+has one segment for a whole top-level section or two colon-separated segments
+for a second-level key. Empty segments are invalid. HostAgent matches paths
+case-insensitively and uses the effective file solely for the web app continuity
+gate. The file is excluded from writes to the deployment target. Host-owned keys
+remain subject to carry-over, and the gate still rejects undeclared losses.
+See the [retirement contract and exact deployment messages](VERSIONING_AND_IDENTITIES.md#declaring-retired-web-app-settings).
 
 ### Identical content under a new version (empty-diff bumps)
 

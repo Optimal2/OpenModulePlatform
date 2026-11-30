@@ -8,6 +8,11 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Added
 
+- **Retired web app settings.** Artifact packages can declare intentional
+  `appsettings.json` removals in `appsettings.retired-keys.json`. HostAgent keeps
+  failing deployments on undeclared losses and uses the declaration only for the
+  continuity check.
+
 - **Module validator cache identity.** Module repositories can call
   `scripts/omp/get-module-sql-validator-identity.ps1` to bind a cached green
   local-CI run to the resolved platform checkout, its HEAD and the actual

@@ -89,19 +89,20 @@ of falling back to a default:
   operator delta that no NEWER preserved version in the same slot holds
   byte-identically.
 - A web app deployment whose previous on-disk `appsettings.json` provably had a
-  file or section the new resolution no longer provides fails loudly, naming the
-  lost section, instead of silently writing the built-in default. The currently
-  deployed version keeps running. The operator either provides the settings
-  again (a config overlay or the artifact configuration file for that app
-  instance) or, when the removal is intended, deletes the sections from the
-  previously deployed `appsettings.json` on that host and retries.
+  section or second-level key the new resolution no longer provides fails unless
+  the artifact declares that setting retired. The error names the undeclared
+  losses, and the currently deployed version keeps running. The operator either
+  provides the settings again (a config overlay or the artifact configuration
+  file for that app instance) or, when the removal is intended, deletes the
+  settings from the previously deployed `appsettings.json` on that host and
+  retries.
   The previous file is read the way ASP.NET Core reads it: comments, trailing
   commas and a byte order mark are accepted. A previous file that exists but
   cannot be read, or is not a JSON object, also fails the deployment, naming
   the file but never its content: it is no evidence that the host had nothing.
   The operator corrects the file, or deletes it when the artifact configuration
   or a config overlay provides every setting the app instance needs, and
-  retries. A missing file (first deploy) passes.
+  retries. A missing previous file (first deploy) has no settings to compare.
 
 **Host-owned configuration keys.** These top-level `appsettings.json` keys
 belong to the host, not to the module. Host-owned means the value on the host
@@ -124,9 +125,6 @@ key with the same name nested inside a module section, is module configuration.
 To remove a carried value on purpose, set the key through a config overlay, or
 edit the deployed file on that host. The list lives in
 `ConfigurationContinuityGate.HostOwnedTopLevelKeys`. Change both together.
-Module sections are never host-owned: losing one still fails the deployment,
-because the app would otherwise run on its built-in defaults without anyone
-noticing.
 
 `Desired artifact` is the artifact currently selected by an app instance,
 desired installation app row, worker instance, or host artifact requirement. HostAgent
@@ -149,6 +147,37 @@ existing rows across reruns.
 artifact tables use integer identities. Concrete instance rows use GUIDs because
 they may be referenced by runtime state, portal entries, logs, and external
 automation.
+
+### Declaring retired web app settings
+
+A web app artifact may declare intentional removals from `appsettings.json` by
+shipping `appsettings.retired-keys.json` as a root-relative artifact configuration
+file. HostAgent reads the effective declaration for the continuity gate and
+excludes it from file comparisons and writes to the deployment target.
+
+```json
+{"formatVersion": 1, "retiredKeys": ["OldSection", "Feature:OldKey"]}
+```
+
+Matching is case-insensitive. `OldSection` retires the whole top-level section.
+`Feature:OldKey` retires just that second-level key and still requires the
+`Feature` section to be present if it was present before. Settings the new
+resolution still provides remain in effect. Declarations for `AllowedHosts`,
+`Logging`, or their children are ignored, and host-owned carry-over still applies.
+
+An invalid declaration fails the deployment, including on first deploy. The
+error names the file and omits its contents.
+
+```text
+the artifact configuration file appsettings.retired-keys.json is invalid; expected a JSON object with formatVersion 1 and a retiredKeys array of one- or two-segment paths. Correct the file and retry the deployment.
+```
+
+Undeclared losses continue to use the existing message, with only undeclared
+paths listed in `<keys>` and the deployed file path in `<appsettings path>`.
+
+```text
+the previous deploy had configuration the new artifact resolution no longer provides: <keys>; refusing to silently fall back to the built-in default configuration. The currently deployed version keeps running. To continue, do one of: (1) if the app still needs those settings, add them to a config overlay (or the artifact configuration file) for this app instance so the new resolution provides them, then retry; (2) if the removal is intended, delete those sections from <appsettings path> on this host and retry the deployment
+```
 
 ## Version Policy
 
