@@ -138,4 +138,30 @@ var builder = Host.CreateDefaultBuilder(args)
         services.AddHostedService<WorkerProcessHostedService>();
     });
 
-await builder.Build().RunAsync();
+// Invalid worker settings are an expected way for a start to fail (a manager
+// that passes the wrong arguments, an operator starting the executable by
+// hand), not a crash. Left unhandled the exception reached only stderr and the
+// Windows event log - never this host's own log file - and on an interactive
+// desktop every such start left a "has stopped working" dialog holding the
+// process open until someone closed it (measured 2026-12-01: four dialogs
+// after one night of test runs that start the host without settings). The
+// start therefore ends here: the reason goes to the log file and to stderr,
+// which WorkerManager captures, and the process exits with code 1 like every
+// other failed worker start. Any other exception is still a crash.
+try
+{
+    await builder.Build().RunAsync();
+    return Environment.ExitCode;
+}
+catch (OptionsValidationException ex)
+{
+    var reason = string.Join(" ", ex.Failures);
+    LogManager.GetCurrentClassLogger().Fatal(
+        "Worker process host cannot start: invalid worker settings. {0}", reason);
+    Console.Error.WriteLine($"Worker process host cannot start: invalid worker settings. {reason}");
+    return 1;
+}
+finally
+{
+    LogManager.Shutdown();
+}

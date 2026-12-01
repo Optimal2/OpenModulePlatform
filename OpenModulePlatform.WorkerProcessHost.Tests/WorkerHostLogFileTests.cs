@@ -96,6 +96,37 @@ public sealed class WorkerHostLogFileTests : IDisposable
     }
 
     [Fact]
+    public async Task AStartWithoutWorkerSettingsEndsWithExitCodeOneAndTheReasonInTheLogFileAndOnStderr()
+    {
+        CopyHostTo(AppDirectory);
+        var info = new ProcessStartInfo(HostExecutable)
+        {
+            WorkingDirectory = AppDirectory,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardError = true
+        };
+
+        string standardError;
+        int exitCode;
+        using (var process = Process.Start(info)!)
+        {
+            var standardErrorTask = process.StandardError.ReadToEndAsync();
+            Assert.True(process.WaitForExit(60_000), "the host did not stop");
+            standardError = await standardErrorTask;
+            exitCode = process.ExitCode;
+        }
+
+        // An unhandled exception ends a .NET process with 0xE0434352 and, on an
+        // interactive desktop, a crash dialog that keeps the process open.
+        Assert.Equal(1, exitCode);
+        const string reason = "invalid worker settings. WorkerProcess:AppInstanceId must be a non-empty GUID.";
+        Assert.Contains(reason, standardError);
+        Assert.DoesNotContain("Unhandled exception", standardError);
+        Assert.True(LogContains(reason), "the reason is missing from the host's log file: " + DescribeLogs());
+    }
+
+    [Fact]
     public void DeleteExpiredFilesUsesTheRetentionBoundary()
     {
         Directory.CreateDirectory(LogDirectory);
