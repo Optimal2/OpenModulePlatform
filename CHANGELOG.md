@@ -131,6 +131,9 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Changed
 
+- **Content Web App configuration.** The artifact declares `ContentWebAppModule:HomeSlug`
+  as retired so HostAgent accepts its removal during deployment.
+
 - **Plain OMP versions.** The version bump tool requires plain
   major.minor.patch (X.Y.Z) and refuses prerelease and build suffixes before
   writing any files.

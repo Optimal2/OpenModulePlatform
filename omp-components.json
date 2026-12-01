@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "repositoryKey": "openmoduleplatform",
-  "repositoryVersion": "0.3.1147",
+  "repositoryVersion": "0.3.1148",
   "moduleDefinitions": [
     {
       "moduleKey": "omp_core",
@@ -30,7 +30,7 @@
     },
     {
       "moduleKey": "content_webapp",
-      "definitionVersion": "0.3.263",
+      "definitionVersion": "0.3.264",
       "path": "OpenModulePlatform.Web.ContentWebAppModule/content_webapp.module-definition.json"
     },
     {
@@ -198,7 +198,7 @@
       "appKey": "content_webapp_webapp",
       "packageType": "web-app",
       "targetName": "content-webapp",
-      "version": "0.3.418",
+      "version": "0.3.419",
       "projectPath": "OpenModulePlatform.Web.ContentWebAppModule",
       "relativePathTemplate": "content-webapp/web/{version}",
       "packageFileTemplate": "payload/OpenModulePlatform.Web.ContentWebAppModule.zip",
@@ -206,6 +206,10 @@
         {
           "relativePath": "appsettings.json",
           "sourcePath": "OpenModulePlatform.Web.ContentWebAppModule/Packaging/appsettings.json"
+        },
+        {
+          "relativePath": "appsettings.retired-keys.json",
+          "sourcePath": "OpenModulePlatform.Web.ContentWebAppModule/Packaging/appsettings.retired-keys.json"
         }
       ],
       "minModuleDefinitionVersion": "0.3.261"
