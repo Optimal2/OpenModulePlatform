@@ -450,6 +450,13 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Fixed
 
+- **Config setting picker items line up.** On Admin > Configuration, a setting
+  whose key, category and description were all short was drawn indented
+  compared with its neighbours. The Portal's global button rule centers
+  content, and on the picker's grid buttons that centered the whole text
+  column instead of letting it fill the card. The column now always fills the
+  card, so every item starts at the same left edge.
+
 - **Log text search keeps its path and live text.** The Clear links on the user
   log and system log include the request path base, so they keep the other
   filters and remove Q when the Portal is hosted below a sub-path. During

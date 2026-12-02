@@ -2804,6 +2804,15 @@ code {
     min-height: 440px;
 }
 
+/* A picker item is a <button> laid out as a grid with one implicit column.
+   The global button rule above centers content (justify-content: center), and
+   on a grid that stops the column from filling the card: it shrinks to the
+   widest line and is centered, so an item whose texts are all short looked
+   indented while its neighbours did not. Stretch the column instead. */
+.column-list-picker__item {
+    justify-content: stretch;
+}
+
 .config-settings-picker__list {
     max-height: 640px;
 }
