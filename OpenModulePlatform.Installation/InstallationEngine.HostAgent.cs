@@ -125,7 +125,9 @@ public static partial class InstallationEngine
                 CreateService(hostAgent, serviceIdentity, executablePath, serviceAccountPassword);
             }
 
-            RunProcess(GetScPath(), HostAgentSelfUpgradeService.CreateServiceRecoveryArguments(serviceIdentity.ServiceName));
+            ApplyHostAgentServiceRecovery(
+                serviceIdentity.ServiceName,
+                (fileName, arguments) => RunProcess(fileName, arguments));
 
             if (hostAgent.StartService)
             {
@@ -181,6 +183,11 @@ public static partial class InstallationEngine
         InstallOutput.Info("> Run HostAgent once");
         RunProcess(executablePath, ["--run-once", $"--service-name={serviceName}"], workingDirectory: installPath);
     }
+
+    internal static void ApplyHostAgentServiceRecovery(
+        string serviceName,
+        Action<string, IReadOnlyList<string>> runProcess)
+        => runProcess(GetScPath(), HostAgentSelfUpgradeService.CreateServiceRecoveryArguments(serviceName));
 
     internal static void SynchronizeHostAgentSettings(
         JsonNode settings,

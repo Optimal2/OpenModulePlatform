@@ -18,6 +18,7 @@ public sealed class HostAgentSelfUpgradeService
 {
     private const string DefaultNLogAppName = "OpenModulePlatform.HostAgent.WindowsService";
     private const string DefaultNLogDirectory = "${basedir}/logs";
+    private const int ScServiceAlreadyRunningExitCode = 1056;
     private readonly IOptionsMonitor<HostAgentSettings> _settings;
     private readonly OmpHostArtifactRepository _repository;
     private readonly ArtifactProvisioner _provisioner;
@@ -216,7 +217,7 @@ public sealed class HostAgentSelfUpgradeService
         {
             await ValidateTakeoverReadinessAsync(settings, cancellationToken);
             // The previous HostAgent may have prepared this service without recovery actions.
-            RunScChecked(CreateServiceRecoveryArguments(_process.ServiceName));
+            ApplyTakeoverRecoveryBestEffort(_process.ServiceName, RunScChecked, _logger);
         }
         catch (Exception ex) when (IsExpectedTakeoverReadinessFailure(ex))
         {
@@ -979,6 +980,24 @@ public sealed class HostAgentSelfUpgradeService
     public static string[] CreateServiceRecoveryArguments(string serviceName)
         => ["failure", serviceName, "reset=", "86400", "actions=", "restart/5000/restart/30000/none/0"];
 
+    internal static void ApplyTakeoverRecoveryBestEffort(
+        string serviceName,
+        Action<string[]> runScChecked,
+        ILogger logger)
+    {
+        try
+        {
+            runScChecked(CreateServiceRecoveryArguments(serviceName));
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not refresh Windows service recovery actions during HostAgent takeover; continuing takeover. ServiceName={ServiceName}",
+                serviceName);
+        }
+    }
+
     internal static string[] CreateServiceArguments(
         string verb,
         string serviceName,
@@ -1472,9 +1491,17 @@ public sealed class HostAgentSelfUpgradeService
     }
 
     private static void RunScChecked(params string[] arguments)
+        => RunScChecked(WindowsServiceQuery.Run, arguments);
+
+    internal static void RunScChecked(Func<string[], ScCommandResult> scRunner, params string[] arguments)
     {
-        var result = WindowsServiceQuery.Run(arguments);
-        if (result.ExitCode != 0)
+        var result = scRunner(arguments);
+        var operation = arguments.Length > 0 ? arguments[0] : string.Empty;
+        var serviceAlreadyRunning = operation.Equals("start", StringComparison.OrdinalIgnoreCase)
+            && result.ExitCode == ScServiceAlreadyRunningExitCode;
+        // Another start request may win the race after the state query. The desired state
+        // is already reached, and the caller confirms it by waiting for RUNNING.
+        if (result.ExitCode != 0 && !serviceAlreadyRunning)
         {
             throw new InvalidOperationException($"sc.exe failed with exit code {result.ExitCode}: {result.CombinedOutput.Trim()}");
         }
