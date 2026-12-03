@@ -1491,12 +1491,13 @@ public sealed class ServiceAppDeploymentServiceTests : IDisposable
         settings.ServiceAppUserName = @"NT AUTHORITY\LocalService";
         settings.CredentialStore.AutomationMode = HostAgentCredentialAutomationModes.Full;
     }
-    private (ServiceAppDeploymentService Service, FakeOmpHostArtifactRepository Repository, FakeWindowsServiceControl Control, ServiceAppDeploymentDescriptor Deployment, string TargetPath) CreateScenario(
+    internal (ServiceAppDeploymentService Service, FakeOmpHostArtifactRepository Repository, FakeWindowsServiceControl Control, ServiceAppDeploymentDescriptor Deployment, string TargetPath) CreateScenario(
         bool startAfterDeployment = true,
         string? contentSha256 = null,
         string? deployedContentSha256 = null,
         Action<HostAgentSettings>? configure = null,
-        ILogger<ServiceAppDeploymentService>? logger = null)
+        ILogger<ServiceAppDeploymentService>? logger = null,
+        IServiceProcessRuntimeProbe? processRuntimeProbe = null)
     {
         var settings = new HostAgentSettings
         {
@@ -1519,7 +1520,8 @@ public sealed class ServiceAppDeploymentServiceTests : IDisposable
             repository,
             credentialStore,
             logger ?? NullLogger<ServiceAppDeploymentService>.Instance,
-            control);
+            control,
+            processRuntimeProbe);
 
         var (deployment, targetPath) = CreateAlreadyAppliedDeployment(contentSha256, deployedContentSha256);
         repository.DesiredServiceAppDeployments.Add(deployment);
@@ -1598,14 +1600,16 @@ public sealed class ServiceAppDeploymentServiceTests : IDisposable
         return (deployment, targetPath);
     }
 
-    private sealed class CaptureLogger : ILogger<ServiceAppDeploymentService>
+    internal sealed class CaptureLogger : ILogger<ServiceAppDeploymentService>
     {
         public List<string> ConnectionWarnings { get; } = [];
+        public List<(LogLevel Level, string Message, Exception? Exception)> Entries { get; } = [];
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public bool IsEnabled(LogLevel logLevel) => true;
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
             var message = formatter(state, exception);
+            Entries.Add((logLevel, message, exception));
             if (logLevel == LogLevel.Warning && message.Contains("ConnectionStrings:OmpDb", StringComparison.Ordinal))
             {
                 ConnectionWarnings.Add(message);
@@ -1613,10 +1617,11 @@ public sealed class ServiceAppDeploymentServiceTests : IDisposable
         }
     }
 
-    private sealed class FakeWindowsServiceControl : IWindowsServiceControl
+    internal sealed class FakeWindowsServiceControl : IWindowsServiceControl
     {
         private readonly Dictionary<string, string> _states = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> _executablePaths = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, int> _processIds = new(StringComparer.OrdinalIgnoreCase);
 
         public List<string> StartAttempts { get; } = [];
         public List<string> StopAttempts { get; } = [];
@@ -1654,6 +1659,12 @@ public sealed class ServiceAppDeploymentServiceTests : IDisposable
 
         public void SetExecutablePath(string serviceName, string executablePath)
             => _executablePaths[serviceName] = executablePath;
+
+        public void SetProcessId(string serviceName, int processId)
+            => _processIds[serviceName] = processId;
+
+        public int? GetServiceProcessId(string serviceName)
+            => _processIds.TryGetValue(serviceName, out var processId) ? processId : null;
 
         public string? GetServiceState(string serviceName)
             => _states.TryGetValue(serviceName, out var state) ? state : null;

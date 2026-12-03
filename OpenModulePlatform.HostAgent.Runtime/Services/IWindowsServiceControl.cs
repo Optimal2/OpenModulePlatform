@@ -19,6 +19,12 @@ public interface IWindowsServiceControl
 
     bool IsServiceRunning(string serviceName);
 
+    /// <summary>
+    /// Returns the service process id from sc.exe queryex, or null when it cannot be
+    /// determined. A null value must be treated as an inconclusive process probe.
+    /// </summary>
+    int? GetServiceProcessId(string serviceName) => null;
+
     void StartServiceIfStopped(string serviceName, int timeoutSeconds);
 
     bool StopServiceIfRunning(string serviceName, int timeoutSeconds);

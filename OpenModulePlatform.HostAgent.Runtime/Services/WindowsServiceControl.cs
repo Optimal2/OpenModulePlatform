@@ -12,6 +12,15 @@ namespace OpenModulePlatform.HostAgent.Runtime.Services;
 public sealed class WindowsServiceControl : IWindowsServiceControl
 {
     private const int ScAccessDeniedExitCode = 5;
+    private const int ScServiceAlreadyRunningExitCode = 1056;
+    private readonly Func<string[], ScCommandResult>? _scRunner;
+
+    public WindowsServiceControl()
+    {
+    }
+
+    internal WindowsServiceControl(Func<string[], ScCommandResult> scRunner)
+        => _scRunner = scRunner;
 
     public static WindowsServiceControl Instance { get; } = new();
 
@@ -38,6 +47,33 @@ public sealed class WindowsServiceControl : IWindowsServiceControl
 
     public bool IsServiceRunning(string serviceName)
         => string.Equals(GetServiceState(serviceName), "RUNNING", StringComparison.OrdinalIgnoreCase);
+
+    public int? GetServiceProcessId(string serviceName)
+    {
+        var result = RunSc("queryex", serviceName);
+        if (result.ExitCode != 0)
+        {
+            return null;
+        }
+
+        foreach (var line in result.Output.Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var separatorIndex = line.IndexOf(':');
+            if (separatorIndex < 0
+                || !line[..separatorIndex].Trim().Equals("PID", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var value = line[(separatorIndex + 1)..].Trim();
+            return int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var processId)
+                && processId > 0
+                    ? processId
+                    : null;
+        }
+
+        return null;
+    }
 
     public string? GetServiceExecutablePath(string serviceName)
     {
@@ -339,18 +375,27 @@ public sealed class WindowsServiceControl : IWindowsServiceControl
         throw new TimeoutException($"Windows service '{serviceName}' did not reach state '{desiredState}' within {timeoutSeconds} seconds.");
     }
 
-    private static ScCommandResult RunSc(params string[] arguments)
+    private ScCommandResult RunSc(params string[] arguments)
     {
+        if (_scRunner is not null)
+        {
+            return _scRunner(arguments);
+        }
+
         var result = HostAgentProcessRunner.Run(GetScPath(), arguments);
         return new ScCommandResult(result.ExitCode, result.StdOut, result.StdErr);
     }
 
-    private static void RunScChecked(params string[] arguments)
+    private void RunScChecked(params string[] arguments)
     {
         var result = RunSc(arguments);
-        if (result.ExitCode != 0)
+        var operation = arguments.Length > 0 ? arguments[0] : "unknown";
+        // Another start request may win the race after the state query. ERROR_SERVICE_ALREADY_RUNNING
+        // means the desired state has already been reached; WaitForServiceState confirms it below.
+        if (result.ExitCode != 0
+            && !(operation.Equals("start", StringComparison.OrdinalIgnoreCase)
+                && result.ExitCode == ScServiceAlreadyRunningExitCode))
         {
-            var operation = arguments.Length > 0 ? arguments[0] : "unknown";
             var serviceName = arguments.Length > 1 ? arguments[1] : null;
             throw new InvalidOperationException(CreateScFailureMessage(
                 result.ExitCode,
