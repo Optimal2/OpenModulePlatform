@@ -1154,6 +1154,12 @@ modes without reading source code. All SQL examples assume the `OpenModulePlatfo
 database and the `omp` schema. Take a database backup or run manual updates inside
 a transaction whenever possible.
 
+For a framework-dependent HostAgent or managed service whose .NET runtime
+directory was removed while its process was running, use the focused
+[runtime-directory removal runbook](runbooks/hostagent-runtime-directory-removed.md).
+It covers the exact watchdog/reconcile log lines, automatic restart limits,
+Sentinel prefix configuration, a read-only process check, and manual recovery.
+
 ### Stuck `Pending` / `Running` HostDeployments after HostAgent crash
 
 - **Symptom:** A host deployment request is not making progress. `omp.HostDeployments`

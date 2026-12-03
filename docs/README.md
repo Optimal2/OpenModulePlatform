@@ -111,6 +111,7 @@ whether the decision is implemented.
 
 ## `runbooks/` — focused incident guidance
 
+- [hostagent-runtime-directory-removed.md](runbooks/hostagent-runtime-directory-removed.md) — diagnose and recover HostAgent or a managed service after its loaded .NET runtime directory is removed.
 - [schema-ligger-efter-efter-import.md](runbooks/schema-ligger-efter-efter-import.md) — diagnose and repair a schema that lags an imported module definition.
 
 ## `quality/` — dated finding-disposition evidence
