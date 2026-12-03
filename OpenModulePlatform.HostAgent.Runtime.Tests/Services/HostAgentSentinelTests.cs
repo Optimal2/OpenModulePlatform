@@ -24,6 +24,38 @@ public sealed class HostAgentSentinelTests
     public void SelectionUsesOnlyVersionedServiceNames(string name, bool expected)
         => Assert.Equal(expected, SentinelPolicy.IsAgent(name));
 
+    [Theory]
+    [InlineData("Contoso.HostAgent.1.2.3", true)]
+    [InlineData("contoso.hostagent.10.20.300", true)]
+    [InlineData("Contoso.HostAgent.Sentinel", false)]
+    [InlineData("Contoso.HostAgent", false)]
+    [InlineData("Contoso.HostAgent.1.2.3.preview", false)]
+    [InlineData("Contoso.HostAgent.1.2.3\n", false)]
+    [InlineData("Other.Contoso.HostAgent.1.2.3", false)]
+    [InlineData("Contoso.HostAgent.1.2", false)]
+    [InlineData("ContosoXHostAgent.1.2.3", false)]
+    [InlineData("OMP.HostAgent.1.2.3", false)]
+    public void SelectionUsesConfiguredServiceNamePrefix(string name, bool expected)
+        => Assert.Equal(expected, SentinelPolicy.IsAgent(name, "Contoso.HostAgent"));
+
+    [Fact]
+    public void EvaluationUsesConfiguredPrefixAndIgnoresOtherPrefixes()
+    {
+        var result = SentinelPolicy.Evaluate(
+            [Agent("Contoso.HostAgent.1.2.3"), Agent("OMP.HostAgent.1.2.2", "Stopped", false)],
+            "Contoso.HostAgent");
+
+        Assert.Equal(0, result.EventId);
+        Assert.Contains("Contoso.HostAgent.1.2.3", result.Message);
+    }
+
+    [Fact]
+    public void ConfiguredServiceNamePrefixIsTrimmed()
+    {
+        var settings = SentinelSettings.Read(new NameValueCollection { { "ServiceNamePrefix", " Contoso.HostAgent " } });
+        Assert.Equal("Contoso.HostAgent", settings.ServiceNamePrefix);
+    }
+
     [Fact]
     public void MissingAgentIncludingSentinelOnlyProduces102()
     {
@@ -172,6 +204,25 @@ public sealed class HostAgentSentinelTests
     }
 
     [Fact]
+    public void StartBudgetAcceptsConfiguredServiceNamePrefix()
+    {
+        var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".state");
+        const string name = "Contoso.HostAgent.1.2.3";
+        try
+        {
+            var ledger = new StartAttemptLedger(path, Now, "Contoso.HostAgent");
+            ledger.Reserve(name, Now);
+
+            var restarted = new StartAttemptLedger(path, Now, "Contoso.HostAgent");
+            Assert.Equal((1, Now), restarted.Get(name));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void DuplicateIncludesStoppedOldServiceAndTakesPrecedence()
         => Assert.Equal(101, SentinelPolicy.Evaluate([Agent(), Agent("OMP.HostAgent.1.2.2", "Stopped", false)]).EventId);
 
@@ -293,6 +344,7 @@ public sealed class HostAgentSentinelTests
         {
             Assert.Equal(30, config.PollIntervalSeconds);
             Assert.Equal(10, config.OkHeartbeatMinutes);
+            Assert.Equal("OMP.HostAgent", config.ServiceNamePrefix);
             Assert.Equal(15, config.HeartbeatStaleMinutes);
             Assert.True(config.StopSelfWhenHostAgentDown);
             Assert.False(config.CheckDatabaseHeartbeat);
@@ -319,6 +371,8 @@ public sealed class HostAgentSentinelTests
     [InlineData("FaultConfirmations", "11")]
     [InlineData("FaultRecheckSeconds", "0")]
     [InlineData("StartAttempts", "0")]
+    [InlineData("ServiceNamePrefix", "")]
+    [InlineData("ServiceNamePrefix", " ")]
     [InlineData("StartHostAgentAfterFailedStart", "1")]
     [InlineData("StopSelfWhenHostAgentDown", "1")]
     [InlineData("CheckDatabaseHeartbeat", "")]

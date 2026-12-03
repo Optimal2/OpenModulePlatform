@@ -29,9 +29,10 @@ namespace OpenModulePlatform.HostAgent.Sentinel
 
     internal static class SentinelPolicy
     {
-        private static readonly Regex AgentName = new Regex(@"\AOMP\.HostAgent\.\d+\.\d+\.\d+\z",
-            RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
-        public static bool IsAgent(string name) => name != null && AgentName.IsMatch(name);
+        public static bool IsAgent(string name, string serviceNamePrefix = SentinelSettings.DefaultServiceNamePrefix)
+            => name != null && !string.IsNullOrEmpty(serviceNamePrefix)
+                && Regex.IsMatch(name, @"\A" + Regex.Escape(serviceNamePrefix) + @"\.\d+\.\d+\.\d+\z",
+                    RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
         public static bool IsStopped(AgentSnapshot agent)
             => agent != null && agent.Status == "Stopped" && !agent.ProcessAlive;
@@ -75,9 +76,10 @@ namespace OpenModulePlatform.HostAgent.Sentinel
             return false;
         }
 
-        public static Observation Evaluate(IEnumerable<AgentSnapshot> services)
+        public static Observation Evaluate(IEnumerable<AgentSnapshot> services,
+            string serviceNamePrefix = SentinelSettings.DefaultServiceNamePrefix)
         {
-            var agents = services.Where(s => IsAgent(s.Name)).ToArray();
+            var agents = services.Where(s => IsAgent(s.Name, serviceNamePrefix)).ToArray();
             if (agents.Length == 0) return new Observation(102, "No versioned HostAgent service exists.");
             if (agents.Length > 1) return new Observation(101,
                 "Multiple HostAgent services: " + string.Join(", ", agents.Select(s => s.Name)) + ".");

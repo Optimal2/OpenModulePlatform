@@ -11,14 +11,17 @@ namespace OpenModulePlatform.HostAgent.Sentinel
     {
         private readonly string path;
         private readonly DateTime bootUtc;
+        private readonly string serviceNamePrefix;
         private readonly Dictionary<string, (int Count, DateTime LastUtc)> attempts =
             new Dictionary<string, (int Count, DateTime LastUtc)>(StringComparer.OrdinalIgnoreCase);
         private bool currentBoot;
 
-        public StartAttemptLedger(string path, DateTime bootUtc)
+        public StartAttemptLedger(string path, DateTime bootUtc,
+            string serviceNamePrefix = SentinelSettings.DefaultServiceNamePrefix)
         {
             this.path = path;
             this.bootUtc = bootUtc;
+            this.serviceNamePrefix = serviceNamePrefix;
             try
             {
                 using (var reader = File.OpenText(path))
@@ -30,7 +33,7 @@ namespace OpenModulePlatform.HostAgent.Sentinel
                     for (var line = reader.ReadLine(); line != null; line = reader.ReadLine())
                     {
                         var fields = line.Split(' ');
-                        if (fields.Length != 2 || !SentinelPolicy.IsAgent(fields[0]))
+                        if (fields.Length != 2 || !SentinelPolicy.IsAgent(fields[0], serviceNamePrefix))
                             throw new InvalidDataException("Invalid Sentinel start-attempt state.");
                         var previous = Get(fields[0]);
                         attempts[fields[0]] = (previous.Count + 1, ReadTime(fields[1]));

@@ -6,8 +6,13 @@ Installs the independent, fixed-name HostAgent alarm service on this machine.
 Run on the host after upgrading HostAgent to a version that excludes Sentinel
 from superseded-service cleanup. No remote service or database operations are performed.
 An installed Sentinel keeps its current settings until this installer is run again.
-On reinstall, only the two start-attempt settings are updated. Remove the service
-and event source with -Uninstall; files and recovery state are retained for inspection.
+On reinstall, the service-name prefix and two start-attempt settings are updated.
+Remove the service and event source with -Uninstall; files and recovery state are
+retained for inspection.
+
+.PARAMETER ServiceNamePrefix
+HostAgent service-name prefix, without the version suffix. Must match
+HostAgent:SelfUpgrade:ServiceNamePrefix. Defaults to OMP.HostAgent.
 
 .PARAMETER StartHostAgentAfterFailedStart
 Whether Sentinel attempts to start the stopped HostAgent after SCM records a
@@ -22,6 +27,8 @@ param(
     [string]$SourceDir = '',
     [string]$InstallDir = '',
     [string]$OmpRoot = '',
+    [ValidateScript({ -not [string]::IsNullOrWhiteSpace($_) })]
+    [string]$ServiceNamePrefix = 'OMP.HostAgent',
     [ValidateSet('true', 'false')]
     [string]$StartHostAgentAfterFailedStart = 'true',
     [ValidateRange(1, [int]::MaxValue)]
@@ -32,12 +39,15 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $serviceName = 'OMP.HostAgent.Sentinel'
 $exeName = 'OpenModulePlatform.HostAgent.Sentinel.exe'
+$ServiceNamePrefix = $ServiceNamePrefix.Trim()
+$agentNamePattern = '^' + [regex]::Escape($ServiceNamePrefix) + '\.(\d+\.\d+\.\d+)$'
 
 function Set-SentinelStartSettings {
     param(
         [string]$ConfigPath,
         [string]$StartHostAgentAfterFailedStart,
-        [int]$StartAttempts
+        [int]$StartAttempts,
+        [string]$ServiceNamePrefix = ''
     )
 
     $config = New-Object System.Xml.XmlDocument
@@ -50,6 +60,9 @@ function Set-SentinelStartSettings {
     $values = [ordered]@{
         StartHostAgentAfterFailedStart = $StartHostAgentAfterFailedStart.ToLowerInvariant()
         StartAttempts = $StartAttempts.ToString([Globalization.CultureInfo]::InvariantCulture)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ServiceNamePrefix)) {
+        $values['ServiceNamePrefix'] = $ServiceNamePrefix.Trim()
     }
     foreach ($key in $values.Keys) {
         $setting = $appSettings.SelectNodes('add') |
@@ -67,7 +80,7 @@ function Set-SentinelStartSettings {
 # Resolve defaults before elevation so the child does not depend on its working directory.
 if ([string]::IsNullOrWhiteSpace($OmpRoot)) { $OmpRoot = $env:OMP_ROOT }
 if ([string]::IsNullOrWhiteSpace($OmpRoot) -and [string]::IsNullOrWhiteSpace($InstallDir)) {
-    $agents = @(Get-CimInstance Win32_Service | Where-Object { $_.Name -match '^OMP\.HostAgent\.\d+\.\d+\.\d+$' })
+    $agents = @(Get-CimInstance Win32_Service | Where-Object { $_.Name -match $agentNamePattern })
     if ($agents.Count -ne 1 -or $agents[0].PathName -notmatch '^"([^"]+)"') {
         throw 'Cannot infer OMP root from exactly one HostAgent. Pass -OmpRoot or -InstallDir.'
     }
@@ -100,6 +113,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     else {
         $arguments += @(
             '-SourceDir', ('"{0}"' -f $SourceDir)
+            '-ServiceNamePrefix', ('"{0}"' -f $ServiceNamePrefix)
             '-StartHostAgentAfterFailedStart', $StartHostAgentAfterFailedStart
             '-StartAttempts', $StartAttempts.ToString([Globalization.CultureInfo]::InvariantCulture)
         )
@@ -118,7 +132,7 @@ $binaryPath = '"{0}"' -f (Join-Path $InstallDir $exeName)
 $registered = Get-CimInstance Win32_Service -Filter "Name='OMP.HostAgent.Sentinel'"
 if (-not $Uninstall) {
     $incompatible = @(Get-CimInstance Win32_Service | Where-Object {
-        $_.Name -match '^OMP\.HostAgent\.(\d+\.\d+\.\d+)$' -and [version]$Matches[1] -lt [version]'0.3.263'
+        $_.Name -match $agentNamePattern -and [version]$Matches[1] -lt [version]'0.3.263'
     })
     if ($incompatible.Count -gt 0) {
         throw 'Upgrade HostAgent to 0.3.263 or later first. Older cleanup can delete the Sentinel service.'
@@ -173,7 +187,8 @@ if ($SourceDir.TrimEnd('\') -ne $InstallDir.TrimEnd('\')) {
     }
 }
 Set-SentinelStartSettings -ConfigPath "$destinationExe.config" `
-    -StartHostAgentAfterFailedStart $StartHostAgentAfterFailedStart -StartAttempts $StartAttempts
+    -StartHostAgentAfterFailedStart $StartHostAgentAfterFailedStart -StartAttempts $StartAttempts `
+    -ServiceNamePrefix $ServiceNamePrefix
 
 if (-not [Diagnostics.EventLog]::SourceExists($serviceName)) {
     New-EventLog -LogName Application -Source $serviceName

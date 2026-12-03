@@ -6,8 +6,11 @@ namespace OpenModulePlatform.HostAgent.Sentinel
 {
     internal sealed class SentinelSettings
     {
+        internal const string DefaultServiceNamePrefix = "OMP.HostAgent";
+
         public int PollIntervalSeconds { get; private set; }
         public int OkHeartbeatMinutes { get; private set; }
+        public string ServiceNamePrefix { get; private set; }
         public bool StopSelfWhenHostAgentDown { get; private set; }
         public bool CheckDatabaseHeartbeat { get; private set; }
         public int HeartbeatStaleMinutes { get; private set; }
@@ -27,10 +30,11 @@ namespace OpenModulePlatform.HostAgent.Sentinel
 
         public static SentinelSettings Read(NameValueCollection values)
         {
-            return new SentinelSettings
+            var settings = new SentinelSettings
             {
                 PollIntervalSeconds = Number(values, "PollIntervalSeconds", 30, 1, 3600),
                 OkHeartbeatMinutes = Number(values, "OkHeartbeatMinutes", 10, 1, 1440),
+                ServiceNamePrefix = (values["ServiceNamePrefix"] ?? DefaultServiceNamePrefix).Trim(),
                 StopSelfWhenHostAgentDown = Boolean(values, "StopSelfWhenHostAgentDown", true),
                 CheckDatabaseHeartbeat = Boolean(values, "CheckDatabaseHeartbeat", false),
                 HeartbeatStaleMinutes = Number(values, "HeartbeatStaleMinutes", 15, 1, 10080),
@@ -42,6 +46,9 @@ namespace OpenModulePlatform.HostAgent.Sentinel
                 StartHostAgentAfterFailedStart = Boolean(values, "StartHostAgentAfterFailedStart", true),
                 StartAttempts = Number(values, "StartAttempts", 3, 1, int.MaxValue)
             };
+            if (settings.ServiceNamePrefix.Length == 0)
+                throw new ArgumentException("ServiceNamePrefix must not be empty.");
+            return settings;
         }
 
         public bool DatabaseEnabled => CheckDatabaseHeartbeat && DatabaseConnectionString.Length > 0;

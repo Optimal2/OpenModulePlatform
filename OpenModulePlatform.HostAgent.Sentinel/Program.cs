@@ -67,7 +67,7 @@ namespace OpenModulePlatform.HostAgent.Sentinel
                 do
                 {
                     recheckStart = false;
-                    var snapshots = ReadAgent();
+                    var snapshots = ReadAgent(settings.ServiceNamePrefix);
                     var agent = snapshots.Count == 1 ? snapshots[0] : null;
                     if (settings.StartHostAgentAfterFailedStart && agent != null)
                     {
@@ -90,7 +90,8 @@ namespace OpenModulePlatform.HostAgent.Sentinel
                             if (bootUtc.HasValue && ReadFailedStartEvidence(agent.Name, bootUtc.Value))
                             {
                                 if (attempts == null)
-                                    attempts = new StartAttemptLedger(Path.ChangeExtension(stateFile, "start-attempts.state"), bootUtc.Value);
+                                    attempts = new StartAttemptLedger(Path.ChangeExtension(stateFile, "start-attempts.state"), bootUtc.Value,
+                                        settings.ServiceNamePrefix);
                                 var prior = attempts.Get(agent.Name);
                                 if (SentinelPolicy.EvaluateStartRecovery(agent, true, prior.Count, false, settings)
                                     == StartRecoveryAction.Attempt)
@@ -105,7 +106,7 @@ namespace OpenModulePlatform.HostAgent.Sentinel
                                             + "/" + settings.StartAttempts + " for HostAgent " + agent.Name + ". " + outcome);
                                         continue;
                                     }
-                                    snapshots = ReadAgent();
+                                    snapshots = ReadAgent(settings.ServiceNamePrefix);
                                 }
                             }
                         }
@@ -115,7 +116,7 @@ namespace OpenModulePlatform.HostAgent.Sentinel
                         attemptedAgent = null;
                     }
 
-                    var observation = SentinelPolicy.Evaluate(snapshots);
+                    var observation = SentinelPolicy.Evaluate(snapshots, settings.ServiceNamePrefix);
                     if (observation.EventId == 0 && settings.DatabaseEnabled)
                         observation = ReadDatabase(connectionString, settings.EffectiveHostKey, settings.HeartbeatStaleMinutes) ?? observation;
                     var events = state.Apply(observation, DateTime.UtcNow, settings.OkHeartbeatMinutes);
@@ -150,14 +151,14 @@ namespace OpenModulePlatform.HostAgent.Sentinel
             }
         }
 
-        private static List<AgentSnapshot> ReadAgent()
+        private static List<AgentSnapshot> ReadAgent(string serviceNamePrefix)
         {
             var snapshots = new List<AgentSnapshot>();
             foreach (var service in ServiceController.GetServices())
             {
                 using (service)
                 {
-                    if (!SentinelPolicy.IsAgent(service.ServiceName)) continue;
+                    if (!SentinelPolicy.IsAgent(service.ServiceName, serviceNamePrefix)) continue;
                     var snapshot = new AgentSnapshot { Name = service.ServiceName, Status = "Unknown" };
                     snapshots.Add(snapshot);
                     try
