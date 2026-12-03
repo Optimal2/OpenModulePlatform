@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "repositoryKey": "openmoduleplatform",
-  "repositoryVersion": "0.3.1152",
+  "repositoryVersion": "0.3.1153",
   "moduleDefinitions": [
     {
       "moduleKey": "omp_core",
@@ -161,7 +161,7 @@
       "registrationMode": "bootstrap",
       "packageType": "service-app",
       "targetName": "omp-hostagent-sentinel",
-      "version": "1.0.18",
+      "version": "1.0.19",
       "projectPath": "OpenModulePlatform.HostAgent.Sentinel",
       "packageFileTemplate": "payload/OpenModulePlatform.HostAgent.Sentinel.zip"
     },
