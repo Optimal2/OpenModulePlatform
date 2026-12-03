@@ -6,13 +6,14 @@ Installs the independent, fixed-name HostAgent alarm service on this machine.
 Run on the host after upgrading HostAgent to a version that excludes Sentinel
 from superseded-service cleanup. No remote service or database operations are performed.
 An installed Sentinel keeps its current settings until this installer is run again.
-On reinstall, the service-name prefix and two start-attempt settings are updated.
-Remove the service and event source with -Uninstall; files and recovery state are
+On reinstall, an omitted service-name prefix is preserved and the two start-attempt
+settings are updated. Remove the service and event source with -Uninstall; files and recovery state are
 retained for inspection.
 
 .PARAMETER ServiceNamePrefix
 HostAgent service-name prefix, without the version suffix. Must match
-HostAgent:SelfUpgrade:ServiceNamePrefix. Defaults to OMP.HostAgent.
+HostAgent:SelfUpgrade:ServiceNamePrefix. An omitted prefix preserves the installed
+value, or defaults to OMP.HostAgent when no installed value exists.
 
 .PARAMETER StartHostAgentAfterFailedStart
 Whether Sentinel attempts to start the stopped HostAgent after SCM records a
@@ -41,6 +42,32 @@ $serviceName = 'OMP.HostAgent.Sentinel'
 $exeName = 'OpenModulePlatform.HostAgent.Sentinel.exe'
 $ServiceNamePrefix = $ServiceNamePrefix.Trim()
 $agentNamePattern = '^' + [regex]::Escape($ServiceNamePrefix) + '\.(\d+\.\d+\.\d+)$'
+
+function Resolve-SentinelServiceNamePrefix {
+    param(
+        [string]$ConfigPath,
+        [string]$ServiceNamePrefix,
+        [switch]$PreserveExisting
+    )
+
+    if (-not $PreserveExisting) {
+        return $ServiceNamePrefix.Trim()
+    }
+    if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
+        $config = New-Object System.Xml.XmlDocument
+        $config.Load($ConfigPath)
+        $setting = $config.SelectNodes('/configuration/appSettings/add') |
+            Where-Object { $_.GetAttribute('key') -eq 'ServiceNamePrefix' } |
+            Select-Object -First 1
+        if ($null -ne $setting) {
+            $installedPrefix = $setting.GetAttribute('value')
+            if (-not [string]::IsNullOrWhiteSpace($installedPrefix)) {
+                return $installedPrefix.Trim()
+            }
+        }
+    }
+    return 'OMP.HostAgent'
+}
 
 function Set-SentinelStartSettings {
     param(
@@ -93,6 +120,10 @@ if ($InstallDir.TrimEnd('\') -eq [IO.Path]::GetPathRoot($InstallDir).TrimEnd('\'
     throw 'InstallDir must be a dedicated service directory, not a drive root.'
 }
 if (-not $Uninstall) {
+    $preserveServiceNamePrefix = -not $PSBoundParameters.ContainsKey('ServiceNamePrefix')
+    $ServiceNamePrefix = Resolve-SentinelServiceNamePrefix -ConfigPath (Join-Path $InstallDir "$exeName.config") `
+        -ServiceNamePrefix $ServiceNamePrefix -PreserveExisting:$preserveServiceNamePrefix
+    $agentNamePattern = '^' + [regex]::Escape($ServiceNamePrefix) + '\.(\d+\.\d+\.\d+)$'
     if ([string]::IsNullOrWhiteSpace($SourceDir)) {
         $SourceDir = Join-Path $PSScriptRoot '..\..\OpenModulePlatform.HostAgent.Sentinel\bin\Release\net48'
     }

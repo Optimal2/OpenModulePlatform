@@ -65,3 +65,61 @@ Describe 'Sentinel installer start settings' {
         $config.SelectSingleNode("//add[@key='StartAttempts']").GetAttribute('value') | Should -Be '5'
     }
 }
+
+Describe 'Sentinel installer service-name prefix' {
+    BeforeAll {
+        $sourcePath = Join-Path $PSScriptRoot '..\scripts\omp\Install-HostAgentSentinel.ps1'
+        $tokens = $null
+        $errors = $null
+        $installer = [System.Management.Automation.Language.Parser]::ParseFile($sourcePath, [ref]$tokens, [ref]$errors)
+        $errors.Count | Should -Be 0
+        $definition = $installer.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq 'Resolve-SentinelServiceNamePrefix'
+        }, $true)
+        $definition | Should -Not -BeNullOrEmpty
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+
+    It 'preserves an existing custom prefix when the parameter is omitted' {
+        $configPath = Join-Path $TestDrive 'custom.exe.config'
+        [IO.File]::WriteAllText($configPath, @'
+<configuration>
+  <appSettings>
+    <add key="ServiceNamePrefix" value="Contoso.HostAgent" />
+  </appSettings>
+</configuration>
+'@)
+
+        $resolved = Resolve-SentinelServiceNamePrefix -ConfigPath $configPath `
+            -ServiceNamePrefix 'OMP.HostAgent' -PreserveExisting
+
+        $resolved | Should -BeExactly 'Contoso.HostAgent'
+    }
+
+    It 'uses an explicit prefix instead of the installed value' {
+        $configPath = Join-Path $TestDrive 'override.exe.config'
+        [IO.File]::WriteAllText($configPath, @'
+<configuration>
+  <appSettings>
+    <add key="ServiceNamePrefix" value="Contoso.HostAgent" />
+  </appSettings>
+</configuration>
+'@)
+
+        $resolved = Resolve-SentinelServiceNamePrefix -ConfigPath $configPath `
+            -ServiceNamePrefix 'Contoso.CustomHostAgent'
+
+        $resolved | Should -BeExactly 'Contoso.CustomHostAgent'
+    }
+
+    It 'uses the default prefix when no installed value exists' {
+        $configPath = Join-Path $TestDrive 'missing.exe.config'
+
+        $resolved = Resolve-SentinelServiceNamePrefix -ConfigPath $configPath `
+            -ServiceNamePrefix 'OMP.HostAgent' -PreserveExisting
+
+        $resolved | Should -BeExactly 'OMP.HostAgent'
+    }
+}

@@ -14,7 +14,9 @@ namespace OpenModulePlatform.HostAgent.Sentinel
         private readonly string serviceNamePrefix;
         private readonly Dictionary<string, (int Count, DateTime LastUtc)> attempts =
             new Dictionary<string, (int Count, DateTime LastUtc)>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<string> currentBootLines = new List<string>();
         private bool currentBoot;
+        private bool rewriteRequired;
 
         public StartAttemptLedger(string path, DateTime bootUtc,
             string serviceNamePrefix = SentinelSettings.DefaultServiceNamePrefix)
@@ -33,10 +35,18 @@ namespace OpenModulePlatform.HostAgent.Sentinel
                     for (var line = reader.ReadLine(); line != null; line = reader.ReadLine())
                     {
                         var fields = line.Split(' ');
-                        if (fields.Length != 2 || !SentinelPolicy.IsAgent(fields[0], serviceNamePrefix))
+                        if (fields.Length != 2 || string.IsNullOrWhiteSpace(fields[0]))
                             throw new InvalidDataException("Invalid Sentinel start-attempt state.");
+                        var lastUtc = ReadTime(fields[1]);
+                        if (!SentinelPolicy.IsAgent(fields[0], serviceNamePrefix))
+                        {
+                            // A prefix change makes these entries stale, not corrupt.
+                            rewriteRequired = true;
+                            continue;
+                        }
                         var previous = Get(fields[0]);
-                        attempts[fields[0]] = (previous.Count + 1, ReadTime(fields[1]));
+                        attempts[fields[0]] = (previous.Count + 1, lastUtc);
+                        currentBootLines.Add(line);
                     }
                 }
             }
@@ -51,15 +61,22 @@ namespace OpenModulePlatform.HostAgent.Sentinel
 
         public void Reserve(string serviceName, DateTime nowUtc)
         {
-            using (var stream = new FileStream(path, currentBoot ? FileMode.Append : FileMode.Create, FileAccess.Write))
+            var line = serviceName + " " + nowUtc.Ticks.ToString(CultureInfo.InvariantCulture);
+            using (var stream = new FileStream(path, currentBoot && !rewriteRequired ? FileMode.Append : FileMode.Create, FileAccess.Write))
             using (var writer = new StreamWriter(stream))
             {
-                if (!currentBoot) writer.WriteLine(bootUtc.Ticks.ToString(CultureInfo.InvariantCulture));
-                writer.WriteLine(serviceName + " " + nowUtc.Ticks.ToString(CultureInfo.InvariantCulture));
+                if (!currentBoot || rewriteRequired)
+                {
+                    writer.WriteLine(bootUtc.Ticks.ToString(CultureInfo.InvariantCulture));
+                    foreach (var existingLine in currentBootLines) writer.WriteLine(existingLine);
+                }
+                writer.WriteLine(line);
                 writer.Flush();
                 stream.Flush(true);
             }
+            currentBootLines.Add(line);
             currentBoot = true;
+            rewriteRequired = false;
             var previous = Get(serviceName);
             attempts[serviceName] = (previous.Count + 1, nowUtc);
         }

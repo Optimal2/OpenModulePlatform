@@ -223,6 +223,40 @@ public sealed class HostAgentSentinelTests
     }
 
     [Fact]
+    public void StartBudgetSkipsAndDropsEntriesFromPreviousServiceNamePrefix()
+    {
+        var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".state");
+        const string oldName = "OMP.HostAgent.1.2.2";
+        const string currentName = "Contoso.HostAgent.1.2.3";
+        var previousAttempt = Now.AddSeconds(-20);
+        try
+        {
+            File.WriteAllLines(path,
+            [
+                Now.Ticks.ToString(),
+                oldName + " " + Now.AddSeconds(-30).Ticks,
+                currentName + " " + previousAttempt.Ticks
+            ]);
+
+            var ledger = new StartAttemptLedger(path, Now, "Contoso.HostAgent");
+            Assert.Equal(0, ledger.Get(oldName).Count);
+            Assert.Equal((1, previousAttempt), ledger.Get(currentName));
+
+            ledger.Reserve(currentName, Now);
+
+            Assert.DoesNotContain(File.ReadLines(path),
+                line => line.StartsWith("OMP.HostAgent.", StringComparison.OrdinalIgnoreCase));
+            var reloaded = new StartAttemptLedger(path, Now, "Contoso.HostAgent");
+            Assert.Equal(0, reloaded.Get(oldName).Count);
+            Assert.Equal((2, Now), reloaded.Get(currentName));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void DuplicateIncludesStoppedOldServiceAndTakesPrecedence()
         => Assert.Equal(101, SentinelPolicy.Evaluate([Agent(), Agent("OMP.HostAgent.1.2.2", "Stopped", false)]).EventId);
 
