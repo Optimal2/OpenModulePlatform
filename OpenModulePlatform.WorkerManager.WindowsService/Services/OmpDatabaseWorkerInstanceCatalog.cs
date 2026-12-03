@@ -19,15 +19,18 @@ public sealed class OmpDatabaseWorkerInstanceCatalog : IWorkerInstanceCatalog
     private readonly SqlConnectionFactory _db;
     private readonly IOptionsMonitor<WorkerManagerSettings> _settings;
     private readonly ILogger<OmpDatabaseWorkerInstanceCatalog> _logger;
+    private readonly BrokenWorkerCatalogRowLogThrottle _brokenRowLogThrottle;
 
     public OmpDatabaseWorkerInstanceCatalog(
         SqlConnectionFactory db,
         IOptionsMonitor<WorkerManagerSettings> settings,
-        ILogger<OmpDatabaseWorkerInstanceCatalog> logger)
+        ILogger<OmpDatabaseWorkerInstanceCatalog> logger,
+        TimeProvider? timeProvider = null)
     {
         _db = db;
         _settings = settings;
         _logger = logger;
+        _brokenRowLogThrottle = new BrokenWorkerCatalogRowLogThrottle(timeProvider);
     }
 
     public async Task<IReadOnlyList<DesiredWorkerInstance>> GetDesiredWorkersAsync(CancellationToken cancellationToken)
@@ -205,6 +208,7 @@ ORDER BY SortOrder, WorkerInstanceKey, WorkerInstanceId;";
 
         var desired = new List<DesiredWorkerInstance>();
         var seen = new HashSet<Guid>();
+        var brokenWorkerInstanceIds = new HashSet<Guid>();
 
         await using var conn = _db.Create();
         await conn.OpenAsync(cancellationToken);
@@ -249,17 +253,15 @@ ORDER BY SortOrder, WorkerInstanceKey, WorkerInstanceId;";
             }
             else
             {
-                _logger.LogError(
-                    "Skipping a broken worker catalog row; reconciliation continues for the remaining rows. HostKey={HostKey}, RuntimeKind={RuntimeKind}, AppInstanceId={AppInstanceId}, WorkerInstanceId={WorkerInstanceId}, ArtifactId={ArtifactId}, PackageType={PackageType}, Problem={Problem}",
-                    hostKey,
-                    runtimeKind,
-                    row.AppInstanceId,
-                    row.WorkerInstanceId,
-                    row.ArtifactId,
-                    row.PackageType,
-                    problem);
+                // The refusal stays: the row is skipped. Only the logging is
+                // rate-limited (one ERROR per problem episode, hourly repeats
+                // with the suppressed count, one INFO on recovery).
+                brokenWorkerInstanceIds.Add(row.WorkerInstanceId);
+                _brokenRowLogThrottle.ReportBrokenRow(_logger, row, problem!, hostKey, runtimeKind);
             }
         }
+
+        _brokenRowLogThrottle.ReportPassCompleted(_logger, brokenWorkerInstanceIds);
 
         _logger.LogDebug(
             "Resolved desired workers from OMP database. HostKey={HostKey}, RuntimeKind={RuntimeKind}, Count={Count}, UseHostArtifactCache={UseHostArtifactCache}",
