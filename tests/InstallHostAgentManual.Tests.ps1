@@ -34,6 +34,22 @@ Describe 'Manual HostAgent installation service and path guards' {
         . ([scriptblock]::Create($script:functionDefinitions -join [Environment]::NewLine))
     }
 
+    It 'sets crash recovery when creating or updating a HostAgent service' -ForEach @(
+        @{ Exists = $false; Verb = 'create' }
+        @{ Exists = $true; Verb = 'config' }
+    ) {
+        Mock Test-ServiceExists { $Exists }
+        Mock Invoke-ScChecked {}
+
+        Install-OrUpdateService -Name 'Contoso.HostAgent.1.2.3' -DisplayName 'Contoso HostAgent' `
+            -ExecutablePath 'C:\OMP\HostAgent.exe' -AccountName 'LocalSystem'
+
+        Should -Invoke Invoke-ScChecked -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq $Verb }
+        Should -Invoke Invoke-ScChecked -Times 1 -Exactly -ParameterFilter {
+            ($Arguments -join ' ') -eq 'failure Contoso.HostAgent.1.2.3 reset= 86400 actions= restart/5000/restart/30000/none/0'
+        }
+    }
+
     It 'excludes Sentinel from HostAgent service enumeration' {
         Mock Get-CimInstance {
             @(

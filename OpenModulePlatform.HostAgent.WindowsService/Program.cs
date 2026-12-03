@@ -62,7 +62,11 @@ var builder = Host.CreateDefaultBuilder(hostArgs)
         services.AddSingleton<DeploySetConsistencyService>();
         services.AddSingleton(TimeProvider.System);
         services.AddSingleton<HostAgentEngine>();
+        services.AddSingleton<IRuntimeDirectoryProbe, RuntimeDirectoryProbe>();
+        services.AddSingleton(sp => new RuntimeDirectoryWatchdog(
+            sp.GetRequiredService<IRuntimeDirectoryProbe>(), WriteRuntimeDirectoryError, static () => Environment.Exit(1)));
         services.AddHostedService<HostAgentHostedService>();
+        services.AddHostedService<RuntimeDirectoryMonitor>();
         services.AddHostedService<MaintenanceScanScheduler>();
         services.AddHostedService<SystemLogRetentionService>();
         if (OperatingSystem.IsWindows())
@@ -129,6 +133,23 @@ static string? GetArgumentValue(string[] args, string name)
     var prefix = name + "=";
     var match = args.FirstOrDefault(arg => arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
     return match is null ? null : match[prefix.Length..];
+}
+
+static void WriteRuntimeDirectoryError(string message)
+{
+    // Write synchronously using core library APIs. Logging providers can need other
+    // shared-runtime assemblies, and their queued messages may be lost on process exit.
+    try
+    {
+        var logDirectory = Path.Join(AppContext.BaseDirectory, "logs");
+        Directory.CreateDirectory(logDirectory);
+        File.AppendAllText(Path.Join(logDirectory, "hostagent-runtime-error.log"),
+            $"{DateTimeOffset.UtcNow:O} ERROR {message}{Environment.NewLine}");
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    {
+        // An unwritable log must not prevent service recovery.
+    }
 }
 
 static void WriteEmergencyStartupFailure(Exception exception)

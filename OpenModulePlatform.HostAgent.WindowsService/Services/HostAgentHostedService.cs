@@ -14,17 +14,20 @@ public sealed class HostAgentHostedService : BackgroundService
     private readonly HostAgentEngine _engine;
     private readonly IOptionsMonitor<HostAgentSettings> _settings;
     private readonly HostAgentProcessContext _process;
+    private readonly RuntimeDirectoryWatchdog _runtimeWatchdog;
     private readonly ILogger<HostAgentHostedService> _logger;
 
     public HostAgentHostedService(
         HostAgentEngine engine,
         IOptionsMonitor<HostAgentSettings> settings,
         HostAgentProcessContext process,
+        RuntimeDirectoryWatchdog runtimeWatchdog,
         ILogger<HostAgentHostedService> logger)
     {
         _engine = engine;
         _settings = settings;
         _process = process;
+        _runtimeWatchdog = runtimeWatchdog;
         _logger = logger;
     }
 
@@ -70,6 +73,11 @@ public sealed class HostAgentHostedService : BackgroundService
 
     private async Task RunCycleSafelyAsync(CancellationToken cancellationToken)
     {
+        if (!_runtimeWatchdog.Check())
+        {
+            return;
+        }
+
         try
         {
             await _engine.RunOnceAsync(cancellationToken);

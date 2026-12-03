@@ -122,7 +122,9 @@ public sealed class HostAgentSelfUpgradeService
             CreateTakeoverArguments(serviceName, _process.ServiceName),
             resolvedSelfUpgradeSettings,
             desired.Version,
-            settings.UseDelayedAutoStartForCustomAccounts);
+            settings.UseDelayedAutoStartForCustomAccounts,
+            WindowsServiceQuery.GetServiceState(serviceName) is not null,
+            RunScChecked);
 
         if (settings.SelfUpgrade.StartPreparedService)
         {
@@ -213,6 +215,8 @@ public sealed class HostAgentSelfUpgradeService
         try
         {
             await ValidateTakeoverReadinessAsync(settings, cancellationToken);
+            // The previous HostAgent may have prepared this service without recovery actions.
+            RunScChecked(CreateServiceRecoveryArguments(_process.ServiceName));
         }
         catch (Exception ex) when (IsExpectedTakeoverReadinessFailure(ex))
         {
@@ -938,22 +942,23 @@ public sealed class HostAgentSelfUpgradeService
     private static string[] CreateNormalArguments(string serviceName)
         => [$"--service-name={serviceName}"];
 
-    private static void EnsureService(
+    internal static void EnsureService(
         string serviceName,
         string executablePath,
         IReadOnlyList<string> arguments,
         HostAgentUpgradeSettings upgradeSettings,
         string version,
-        bool useDelayedAutoStartForCustomAccounts)
+        bool useDelayedAutoStartForCustomAccounts,
+        bool serviceExists,
+        Action<string[]> runScChecked)
     {
-        var serviceExists = WindowsServiceQuery.GetServiceState(serviceName) is not null;
         var accountName = upgradeSettings.ServiceAccountName;
         if (useDelayedAutoStartForCustomAccounts && serviceExists && string.IsNullOrWhiteSpace(accountName))
         {
             accountName = WindowsServiceControl.Instance.GetServiceStartName(serviceName);
         }
 
-        RunScChecked(CreateServiceArguments(
+        runScChecked(CreateServiceArguments(
             serviceExists ? "config" : "create",
             serviceName,
             executablePath,
@@ -967,8 +972,12 @@ public sealed class HostAgentSelfUpgradeService
             ApplyServiceAccountIfConfigured(serviceName, upgradeSettings);
         }
 
-        RunScChecked("description", serviceName, "OpenModulePlatform HostAgent runtime service.");
+        runScChecked(["description", serviceName, "OpenModulePlatform HostAgent runtime service."]);
+        runScChecked(CreateServiceRecoveryArguments(serviceName));
     }
+
+    public static string[] CreateServiceRecoveryArguments(string serviceName)
+        => ["failure", serviceName, "reset=", "86400", "actions=", "restart/5000/restart/30000/none/0"];
 
     internal static string[] CreateServiceArguments(
         string verb,

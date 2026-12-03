@@ -125,6 +125,8 @@ public static partial class InstallationEngine
                 CreateService(hostAgent, serviceIdentity, executablePath, serviceAccountPassword);
             }
 
+            RunProcess(GetScPath(), HostAgentSelfUpgradeService.CreateServiceRecoveryArguments(serviceIdentity.ServiceName));
+
             if (hostAgent.StartService)
             {
                 StartService(serviceIdentity.ServiceName);

@@ -604,6 +604,7 @@ function Install-OrUpdateService {
 
         Invoke-ScChecked -Arguments $arguments | Out-Null
         Invoke-ScChecked -Arguments @('description', $Name, 'OpenModulePlatform HostAgent runtime service.') | Out-Null
+        Invoke-ScChecked -Arguments @('failure', $Name, 'reset=', '86400', 'actions=', 'restart/5000/restart/30000/none/0') | Out-Null
     }
     finally {
         $plainPassword = $null
