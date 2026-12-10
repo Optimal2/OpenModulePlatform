@@ -1,7 +1,7 @@
 {
   "formatVersion": 1,
   "moduleKey": "omp_portal",
-  "definitionVersion": "0.3.563",
+  "definitionVersion": "0.3.564",
   "module": {
     "displayName": "OMP Portal",
     "moduleType": "WebAppModule",
@@ -43,7 +43,7 @@
       "targetName": "omp-portal",
       "relativePathTemplate": "omp-portal/web/{version}",
       "minVersion": "0.3.26",
-      "maxVersion": "0.3.999"
+      "maxVersion": "0.3.1000"
     }
   ],
   "artifactConfigurationFiles": [

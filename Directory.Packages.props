@@ -61,6 +61,14 @@
       (net10.0-windows) is exempt: that SqlClient target group takes Pkcs
       in-box from Microsoft.WindowsDesktop.App and restores no Pkcs package.
     -->
+    <!--
+      Security floor for a transitive dependency (CVE-2026-128145, fixed in
+      10.0.16). Microsoft.Data.SqlClient and Microsoft.IdentityModel.Tokens pull
+      Microsoft.Bcl.Cryptography at an older version; every project that
+      references one of those chains directly carries a matching
+      PackageReference, exactly like Pkcs above.
+    -->
+    <PackageVersion Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
     <PackageVersion Include="System.Security.Cryptography.Pkcs" Version="10.0.16" />
     <PackageVersion Include="System.Security.Cryptography.ProtectedData" Version="10.0.16" />
     <PackageVersion Include="System.Security.Permissions" Version="10.0.16" />
