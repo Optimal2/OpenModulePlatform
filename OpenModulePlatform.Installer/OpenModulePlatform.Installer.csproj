@@ -22,7 +22,7 @@
          vulnerable runtime. Pin them to the patched band; it must match the 10.0.x
          Microsoft package versions in Directory.Packages.props (enforced by
          SelfContainedRuntimeVersionTests). -->
-    <RuntimeFrameworkVersion>10.0.15</RuntimeFrameworkVersion>
+    <RuntimeFrameworkVersion>10.0.16</RuntimeFrameworkVersion>
     <DebugType>embedded</DebugType>
   </PropertyGroup>
 

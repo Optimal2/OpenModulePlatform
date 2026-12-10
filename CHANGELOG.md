@@ -6,6 +6,15 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ## [Unreleased]
 
+### Security
+
+- **.NET 10.0.16 runtime band.** Central Microsoft packages and the pinned
+  self-contained installer runtime move from `10.0.15` to `10.0.16`, which
+  carries the December 2026 .NET security fixes (CVE-2026-128145,
+  CVE-2026-133285, CVE-2026-133293, CVE-2026-133297, CVE-2026-133299,
+  CVE-2026-136568, CVE-2026-136581). The recommended server runtime shown by
+  the Portal advisory follows the same band.
+
 ### Added
 
 - **Retired web app settings.** Artifact packages can declare intentional

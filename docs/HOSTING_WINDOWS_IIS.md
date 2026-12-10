@@ -30,7 +30,7 @@ Official guidance:
 
 ### .NET runtime update advisory
 
-OMP is built against the latest .NET security release. The recommended runtime is the central Microsoft package version (currently `10.0.15`), stamped into every assembly as `AssemblyMetadata("OmpRecommendedDotNetRuntime", ...)`.
+OMP is built against the latest .NET security release. The recommended runtime is the central Microsoft package version (currently `10.0.16`), stamped into every assembly as `AssemblyMetadata("OmpRecommendedDotNetRuntime", ...)`.
 
 Servers are never required to match: framework-dependent apps keep running on any installed `10.0.x` hosting bundle, and nothing refuses to start. The self-contained installer carries its own pinned runtime.
 
