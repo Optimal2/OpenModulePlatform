@@ -608,7 +608,7 @@ public sealed partial class ContentEditorRoundTripTests
             var candidate = directory.FullName;
             foreach (var segment in relativePath)
             {
-                candidate = Path.Combine(candidate, segment);
+                candidate = Path.Join(candidate, segment);
             }
 
             if (File.Exists(candidate))

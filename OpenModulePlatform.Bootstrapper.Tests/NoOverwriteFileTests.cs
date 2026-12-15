@@ -475,7 +475,7 @@ public sealed class NoOverwriteFileTests : IDisposable
         // of reporting a replacement that never happened.
         var path = Path.Join(_testRoot, "package.zip");
         FileStream? reader = null;
-        var readerReleased = new ManualResetEventSlim(false);
+        Thread? readerReleaser = null;
         var claimStillVisible = false;
         var retryObserved = false;
         Exception? publishException;
@@ -531,7 +531,6 @@ public sealed class NoOverwriteFileTests : IDisposable
                                 // hangs, and let the assertion below say why.
                                 reader?.Dispose();
                                 reader = null;
-                                readerReleased.Set();
                                 return;
                             }
 
@@ -541,19 +540,25 @@ public sealed class NoOverwriteFileTests : IDisposable
                         retryObserved = true;
                         reader?.Dispose();
                         reader = null;
-                        readerReleased.Set();
                     })
                     {
                         IsBackground = true,
                         Name = "NoOverwriteFile claim reader release"
                     };
                     releaser.Start();
+                    readerReleaser = releaser;
                 }));
         }
         finally
         {
-            reader?.Dispose();
-            readerReleased.Wait(TimeSpan.FromSeconds(10));
+            if (readerReleaser is null)
+            {
+                reader?.Dispose();
+            }
+            else
+            {
+                Assert.True(readerReleaser.Join(TimeSpan.FromSeconds(35)), "The claim reader did not finish releasing.");
+            }
         }
 
         // The measured state: the released claim still owns the name.

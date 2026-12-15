@@ -8,7 +8,7 @@ namespace OpenModulePlatform.HostAgent.Runtime.Tests.Services;
 public sealed class ConfigurationContinuityGateRetiredKeysTests : IDisposable
 {
     private const string RetiredKeysFileName = "appsettings.retired-keys.json";
-    private readonly string _root = Path.Combine(Path.GetTempPath(), $"OmpRetiredKeysTests-{Guid.NewGuid():N}");
+    private readonly string _root = Path.Join(Path.GetTempPath(), $"OmpRetiredKeysTests-{Guid.NewGuid():N}");
     private string TargetPath => Path.Join(_root, "target");
     private string AppSettingsPath => Path.Join(TargetPath, "appsettings.json");
 

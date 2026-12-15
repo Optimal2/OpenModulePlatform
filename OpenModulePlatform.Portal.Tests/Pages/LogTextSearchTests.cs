@@ -48,7 +48,7 @@ public sealed class LogTextSearchTests : IAsyncLifetime
 
         await using var conn = new SqlConnection(_connectionString);
         await conn.OpenAsync();
-        var setup = new SqlCommand("""
+        await using var setup = new SqlCommand("""
             IF SCHEMA_ID(N'omp') IS NULL EXEC(N'CREATE SCHEMA omp');
             IF SCHEMA_ID(N'logtextsearch') IS NULL EXEC(N'CREATE SCHEMA logtextsearch');
             CREATE TABLE omp.Modules (
@@ -82,9 +82,9 @@ public sealed class LogTextSearchTests : IAsyncLifetime
                    (N'testhost', N'Portal', N'Error', N'Omp.Test.Logging', N'beta marker caused a test error.');
             """, conn);
         await setup.ExecuteNonQueryAsync();
-        var activityLog = new SqlCommand(ActivityLogSql.CreateTableStatement("logtextsearch"), conn);
+        await using var activityLog = new SqlCommand(ActivityLogSql.CreateTableStatement("logtextsearch"), conn);
         await activityLog.ExecuteNonQueryAsync();
-        var entries = new SqlCommand("""
+        await using var entries = new SqlCommand("""
             INSERT [logtextsearch].[ActivityLog] (LoggedUtc, OmpUserId, Entry)
             VALUES (SYSUTCDATETIME(), 1, N'{"v":1,"event":"test.signin","summary":"alpha marker signed in from the test client."}'),
                    (SYSUTCDATETIME(), NULL, N'{"v":1,"event":"test.signout","summary":"beta marker signed out of the test client."}');

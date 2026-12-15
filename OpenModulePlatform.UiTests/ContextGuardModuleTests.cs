@@ -211,9 +211,8 @@ public sealed class ContextGuardModuleTests
         await using var host = await ContextGuardTestHost.StartAsync();
         using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
 
-        var response = await client.PostAsync(
-            host.GuardUrl + "/handoff/strict/end",
-            new FormUrlEncodedContent(new Dictionary<string, string> { ["correlation"] = "short" }));
+        using var content = new FormUrlEncodedContent(new Dictionary<string, string> { ["correlation"] = "short" });
+        using var response = await client.PostAsync(host.GuardUrl + "/handoff/strict/end", content);
 
         Assert.Equal(400, (int)response.StatusCode);
     }
@@ -224,9 +223,8 @@ public sealed class ContextGuardModuleTests
         await using var host = await ContextGuardTestHost.StartAsync();
         using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
 
-        var response = await client.PostAsync(
-            host.GuardUrl + "/handoff/closed/end",
-            new FormUrlEncodedContent(new Dictionary<string, string> { ["correlation"] = "long-correlation-value-123" }));
+        using var content = new FormUrlEncodedContent(new Dictionary<string, string> { ["correlation"] = "long-correlation-value-123" });
+        using var response = await client.PostAsync(host.GuardUrl + "/handoff/closed/end", content);
 
         Assert.Equal(404, (int)response.StatusCode);
     }
@@ -245,9 +243,8 @@ public sealed class ContextGuardModuleTests
             fields["endSecret"] = secret;
         }
 
-        var response = await client.PostAsync(
-            host.GuardUrl + "/handoff/secret/end",
-            new FormUrlEncodedContent(fields));
+        using var content = new FormUrlEncodedContent(fields);
+        using var response = await client.PostAsync(host.GuardUrl + "/handoff/secret/end", content);
 
         Assert.Equal(expectedStatus, (int)response.StatusCode);
     }
@@ -343,9 +340,8 @@ public sealed class ContextGuardModuleTests
         await using var host = await ContextGuardTestHost.StartAsync(cookieSecurePolicy: null);
         using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
 
-        var response = await client.PostAsync(
-            host.GuardUrl + "/handoff/demo",
-            new FormUrlEncodedContent(new Dictionary<string, string> { ["correlation"] = "case-secure-default" }));
+        using var content = new FormUrlEncodedContent(new Dictionary<string, string> { ["correlation"] = "case-secure-default" });
+        using var response = await client.PostAsync(host.GuardUrl + "/handoff/demo", content);
 
         Assert.Equal(303, (int)response.StatusCode);
         var cookie = HandoffSetCookie(response);
@@ -358,9 +354,8 @@ public sealed class ContextGuardModuleTests
         await using var host = await ContextGuardTestHost.StartAsync(cookieSecurePolicy: "sameAsRequest");
         using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
 
-        var response = await client.PostAsync(
-            host.GuardUrl + "/handoff/demo",
-            new FormUrlEncodedContent(new Dictionary<string, string> { ["correlation"] = "case-secure-request" }));
+        using var content = new FormUrlEncodedContent(new Dictionary<string, string> { ["correlation"] = "case-secure-request" });
+        using var response = await client.PostAsync(host.GuardUrl + "/handoff/demo", content);
 
         Assert.Equal(303, (int)response.StatusCode);
         var cookie = HandoffSetCookie(response);
@@ -399,13 +394,12 @@ public sealed class ContextGuardModuleTests
         await using var host = await ContextGuardTestHost.StartAsync();
         using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
 
-        var bigBody = await client.PostAsync(
-            host.GuardUrl + "/handoff/demo",
-            new FormUrlEncodedContent(new Dictionary<string, string>
-            {
-                ["correlation"] = "case-limit-body",
-                ["filler"] = new string('x', 70_000)
-            }));
+        using var bigBodyContent = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["correlation"] = "case-limit-body",
+            ["filler"] = new string('x', 70_000)
+        });
+        using var bigBody = await client.PostAsync(host.GuardUrl + "/handoff/demo", bigBodyContent);
         Assert.Equal(413, (int)bigBody.StatusCode);
 
         var manyFields = new Dictionary<string, string> { ["correlation"] = "case-limit-count" };
@@ -414,16 +408,16 @@ public sealed class ContextGuardModuleTests
             manyFields[$"field-{i}"] = "v";
         }
 
-        var tooMany = await client.PostAsync(host.GuardUrl + "/handoff/demo", new FormUrlEncodedContent(manyFields));
+        using var manyFieldsContent = new FormUrlEncodedContent(manyFields);
+        using var tooMany = await client.PostAsync(host.GuardUrl + "/handoff/demo", manyFieldsContent);
         Assert.Equal(413, (int)tooMany.StatusCode);
 
-        var longValue = await client.PostAsync(
-            host.GuardUrl + "/handoff/demo",
-            new FormUrlEncodedContent(new Dictionary<string, string>
-            {
-                ["correlation"] = "case-limit-value",
-                ["contextReference"] = new string('y', 9000)
-            }));
+        using var longValueContent = new FormUrlEncodedContent(new Dictionary<string, string>
+        {
+            ["correlation"] = "case-limit-value",
+            ["contextReference"] = new string('y', 9000)
+        });
+        using var longValue = await client.PostAsync(host.GuardUrl + "/handoff/demo", longValueContent);
         Assert.Equal(413, (int)longValue.StatusCode);
     }
 

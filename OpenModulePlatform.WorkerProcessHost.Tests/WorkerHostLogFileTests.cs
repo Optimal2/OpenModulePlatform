@@ -139,7 +139,7 @@ public sealed class WorkerHostLogFileTests : IDisposable
         Assert.Equal(1, WorkerHostLogFile.DeleteExpiredFiles(LogDirectory, now, TimeSpan.FromDays(WorkerHostLogFile.RetentionDays)));
         Assert.True(File.Exists(justInside));
         Assert.False(File.Exists(justOutside));
-        Assert.Equal(0, WorkerHostLogFile.DeleteExpiredFiles(Path.Combine(_root, "missing"), now, TimeSpan.FromDays(14)));
+        Assert.Equal(0, WorkerHostLogFile.DeleteExpiredFiles(Path.Join(_root, "missing"), now, TimeSpan.FromDays(14)));
     }
 
     [Fact]
@@ -150,7 +150,7 @@ public sealed class WorkerHostLogFileTests : IDisposable
 
         // The appsettings.json NLog section is not what a running host uses (the
         // code configuration is set first), but it is kept in step.
-        using var appsettings = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "appsettings.json")),
+        using var appsettings = JsonDocument.Parse(File.ReadAllText(Path.Join(AppContext.BaseDirectory, "appsettings.json")),
             new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip });
         var logfile = appsettings.RootElement.GetProperty("NLog").GetProperty("targets").GetProperty("logfile");
         Assert.Contains("${processid}", logfile.GetProperty("fileName").GetString());
@@ -189,21 +189,21 @@ public sealed class WorkerHostLogFileTests : IDisposable
         return process.Id;
     }
 
-    private string HostExecutable => Path.Combine(AppDirectory, "OpenModulePlatform.WorkerProcessHost.exe");
+    private string HostExecutable => Path.Join(AppDirectory, "OpenModulePlatform.WorkerProcessHost.exe");
 
     private static void CopyHostTo(string target)
     {
         var source = AppContext.BaseDirectory;
         foreach (var directory in Directory.EnumerateDirectories(source, "*", SearchOption.AllDirectories))
         {
-            Directory.CreateDirectory(Path.Combine(target, Path.GetRelativePath(source, directory)));
+            Directory.CreateDirectory(Path.Join(target, Path.GetRelativePath(source, directory)));
         }
 
         foreach (var file in Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories))
         {
             var relative = Path.GetRelativePath(source, file);
             if (relative.StartsWith("Logs", StringComparison.OrdinalIgnoreCase)) continue;
-            File.Copy(file, Path.Combine(target, relative), overwrite: true);
+            File.Copy(file, Path.Join(target, relative), overwrite: true);
         }
     }
 
@@ -224,7 +224,7 @@ public sealed class WorkerHostLogFileTests : IDisposable
                      $"--WorkerProcess:WorkerInstanceId={workerInstanceId}",
                      $"--WorkerProcess:WorkerInstanceKey={key}",
                      $"--WorkerProcess:WorkerTypeKey={LoggingProbeWorkerFactory.TypeKey}",
-                     $"--WorkerProcess:PluginAssemblyPath={Path.Combine(AppDirectory, Path.GetFileName(typeof(LoggingProbeWorkerFactory).Assembly.Location))}",
+                     $"--WorkerProcess:PluginAssemblyPath={Path.Join(AppDirectory, Path.GetFileName(typeof(LoggingProbeWorkerFactory).Assembly.Location))}",
                      $"--WorkerProcess:ShutdownEventName=OpenModulePlatform.WorkerShutdown.{workerInstanceId:N}"
                  })
         {
@@ -287,7 +287,7 @@ public sealed class WorkerHostLogFileTests : IDisposable
     private string Seed(string name, int days)
     {
         Directory.CreateDirectory(LogDirectory);
-        var path = Path.Combine(LogDirectory, name);
+        var path = Path.Join(LogDirectory, name);
         File.WriteAllText(path, "seed\n");
         File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-days));
         return path;

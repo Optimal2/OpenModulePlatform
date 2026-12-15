@@ -50,7 +50,11 @@ namespace OpenModulePlatform.HostAgent.Sentinel
                     }
                 }
             }
-            catch (FileNotFoundException) { }
+            catch (FileNotFoundException)
+            {
+                // A fresh ledger gets its header when the first attempt is reserved.
+                return;
+            }
         }
 
         public (int Count, DateTime LastUtc) Get(string serviceName)

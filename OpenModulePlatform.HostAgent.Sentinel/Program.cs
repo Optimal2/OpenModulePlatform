@@ -25,6 +25,7 @@ namespace OpenModulePlatform.HostAgent.Sentinel
     internal sealed class SentinelService : ServiceBase
     {
         internal const string Identity = "OMP.HostAgent.Sentinel";
+        private const int BootTimeWarningEventId = 11;
         private readonly ManualResetEvent stopping = new ManualResetEvent(false);
         private Thread worker;
         private readonly string stateFile = Path.Combine(
@@ -61,6 +62,7 @@ namespace OpenModulePlatform.HostAgent.Sentinel
                 var recheckDelay = TimeSpan.FromSeconds(settings.FaultRecheckSeconds);
                 var startGrace = TimeSpan.FromSeconds(Math.Max(settings.StartupGraceSeconds, settings.FaultRecheckSeconds));
                 DateTime? bootUtc = null;
+                var bootTimeWarningReported = false;
                 StartAttemptLedger attempts = null;
                 string attemptedAgent = null;
                 bool recheckStart;
@@ -86,7 +88,12 @@ namespace OpenModulePlatform.HostAgent.Sentinel
                         }
                         if (SentinelPolicy.IsStopped(agent))
                         {
-                            bootUtc = bootUtc ?? ReadBootTime();
+                            bootUtc = bootUtc ?? SentinelBootTime.Read(ReadBootTime, warning =>
+                            {
+                                if (bootTimeWarningReported) return;
+                                bootTimeWarningReported = true;
+                                WriteEvent(BootTimeWarningEventId, warning);
+                            });
                             if (bootUtc.HasValue && ReadFailedStartEvidence(agent.Name, bootUtc.Value))
                             {
                                 if (attempts == null)
@@ -200,19 +207,14 @@ namespace OpenModulePlatform.HostAgent.Sentinel
 
         private static DateTime? ReadBootTime()
         {
-            try
+            using (var query = new ManagementObjectSearcher("SELECT LastBootUpTime FROM Win32_OperatingSystem"))
             {
-                using (var query = new ManagementObjectSearcher("SELECT LastBootUpTime FROM Win32_OperatingSystem"))
-                {
-                    query.Options.Timeout = TimeSpan.FromSeconds(5);
-                    using (var results = query.Get())
-                    foreach (ManagementObject row in results)
-                    using (row)
-                        return ManagementDateTimeConverter.ToDateTime((string)row["LastBootUpTime"]).ToUniversalTime();
-                }
+                query.Options.Timeout = TimeSpan.FromSeconds(5);
+                using (var results = query.Get())
+                foreach (ManagementObject row in results)
+                using (row)
+                    return ManagementDateTimeConverter.ToDateTime((string)row["LastBootUpTime"]).ToUniversalTime();
             }
-            catch (Exception ex) when (ex is ManagementException || ex is COMException
-                || ex is UnauthorizedAccessException || ex is ArgumentException) { }
             return null;
         }
 
@@ -332,6 +334,7 @@ namespace OpenModulePlatform.HostAgent.Sentinel
                 if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
                 var type = eventId >= 100 && eventId != (int)StartRecoveryAction.Attempt && eventId != (int)StartRecoveryAction.Recovered
                     ? EventLogEntryType.Error : EventLogEntryType.Information;
+                if (eventId == BootTimeWarningEventId) type = EventLogEntryType.Warning;
                 if (!ReportEvent(handle, (ushort)type, 0, (uint)eventId, IntPtr.Zero, 1, 0,
                     new[] { message }, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
             }

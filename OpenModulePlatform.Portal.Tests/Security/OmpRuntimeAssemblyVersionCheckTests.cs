@@ -58,13 +58,13 @@ public sealed class OmpRuntimeAssemblyVersionCheckTests
         // check with it; otherwise /runtime-versions warns on patched hosts
         // and accepts the vulnerable band.
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "Directory.Packages.props")))
+        while (directory is not null && !File.Exists(Path.Join(directory.FullName, "Directory.Packages.props")))
         {
             directory = directory.Parent;
         }
 
         Assert.NotNull(directory);
-        var props = System.Xml.Linq.XDocument.Load(Path.Combine(directory!.FullName, "Directory.Packages.props"));
+        var props = System.Xml.Linq.XDocument.Load(Path.Join(directory!.FullName, "Directory.Packages.props"));
         var packageVersion = props.Descendants("PackageVersion")
             .Single(element => (string?)element.Attribute("Include") == OmpRuntimeAssemblyVersionCheck.NegotiateAssemblyName)
             .Attribute("Version")!.Value;

@@ -50,7 +50,10 @@ public static class OmpRuntimeAdvisory
 
             return Compare(running, recommended);
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is CustomAttributeFormatException
+            or TypeLoadException or ReflectionTypeLoadException
+            or FileNotFoundException or FileLoadException or BadImageFormatException
+            or NotSupportedException)
         {
             return new OmpRuntimeAdvisoryResult(false, running, null);
         }

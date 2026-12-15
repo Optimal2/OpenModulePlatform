@@ -67,6 +67,28 @@ public sealed class OmpRuntimeAdvisoryTests
     }
 
     [Fact]
+    public void Evaluate_UnreadableMetadataKeepsTheRunningVersion()
+    {
+        var running = new Version(10, 0, 0);
+        var result = OmpRuntimeAdvisory.Evaluate(
+            new FailingMetadataAssembly(new CustomAttributeFormatException()), running);
+
+        Assert.False(result.IsOutdated);
+        Assert.Equal(running, result.Running);
+        Assert.Null(result.Recommended);
+    }
+
+    [Fact]
+    public void Evaluate_UnexpectedMetadataReaderFailurePropagates()
+    {
+        var failure = new InvalidOperationException();
+        var assembly = new FailingMetadataAssembly(failure);
+
+        Assert.Same(failure, Assert.Throws<InvalidOperationException>(
+            () => OmpRuntimeAdvisory.Evaluate(assembly, new Version(10, 0, 0))));
+    }
+
+    [Fact]
     public void EvaluateCurrentProcess_ReadsTheWebSharedRecommendationWithoutThrowing()
     {
         var result = OmpRuntimeAdvisory.EvaluateCurrentProcess();
@@ -79,13 +101,13 @@ public sealed class OmpRuntimeAdvisoryTests
     public void StampedRecommendation_FollowsTheCentralHostingPackageVersion()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
-        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "Directory.Packages.props")))
+        while (directory is not null && !File.Exists(Path.Join(directory.FullName, "Directory.Packages.props")))
         {
             directory = directory.Parent;
         }
 
         Assert.NotNull(directory);
-        var props = XDocument.Load(Path.Combine(directory!.FullName, "Directory.Packages.props"));
+        var props = XDocument.Load(Path.Join(directory!.FullName, "Directory.Packages.props"));
         var packageVersion = props.Descendants("PackageVersion")
             .Single(element => (string?)element.Attribute("Include") == "Microsoft.Extensions.Hosting")
             .Attribute("Version")!.Value;
@@ -97,5 +119,10 @@ public sealed class OmpRuntimeAdvisoryTests
 
         Assert.NotNull(attribute);
         Assert.Equal(packageVersion, attribute!.Value);
+    }
+
+    private sealed class FailingMetadataAssembly(Exception failure) : Assembly
+    {
+        public override object[] GetCustomAttributes(Type attributeType, bool inherit) => throw failure;
     }
 }

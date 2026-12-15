@@ -775,12 +775,10 @@ public sealed class HostAgentSelfUpgradeService
     {
         JsonObject? merged = null;
         foreach (var path in new[] { "appsettings.json", "appsettings.Production.json" }
-                     .Select(fileName => Path.Join(AppContext.BaseDirectory, fileName)))
+                     .Select(fileName => Path.Join(AppContext.BaseDirectory, fileName))
+                     .Where(File.Exists))
         {
-            if (File.Exists(path))
-            {
-                merged = MergeSettingsJson(merged, File.ReadAllText(path));
-            }
+            merged = MergeSettingsJson(merged, File.ReadAllText(path));
         }
 
         return merged;

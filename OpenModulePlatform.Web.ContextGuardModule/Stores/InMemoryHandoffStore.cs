@@ -21,14 +21,7 @@ public sealed class InMemoryHandoffStore(TimeProvider timeProvider) : IHandoffSt
         {
             var now = timeProvider.GetUtcNow();
             PruneExpiredCore(now, tombstoneCapacity);
-            var pendingCount = 0;
-            foreach (var entry in _entries.Values)
-            {
-                if (entry.Payload is not null)
-                {
-                    pendingCount++;
-                }
-            }
+            var pendingCount = _entries.Values.Count(static entry => entry.Payload is not null);
 
             if (pendingCount >= pendingCapacity)
             {

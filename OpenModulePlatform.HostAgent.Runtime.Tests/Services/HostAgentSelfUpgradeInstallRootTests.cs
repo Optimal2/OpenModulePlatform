@@ -12,7 +12,7 @@ public sealed class HostAgentSelfUpgradeInstallRootTests
         var settings = new HostAgentSettings();
         var desired = new HostAgentUpgradeDescriptor
         {
-            InstallRoot = Path.Combine(Path.GetTempPath(), "database-selected-root")
+            InstallRoot = Path.Join(Path.GetTempPath(), "database-selected-root")
         };
 
         var actual = ResolveInstallRoot(settings, desired);
@@ -23,8 +23,8 @@ public sealed class HostAgentSelfUpgradeInstallRootTests
     [Fact]
     public void ResolveInstallRoot_WithLocalRoot_AllowsDatabaseChildPath()
     {
-        var localRoot = Path.Combine(Path.GetTempPath(), "configured-root");
-        var requestedRoot = Path.Combine(localRoot, "child");
+        var localRoot = Path.Join(Path.GetTempPath(), "configured-root");
+        var requestedRoot = Path.Join(localRoot, "child");
         var settings = new HostAgentSettings
         {
             ServicesRoot = localRoot

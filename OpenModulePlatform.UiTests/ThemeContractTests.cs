@@ -515,14 +515,16 @@ internal static class ThemeScenarios
     {
         const string digits = "0123456789abcdefghijklmnopqrstuvwxyz";
         var value = time.ToUnixTimeMilliseconds();
-        var text = string.Empty;
+        // A 64-bit value takes at most 13 base-36 digits.
+        Span<char> buffer = stackalloc char[13];
+        var start = buffer.Length;
         do
         {
-            text = digits[(int)(value % 36)] + text;
+            buffer[--start] = digits[(int)(value % 36)];
             value /= 36;
         }
         while (value > 0);
-        return text;
+        return new string(buffer[start..]);
     }
 
     public static async Task TextIsReadableAsync(

@@ -173,9 +173,39 @@ public sealed class HostAgentSentinelTests
     }
 
     [Fact]
+    public void UnavailableBootTimeReportsFailureAndAllowsMonitoringToContinue()
+    {
+        var warnings = new List<string>();
+        var result = SentinelBootTime.Read(
+            () => throw new UnauthorizedAccessException("sensitive exception details"),
+            warnings.Add);
+
+        Assert.Null(result);
+        var warning = Assert.Single(warnings);
+        Assert.Contains(nameof(UnauthorizedAccessException), warning);
+        Assert.DoesNotContain("sensitive exception details", warning);
+    }
+
+    [Fact]
+    public void UnavailableBootTimeStillReturnsNullWhenTheEventLogCannotBeWritten()
+    {
+        var warningAttempted = false;
+        var result = SentinelBootTime.Read(
+            () => throw new UnauthorizedAccessException(),
+            _ =>
+            {
+                warningAttempted = true;
+                throw new System.ComponentModel.Win32Exception();
+            });
+
+        Assert.True(warningAttempted);
+        Assert.Null(result);
+    }
+
+    [Fact]
     public void StartBudgetSurvivesSentinelRestartAndResetsOnWindowsBoot()
     {
-        var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".state");
+        var path = Path.Join(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".state");
         var boot = Now.AddMinutes(-5);
         var name = Agent().Name;
         var otherName = Agent("OMP.HostAgent.1.2.4").Name;
@@ -206,7 +236,7 @@ public sealed class HostAgentSentinelTests
     [Fact]
     public void StartBudgetAcceptsConfiguredServiceNamePrefix()
     {
-        var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".state");
+        var path = Path.Join(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".state");
         const string name = "Contoso.HostAgent.1.2.3";
         try
         {
@@ -225,7 +255,7 @@ public sealed class HostAgentSentinelTests
     [Fact]
     public void StartBudgetSkipsAndDropsEntriesFromPreviousServiceNamePrefix()
     {
-        var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".state");
+        var path = Path.Join(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".state");
         const string oldName = "OMP.HostAgent.1.2.2";
         const string currentName = "Contoso.HostAgent.1.2.3";
         var previousAttempt = Now.AddSeconds(-20);
@@ -371,7 +401,7 @@ public sealed class HostAgentSentinelTests
     public void DefaultsMatchShippedConfiguration()
     {
         var values = new NameValueCollection();
-        var document = XDocument.Load(Path.Combine(AppContext.BaseDirectory, "Sentinel.config"));
+        var document = XDocument.Load(Path.Join(AppContext.BaseDirectory, "Sentinel.config"));
         foreach (var add in document.Root!.Element("appSettings")!.Elements("add"))
             values.Add((string)add.Attribute("key")!, (string)add.Attribute("value")!);
         foreach (var config in new[] { SentinelSettings.Read(new NameValueCollection()), SentinelSettings.Read(values) })
