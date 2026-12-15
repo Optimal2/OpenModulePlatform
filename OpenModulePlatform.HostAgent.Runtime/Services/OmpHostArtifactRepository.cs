@@ -5,6 +5,8 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using OpenModulePlatform.Artifacts;
 using OpenModulePlatform.ModuleDefinitions;
 using OpenModulePlatform.HostAgent.Runtime.Models;
@@ -35,10 +37,17 @@ public sealed partial class OmpHostArtifactRepository : IOmpHostArtifactReposito
 
     // Short repository-local alias for the SQL connection factory; all database access still creates scoped SqlConnection instances.
     private readonly ISqlConnectionFactory _db;
+    private readonly ILogger<OmpHostArtifactRepository> _logger;
 
     public OmpHostArtifactRepository(ISqlConnectionFactory db)
+        : this(db, NullLogger<OmpHostArtifactRepository>.Instance)
+    {
+    }
+
+    public OmpHostArtifactRepository(ISqlConnectionFactory db, ILogger<OmpHostArtifactRepository> logger)
     {
         _db = db;
+        _logger = logger;
     }
 
     public string GetConfiguredConnectionString()
@@ -1249,7 +1258,13 @@ WHERE ModuleKey = @ModuleKey;";
             try
             {
                 await OpenModulePlatform.ModuleDefinitions.PlatformConfigurationMigration.ApplyForDefinitionAsync(conn, definitionJson, script.Key, ct);
-                await ExecuteSqlBatchesAsync(conn, sqlText, ct);
+                // Idempotency makes it safe to replay the script even if earlier batches committed.
+                await ModuleDefinitionSqlDeadlockRetry.ExecuteAsync(
+                    token => ExecuteSqlBatchesAsync(conn, sqlText, token),
+                    (attempt, delay) => _logger.LogWarning(
+                        "SQL deadlock in module definition script '{ScriptKey}'. Attempt {Attempt} starts in {DelaySeconds}s.",
+                        script.Key, attempt, delay.TotalSeconds),
+                    ct);
                 await CompleteModuleDefinitionSqlExecutionAsync(conn, executionId, "Succeeded", null, ct);
                 executed++;
             }
