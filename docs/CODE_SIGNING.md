@@ -6,8 +6,8 @@ before the binaries are zipped into artifact packages. Signed binaries carry a
 platform-vendor signature with an RFC 3161 timestamp, are trusted by SmartScreen
 and Smart App Control, and remain valid after certificate rotation.
 
-Signing is opt-in: without a configuration file the packaging pipeline runs
-exactly as before and produces unsigned developer builds.
+Component signing is off by default, even with a Trusted Signing configuration
+present. Enable it explicitly when building a release.
 
 ## One-time Azure setup (operator steps)
 
@@ -32,7 +32,7 @@ exactly as before and produces unsigned developer builds.
 6. **No tooling install is required** on the build machine: both
    `signtool.exe` (from the Microsoft.Windows.SDK.BuildTools package) and the
    Trusted Signing client library are downloaded from NuGet automatically on
-   first use and cached under LOCALAPPDATA.
+   first use and cached locally.
 
 ## Enable signing in the packaging pipeline
 
@@ -42,20 +42,40 @@ values:
 
 ```json
 {
-  "Endpoint": "https://weu.codesigning.azure.net",
+  "Endpoint": "https://<account-region>.codesigning.azure.net",
   "CodeSigningAccountName": "<your Trusted Signing account name>",
   "CertificateProfileName": "<your certificate profile name>"
 }
 ```
 
-The endpoint host depends on the account region (`weu` = West Europe; see the
-account overview page for the exact URI).
+Use the endpoint shown on the signing account overview. The endpoint host must
+match the account region.
 
-`package-hostagent-first.ps1` then signs every component's publish output and
-the Bootstrapper automatically before zipping. Alternatives:
+Use the release switch on the surface that builds your package.
 
-- pass `-CodeSigningConfigPath <path>` explicitly, or
-- set the `OMP_TRUSTED_SIGNING_CONFIG` environment variable.
+- **Bootstrapper CLI** accepts `--release-signing` with
+  `--refresh-and-stage-package` and `--sync-package-objects`.
+- **Bootstrapper GUI** has one **Release signing** checkbox for **Refresh +
+  stage global package** and **Sync package objects**.
+- **PowerShell** accepts `-ReleaseSigning` on
+  `scripts/deployment/package-hostagent-first.ps1` and
+  `scripts/deployment/Invoke-OmpInstallerRefresh.ps1`. The latter runs
+  `--sync-package-objects --release-signing` against the existing installer
+  package. Add `-Apply` to apply the synced release after verification succeeds.
+
+Set `OMP_TRUSTED_SIGNING_CONFIG` to use a configuration outside the source
+checkout, or pass `-CodeSigningConfigPath` to `package-hostagent-first.ps1`.
+With the switch off, each component build prints one line stating that release
+signing was not requested. The installer runner and Bootstrapper keep their
+existing configuration-gated signing. Reusing an archive preserves its existing
+signatures.
+
+With the switch on, missing or unusable configuration, a signing tool or
+authentication failure, or a payload signature that is not `Valid` fails the
+operation. The Bootstrapper rebuilds unsigned archives when a source project
+is available and refuses to ship any unverified archive. It verifies all
+selected artifact ZIPs before creating the universal package, including with
+`--skip-refresh`. Fast mode continues to apply to non-artifact objects.
 
 Sign something manually (for example a hotfix binary):
 
@@ -68,9 +88,9 @@ interactive use, or set the `AZURE_*` service principal variables.
 
 ## What gets signed
 
-Only first-party, not-yet-signed binaries matching the name patterns in
-`sign-artifacts.ps1`. The defaults cover this repository's own binaries
-(OpenModulePlatform.*, ODVGateway.*). Binaries of modules built in other
+The signing and verification steps use the same first-party filename patterns
+in `sign-artifacts.ps1`. The defaults cover OpenModulePlatform.* and ODVGateway.*
+binaries. Binaries of modules built in other
 repositories are added per machine, either with `-AdditionalIncludePattern
 'ExampleModule.*.dll','ExampleModule.*.exe'` or through the
 `codeSigning.includePatterns` array in the optional, gitignored
@@ -78,9 +98,12 @@ repositories are added per machine, either with `-AdditionalIncludePattern
 [OMP_COMPONENT_MANIFEST.md](OMP_COMPONENT_MANIFEST.md#code-signing-section)).
 An overlay that exists without `codeSigning.includePatterns` entries produces a
 warning, or an error with `-Strict`.
-Microsoft and third-party dependencies already carry valid signatures and are
-left untouched, which also keeps the signature volume well inside the Basic
-tier quota.
+Microsoft and other third-party dependencies are outside the include patterns.
+First-party binaries with a `Valid` signature are reused. A full universal
+package measured 272 first-party binaries, which costs 272 signatures when
+all are unsigned. At 5,000 signatures per month, the Basic tier covers about
+18 such release builds per month. Each copy of a DLL in a different component
+costs a signature when signed, even if those copies started with identical bytes.
 
 ## Verifying a release
 
@@ -92,3 +115,9 @@ signtool verify /pa /v <publish-folder>\OpenModulePlatform.HostAgent.WindowsServ
 A valid official release shows `Status: Valid` with a platform-vendor signer
 certificate issued by Microsoft's public trust CA and a timestamp from
 `timestamp.acs.microsoft.com`.
+
+For an opt-in live proof using an existing Azure session, run
+`scripts/deployment/Invoke-ReleaseSigningProof.ps1 -ConfigPath <path>` in
+PowerShell 7. It uses two synthetic first-party binaries and a Microsoft-signed
+DLL, checks switch-on, switch-off, and missing-configuration behavior, and uses
+at most two live signatures. The offline test suite does not run this proof.

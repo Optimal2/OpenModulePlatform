@@ -474,8 +474,8 @@ internal static partial class Program
         Console.WriteLine("  OpenModulePlatform.Bootstrapper.exe --config <bootstrap.json> --uninstall [--remove-runtime-files] [--remove-database-objects] [--yes]");
         Console.WriteLine("  OpenModulePlatform.Bootstrapper.exe --gui [--config <bootstrap.json> | --config-dir <configs>] [--payload-root <path>] [--payload-zip <zip>]");
         Console.WriteLine("  OpenModulePlatform.Bootstrapper.exe --refresh-installer-package --config <bootstrap.json> [--payload-root <path>] [--parent-process-id <pid>] [--restart-gui] [--log-file <path>]");
-        Console.WriteLine("  OpenModulePlatform.Bootstrapper.exe --sync-package-objects --config <bootstrap.json> [--payload-root <path>] [--full-content-check]");
-        Console.WriteLine("  OpenModulePlatform.Bootstrapper.exe --refresh-and-stage-package --config <bootstrap.json> [--payload-root <path>] [--full-content-check] [--skip-refresh] [--wait-for-import | --wait-for-import-seconds <n>]");
+        Console.WriteLine("  OpenModulePlatform.Bootstrapper.exe --sync-package-objects --config <bootstrap.json> [--payload-root <path>] [--full-content-check] [--release-signing]");
+        Console.WriteLine("  OpenModulePlatform.Bootstrapper.exe --refresh-and-stage-package --config <bootstrap.json> [--payload-root <path>] [--full-content-check] [--release-signing] [--skip-refresh] [--wait-for-import | --wait-for-import-seconds <n>]");
         Console.WriteLine("  OpenModulePlatform.Bootstrapper.exe --check-developer-source-status --config <bootstrap.json> [--payload-root <path>] [--json]");
         Console.WriteLine();
         Console.WriteLine("Updating an EXISTING installation:");
@@ -1045,6 +1045,8 @@ internal sealed class CliOptions
     // in this host's HostAgent import folder.
     public bool RefreshAndStagePackage { get; private init; }
 
+    public bool ReleaseSigning { get; private init; }
+
     // Build+stage from the existing data folder without refreshing it first.
     public bool SkipRefresh { get; private init; }
 
@@ -1122,6 +1124,9 @@ internal sealed class CliOptions
                     break;
                 case "--refresh-and-stage-package":
                     options.RefreshAndStagePackage = true;
+                    break;
+                case "--release-signing":
+                    options.ReleaseSigning = true;
                     break;
                 case "--check-developer-source-status":
                     options.CheckDeveloperSourceStatus = true;
@@ -1215,6 +1220,8 @@ internal sealed class CliOptions
 
         public bool RefreshAndStagePackage { get; set; }
 
+        public bool ReleaseSigning { get; set; }
+
         public bool CheckDeveloperSourceStatus { get; set; }
 
         public bool Json { get; set; }
@@ -1277,6 +1284,11 @@ internal sealed class CliOptions
                 throw new InvalidOperationException("--skip-refresh and --wait-for-import can only be used with --refresh-and-stage-package.");
             }
 
+            if (ReleaseSigning && !SyncPackageObjects && !RefreshAndStagePackage)
+            {
+                throw new InvalidOperationException("--release-signing requires --sync-package-objects or --refresh-and-stage-package.");
+            }
+
             if ((RemoveRuntimeFiles || RemoveDatabaseObjects) && !Uninstall)
             {
                 throw new InvalidOperationException("--remove-runtime-files and --remove-database-objects can only be used with --uninstall.");
@@ -1299,6 +1311,7 @@ internal sealed class CliOptions
                 RefreshInstallerPackage = RefreshInstallerPackage,
                 SyncPackageObjects = SyncPackageObjects,
                 RefreshAndStagePackage = RefreshAndStagePackage,
+                ReleaseSigning = ReleaseSigning,
                 CheckDeveloperSourceStatus = CheckDeveloperSourceStatus,
                 Json = Json,
                 SkipRefresh = SkipRefresh,

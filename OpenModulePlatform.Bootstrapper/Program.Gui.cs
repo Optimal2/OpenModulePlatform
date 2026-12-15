@@ -161,7 +161,8 @@ internal static partial class Program
                 WriteProgress,
                 quickMode: !cli.FullContentCheck,
                 skipRefresh: cli.SkipRefresh,
-                waitForImportSeconds: cli.WaitForImportSeconds);
+                waitForImportSeconds: cli.WaitForImportSeconds,
+                releaseSigning: cli.ReleaseSigning);
 
             if (result.ExitCode == 0)
             {
@@ -337,7 +338,8 @@ internal static partial class Program
             WriteProgress("> Sync installer package objects from source");
             var result = await form.SyncDeveloperPackageObjectsCoreAsync(
                 WriteProgress,
-                quickMode: !cli.FullContentCheck);
+                quickMode: !cli.FullContentCheck,
+                releaseSigning: cli.ReleaseSigning);
             foreach (var line in result.Lines)
             {
                 WriteProgress(line);
@@ -459,6 +461,11 @@ internal static partial class Program
             AutoSize = true,
             Checked = true,
             Text = "Fast mode (trust version numbers)"
+        };
+        private readonly CheckBox _releaseSigning = new()
+        {
+            AutoSize = true,
+            Text = "Release signing"
         };
         private readonly Label _developerSourceStatusLabel = new()
         {
@@ -830,6 +837,9 @@ internal static partial class Program
                 Text = "One-click flow: refreshes the object archive, creates a global universal package (latest versions, no host configuration), saves it in the exports folder, and copies it to this installation's HostAgent import folder."
             }, 1, 4);
 
+            _releaseSigning.Margin = new Padding(0, 4, 12, 4);
+            panel.Controls.Add(_releaseSigning, 0, 5);
+
             group.Controls.Add(panel);
             return group;
         }
@@ -1192,6 +1202,8 @@ internal static partial class Program
             _refreshAndStageGlobalPackageButton.Enabled = _hasDeveloperSource;
             _quickPackageObjectRefresh.Visible = _hasDeveloperSource || _hasExistingInstallation;
             _quickPackageObjectRefresh.Enabled = _hasDeveloperSource || _hasExistingInstallation;
+            _releaseSigning.Visible = _quickPackageObjectRefresh.Visible;
+            _releaseSigning.Enabled = _quickPackageObjectRefresh.Enabled;
             _developerSourceStatusLabel.ForeColor = _hasDeveloperSource ? Color.DarkGreen : SystemColors.GrayText;
             _developerSourceStatusLabel.Text += string.IsNullOrWhiteSpace(developerSourceDetails)
                 ? string.Empty
@@ -1561,7 +1573,8 @@ internal static partial class Program
                 async () =>
                 {
                     var result = await SyncDeveloperPackageObjectsCoreAsync(
-                        quickMode: _quickPackageObjectRefresh.Checked);
+                        quickMode: _quickPackageObjectRefresh.Checked,
+                        releaseSigning: _releaseSigning.Checked);
                     foreach (var line in result.Lines)
                     {
                         Console.WriteLine(line);
@@ -1612,7 +1625,8 @@ internal static partial class Program
                 "Refresh and stage failed.",
                 async () => (await RefreshAndStageGlobalPackageCoreAsync(
                     progress: null,
-                    quickMode: _quickPackageObjectRefresh.Checked)).ExitCode);
+                    quickMode: _quickPackageObjectRefresh.Checked,
+                    releaseSigning: _releaseSigning.Checked)).ExitCode);
         }
 
         /// <summary>
@@ -1642,7 +1656,8 @@ internal static partial class Program
             Action<string>? progress = null,
             bool quickMode = true,
             bool skipRefresh = false,
-            int waitForImportSeconds = 0)
+            int waitForImportSeconds = 0,
+            bool releaseSigning = false)
         {
             void Report(string message)
             {
@@ -1670,6 +1685,7 @@ internal static partial class Program
             }
 
             var importRoot = ResolveHostAgentArtifactImportPath();
+            var signing = BeginComponentSigning(releaseSigning, Report);
             var persistConfigTargets = false;
 
             // ---- Step 1: refresh the installer data folder from all source repos ----
@@ -1680,7 +1696,7 @@ internal static partial class Program
             else
             {
                 Report("> Step 1/3 refresh: updating the installer data folder from the configured source repositories.");
-                var sync = await SyncDeveloperPackageObjectsCoreAsync(progress, quickMode);
+                var sync = await SyncDeveloperPackageObjectsCoreAsync(progress, quickMode, signing);
                 foreach (var line in sync.Lines)
                 {
                     Report(line);
@@ -1783,7 +1799,7 @@ internal static partial class Program
             UniversalPackageBuildResult result;
             try
             {
-                result = CreateUniversalPackageZip(request, message => Report("> Warning: " + message));
+                result = CreateUniversalPackageZip(request, message => Report("> Warning: " + message), signing);
             }
             catch (OutputFileExistsException ex)
             {
@@ -3011,9 +3027,28 @@ internal static partial class Program
                 componentRows);
         }
 
-        internal async Task<DeveloperPackageObjectSyncResult> SyncDeveloperPackageObjectsCoreAsync(
+        private ReleaseComponentSigning? BeginComponentSigning(bool releaseSigning, Action<string> report)
+        {
+            if (releaseSigning)
+            {
+                return new ReleaseComponentSigning(ResolveDeveloperSourceRoot(throwIfMissing: true)!);
+            }
+
+            report(ReleaseComponentSigning.SkippedNotice);
+            return null;
+        }
+
+        internal Task<DeveloperPackageObjectSyncResult> SyncDeveloperPackageObjectsCoreAsync(
             Action<string>? progress = null,
-            bool quickMode = true)
+            bool quickMode = true,
+            bool releaseSigning = false)
+            => SyncDeveloperPackageObjectsCoreAsync(
+                progress, quickMode, BeginComponentSigning(releaseSigning, progress ?? Console.WriteLine));
+
+        private async Task<DeveloperPackageObjectSyncResult> SyncDeveloperPackageObjectsCoreAsync(
+            Action<string>? progress,
+            bool quickMode,
+            ReleaseComponentSigning? signing)
         {
             void Report(string message) => progress?.Invoke(message);
 
@@ -3240,10 +3275,59 @@ internal static partial class Program
                 var packageName = GetArtifactPackageFileName(component);
                 var expectedTarget = component.RelativePathTemplate.Replace("{version}", component.Version, StringComparison.OrdinalIgnoreCase);
                 var libraryPath = Path.Join(ResolvePackageArtifactsRoot(_payloadRoot), packageName);
+                var current = FindConfiguredArtifact(component);
+
+                if (signing is not null)
+                {
+                    var expectedSource = $"data/global/artifacts/{packageName}";
+                    var payloadPath = ResolvePackagePath(expectedSource);
+                    var existingPackagePaths = new List<string> { libraryPath, payloadPath };
+                    if (current is not null
+                        && string.Equals(Path.GetFileName(current.Source), packageName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        existingPackagePaths.Add(ResolvePackagePath(current.Source));
+                    }
+
+                    var signedPackage = ResolveReleaseArtifactPackage(
+                        component, packageName, artifactSearchRoots, existingPackagePaths, lines, signing);
+                    var copied = CopyFileIfDifferent(signedPackage, libraryPath);
+                    CopyArtifactBuildStampIfPresent(signedPackage, libraryPath);
+                    if (current is not null)
+                    {
+                        copied |= CopyFileIfDifferent(signedPackage, payloadPath);
+                        CopyArtifactBuildStampIfPresent(signedPackage, payloadPath);
+                        if (!string.Equals(current.Source, expectedSource, StringComparison.OrdinalIgnoreCase)
+                            || !string.Equals(current.Target, expectedTarget, StringComparison.OrdinalIgnoreCase))
+                        {
+                            current.Source = expectedSource;
+                            current.Target = expectedTarget;
+                            configUpdated = true;
+                        }
+                    }
+
+                    signing.VerifyArchive(libraryPath);
+                    if (current is not null && !string.Equals(libraryPath, payloadPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        signing.VerifyArchive(payloadPath);
+                    }
+
+                    if (copied)
+                    {
+                        lines.Add($"  UPDATED {component.ComponentKey}: copied verified release artifact {packageName}.");
+                        updated++;
+                    }
+                    else
+                    {
+                        lines.Add($"  OK      {component.ComponentKey}: verified release artifact {packageName} is current.");
+                        unchanged++;
+                    }
+
+                    continue;
+                }
+
                 var sourcePackage = quickMode || string.IsNullOrWhiteSpace(component.ProjectPath)
                     ? FindSourceArtifactPackage(packageName, artifactSearchRoots)
                     : null;
-                var current = FindConfiguredArtifact(component);
 
                 if (current is not null)
                 {
@@ -4350,7 +4434,8 @@ internal static partial class Program
             ManifestComponent component,
             string packageName,
             string packagePath,
-            List<string> lines)
+            List<string> lines,
+            bool reportReuse = true)
         {
             if (!File.Exists(packagePath))
             {
@@ -4378,7 +4463,10 @@ internal static partial class Program
                     return false;
                 }
 
-                lines.Add($"  OK      {component.ComponentKey}: source stamp matches existing artifact package; build skipped.");
+                if (reportReuse)
+                {
+                    lines.Add($"  OK      {component.ComponentKey}: source stamp matches existing artifact package; build skipped.");
+                }
                 return true;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
@@ -4888,7 +4976,8 @@ internal static partial class Program
         private string? TryBuildSourceArtifactPackage(
             ManifestComponent component,
             string packageName,
-            List<string> lines)
+            List<string> lines,
+            ReleaseComponentSigning? signing = null)
         {
             if (string.IsNullOrWhiteSpace(component.ProjectPath))
             {
@@ -4910,9 +4999,15 @@ internal static partial class Program
                 if (projectFile is not null)
                 {
                     lines.Add($"  BUILD   {component.ComponentKey}: publishing {GetDisplayPath(component.SourceRoot, projectFile)}.");
+                    var arguments = BuildDeterministicDotNetPublishArguments(component, projectFile, publishRoot);
+                    if (signing is not null)
+                    {
+                        arguments = [.. arguments, "--disable-build-servers"];
+                    }
+
                     RunProcess(
                         "dotnet",
-                        BuildDeterministicDotNetPublishArguments(component, projectFile, publishRoot),
+                        arguments,
                         workingDirectory: component.SourceRoot);
                 }
                 else
@@ -4929,13 +5024,21 @@ internal static partial class Program
 
                 OpenDocViewerArtifactIntegrity.Apply(publishRoot);
                 RemoveRuntimeConfigurationFiles(publishRoot);
+                signing?.Sign(publishRoot, lines.Add);
                 var configurationFiles = ReadArtifactConfigurationFilesForBuild(component);
+                var packagePath = signing is null ? destination : Path.Join(tempRoot, packageName);
                 new ArtifactPackageWriter().CreateFromPayloadDirectory(
                     publishRoot,
-                    destination,
+                    packagePath,
                     configurationFiles,
                     component.MinModuleDefinitionVersion,
                     component.MinWorkerHostVersion);
+                if (signing is not null)
+                {
+                    signing.VerifyArchive(packagePath);
+                    CopyFileIfDifferent(packagePath, destination);
+                }
+
                 if (configurationFiles.Count > 0)
                 {
                     lines.Add($"  BUILD   {component.ComponentKey}: packaged {configurationFiles.Count} configuration file(s) from the manifest.");
@@ -4945,7 +5048,7 @@ internal static partial class Program
                 lines.Add($"  BUILD   {component.ComponentKey}: created {destination}.");
                 return destination;
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
+            catch (Exception ex) when (signing is null && (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception))
             {
                 lines.Add($"  BUILD   {component.ComponentKey}: selective build failed: {ex.Message}");
                 return null;
@@ -4954,6 +5057,38 @@ internal static partial class Program
             {
                 DeleteDirectoryBestEffort(tempRoot);
             }
+        }
+
+        private string ResolveReleaseArtifactPackage(
+            ManifestComponent component,
+            string packageName,
+            IReadOnlyList<string> artifactSearchRoots,
+            IReadOnlyList<string> existingPackagePaths,
+            List<string> lines,
+            ReleaseComponentSigning signing)
+        {
+            var hasProject = !string.IsNullOrWhiteSpace(component.ProjectPath);
+            var candidates = existingPackagePaths.Concat(artifactSearchRoots.Select(root => Path.Join(root, packageName)))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Where(File.Exists)
+                .ToArray();
+            foreach (var candidate in candidates)
+            {
+                if ((!hasProject || TryReuseStampedArtifactPackage(component, packageName, candidate, lines, reportReuse: false))
+                    && signing.TryVerifyArchive(candidate, lines.Add))
+                {
+                    return candidate;
+                }
+            }
+
+            if (hasProject)
+            {
+                WarnWhenRebuildingUnbumpedVersion(component, candidates.FirstOrDefault(), lines);
+                return TryBuildSourceArtifactPackage(component, packageName, lines, signing)
+                    ?? throw new InvalidOperationException($"Could not build release artifact {packageName} from its declared project.");
+            }
+
+            throw new InvalidOperationException($"No verified archive for {packageName} was found. This component has no project to rebuild.");
         }
 
         private string ResolveSelectiveArtifactOutputRoot(ManifestComponent component)
@@ -6136,6 +6271,7 @@ ORDER BY ar.ArtifactId DESC;
             _primaryActionButton.Enabled = enabled;
             _refreshPackageBeforePrimaryAction.Enabled = enabled && _hasDeveloperSource;
             _quickPackageObjectRefresh.Enabled = enabled && (_hasDeveloperSource || _hasExistingInstallation);
+            _releaseSigning.Enabled = _quickPackageObjectRefresh.Enabled;
             _refreshObjectArchiveButton.Enabled = enabled && _hasDeveloperSource;
             _refreshAndStageGlobalPackageButton.Enabled = enabled && _hasDeveloperSource;
             _showAdvancedActions.Enabled = enabled;
@@ -6923,7 +7059,8 @@ ORDER BY ar.ArtifactId DESC;
 
     internal static UniversalPackageBuildResult CreateUniversalPackageZip(
         UniversalPackageBuildRequest request,
-        Action<string>? reportWarning = null)
+        Action<string>? reportWarning = null,
+        ReleaseComponentSigning? signing = null)
     {
         // Validate artifact payloads before touching the output path so a failed
         // export never leaves a truncated package behind.
@@ -6939,11 +7076,14 @@ ORDER BY ar.ArtifactId DESC;
         // name fails instead of winning silently (OutputFileExistsException) and
         // no reader sees a partial zip.
         var outputPath = Path.GetFullPath(request.OutputPath);
-        NoOverwriteFile.Write(outputPath, stream => WriteUniversalPackageZip(stream, request), reportWarning);
+        NoOverwriteFile.Write(outputPath, stream => WriteUniversalPackageZip(stream, request, signing), reportWarning);
         return new UniversalPackageBuildResult(outputPath, request.Items.Count);
     }
 
-    private static void WriteUniversalPackageZip(Stream stream, UniversalPackageBuildRequest request)
+    private static void WriteUniversalPackageZip(
+        Stream stream,
+        UniversalPackageBuildRequest request,
+        ReleaseComponentSigning? signing)
     {
         using var archive = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: true);
         var items = new JsonArray();
@@ -6960,10 +7100,16 @@ ORDER BY ar.ArtifactId DESC;
                 throw new InvalidOperationException($"Duplicate universal package item path '{item.PackagePath}'.");
             }
 
-            archive.CreateEntryFromFile(
-                item.SourcePath,
-                item.PackagePath,
-                CompressionLevel.Optimal);
+            // Deny writes and replacement between verification and copying.
+            using var sourceGuard = signing is not null && item.Kind == "artifact-package"
+                ? File.OpenRead(item.SourcePath)
+                : null;
+            if (sourceGuard is not null)
+            {
+                signing!.VerifyArchive(item.SourcePath);
+            }
+
+            archive.CreateEntryFromFile(item.SourcePath, item.PackagePath, CompressionLevel.Optimal);
             var manifestItem = new JsonObject
             {
                 ["kind"] = item.Kind,

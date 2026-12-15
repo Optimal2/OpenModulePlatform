@@ -1,5 +1,5 @@
 {
-  "Endpoint": "https://weu.codesigning.azure.net",
+  "Endpoint": "https://<account-region>.codesigning.azure.net",
   "CodeSigningAccountName": "<your Trusted Signing account name>",
   "CertificateProfileName": "<your certificate profile name>"
 }

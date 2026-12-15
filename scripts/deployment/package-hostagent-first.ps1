@@ -8,6 +8,7 @@ param(
     [string]$Version = '',
     [string]$Configuration = '',
     [string]$CodeSigningConfigPath = '',
+    [switch]$ReleaseSigning,
     [switch]$SkipRestore,
     [switch]$SkipOpenDocViewerBuild,
     [switch]$SkipOpenDocViewerNpmInstall,
@@ -19,12 +20,15 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-# Shared runtime-configuration rule (appsettings*.json, odv.site.config.js) —
+# Shared runtime-configuration rule (appsettings*.json, odv.site.config.js),
 # the canonical build-time mirror used by every packaging script (R3-G7).
 . (Join-Path $PSScriptRoot '..\omp\runtime-configuration-files.ps1')
 . (Join-Path $PSScriptRoot '..\omp\deterministic-artifact.ps1')
 # Guard in front of every "delete a root and create it again" below.
 . (Join-Path $PSScriptRoot '..\omp\Assert-SafeToClean.ps1')
+. (Join-Path $PSScriptRoot 'component-release-signing.ps1')
+
+Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode ValidateConfiguration -ConfigPath $CodeSigningConfigPath
 
 if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
     $ConfigPath = Join-Path $PSScriptRoot 'hostagent-first.local.psd1'
@@ -437,6 +441,7 @@ function Copy-AvailableArtifactPackage {
     $sourceFullPath = [System.IO.Path]::GetFullPath($Source)
     $destinationFullPath = [System.IO.Path]::GetFullPath($destination)
     if (-not [string]::Equals($sourceFullPath, $destinationFullPath, [StringComparison]::OrdinalIgnoreCase)) {
+        Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode VerifyArchive -Path $Source
         Copy-RequiredFile -Source $Source -Destination $destination
     }
 
@@ -911,6 +916,7 @@ function Copy-AdditionalArtifactFiles {
             throw "Additional artifact payload path must be relative and stay inside the package: $payloadPath"
         }
 
+        Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode VerifyArchive -Path $resolvedSource
         $destination = Join-Path $PackageRoot $payloadPath
         Copy-RequiredFile -Source $resolvedSource -Destination $destination
         Add-ArtifactEntry `
@@ -1120,6 +1126,7 @@ if ($LASTEXITCODE -ne 0) {
 
 Write-Step 'Copying component payloads'
 $componentPayloadSources = @{}
+$directComponentArchives = @()
 $componentPayloadRoot = Join-Path $buildRoot 'component-payloads'
 New-Item -ItemType Directory -Path $componentPayloadRoot -Force | Out-Null
 $workerProcessHostComponent = $components | Where-Object { $_.componentKey -eq 'omp-workerprocesshost' } | Select-Object -First 1
@@ -1229,9 +1236,12 @@ foreach ($component in $components) {
     $componentKey = [string]$component.componentKey
     $projectName = Get-ProjectNameFromComponent -RepositoryRoot $RepositoryRoot -Component $component
     $source = Join-Path $publishRoot $projectName
-    Invoke-ReleaseCodeSigning -PublishFolder $source
+    if ($ReleaseSigning -and $script:SignedPublishRoots.Add([IO.Path]::GetFullPath($source))) {
+        Invoke-OmpComponentSigning -ReleaseSigning -Mode Sign -Path $source -ConfigPath $CodeSigningConfigPath
+    }
     $payloadZip = Join-Path $componentPayloadRoot "$componentKey.zip"
     Compress-FolderToZip -Source $source -Destination $payloadZip
+    Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode VerifyArchive -Path $payloadZip
 
     if (Test-ComponentHasArtifactIdentity -Component $component) {
         $artifactPayloadZip = Join-Path $componentPayloadRoot "$componentKey.artifact.zip"
@@ -1277,6 +1287,7 @@ foreach ($component in $components) {
             # what OMP stores for later HostAgent self-upgrade.
             $bootstrapDestination = Join-Path $packageRoot $packageTemplate
             Copy-RequiredFile -Source $payloadZip -Destination $bootstrapDestination
+            $directComponentArchives += $bootstrapDestination
         }
     }
     else {
@@ -1284,6 +1295,7 @@ foreach ($component in $components) {
         # metadata remains a direct payload zip for the installer itself.
         $destination = Join-Path $packageRoot $packageTemplate
         Copy-RequiredFile -Source $payloadZip -Destination $destination
+        $directComponentArchives += $destination
         $componentPayloadSources[$componentKey] = $packageTemplate.Replace('\', '/')
     }
 }
@@ -1318,6 +1330,7 @@ if (-not (Test-Path -LiteralPath $OpenDocViewerRoot -PathType Container)) {
 Write-Host "OpenDocViewer version: $openDocViewerVersion"
 
 if (-not [string]::IsNullOrWhiteSpace($openDocViewerPackageZip)) {
+    Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode VerifyArchive -Path $openDocViewerPackageZip
     if (Test-ZipContainsEntry -ZipPath $openDocViewerPackageZip -EntryName 'omp-artifact-package.json') {
         Copy-RequiredFile -Source $openDocViewerPackageZip -Destination $openDocViewerArtifactPackagePath
     }
@@ -1345,6 +1358,7 @@ else {
 
     $openDocViewerDistZip = Join-Path $buildRoot 'OpenDocViewer.dist.zip'
     Compress-FolderToZip -Source (Join-Path $OpenDocViewerRoot 'dist') -Destination $openDocViewerDistZip
+    Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode VerifyArchive -Path $openDocViewerDistZip
     New-OpenDocViewerArtifactPackage `
         -PayloadZip $openDocViewerDistZip `
         -Destination $openDocViewerArtifactPackagePath `
@@ -1594,6 +1608,15 @@ foreach ($sourceRoot in $developerSourceRoots) {
         -ArchiveRoots $artifactArchiveRoots `
         -DestinationRoot $availableArtifactsRoot `
         -CopiedFiles $availableArtifactPackageFiles
+}
+
+if ($ReleaseSigning) {
+    $componentArchives = @($availableArtifactPackageFiles.Keys | ForEach-Object {
+        Join-Path $availableArtifactsRoot $_
+    })
+    $componentArchives += @($artifacts | ForEach-Object { Join-Path $packageRoot $_.source })
+    $componentArchives += $directComponentArchives
+    Invoke-OmpComponentSigning -ReleaseSigning -Mode VerifyArchive -Path ($componentArchives | Sort-Object -Unique)
 }
 
 $versionOverrides = @{}

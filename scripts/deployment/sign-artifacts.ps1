@@ -12,7 +12,7 @@
     Configuration is a JSON file with the signtool metadata shape:
 
         {
-          "Endpoint": "https://weu.codesigning.azure.net",
+          "Endpoint": "https://<account-region>.codesigning.azure.net",
           "CodeSigningAccountName": "<your Trusted Signing account name>",
           "CertificateProfileName": "<your certificate profile name>"
         }
@@ -49,13 +49,18 @@
 .PARAMETER Strict
     Turn the missing codeSigning.includePatterns warning into an error.
 
+.PARAMETER Mode
+    Sign signs a publish directory or binary. ValidateConfiguration checks
+    signing metadata without using Azure. VerifyArchive checks the actual
+    payload inside an artifact zip and exits 2 for an invalid signature.
+
 .PARAMETER SkipIfUnconfigured
     Exit successfully without signing when no configuration is found. Used by
     the packaging pipeline so unsigned developer builds keep working.
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][string[]]$Path,
+    [string[]]$Path = @(),
     [string]$ConfigPath = '',
     [string[]]$IncludePattern = @(
         'OpenModulePlatform.*.dll',
@@ -65,6 +70,8 @@ param(
     ),
     [string[]]$AdditionalIncludePattern = @(),
     [string]$ExternalOverlayPath = '',
+    [ValidateSet('Sign', 'ValidateConfiguration', 'VerifyArchive')]
+    [string]$Mode = 'Sign',
     [switch]$Strict,
     [switch]$SkipIfUnconfigured
 )
@@ -75,6 +82,14 @@ $ErrorActionPreference = 'Stop'
 $TrustedSigningClientVersion = '1.0.60'
 $SdkBuildToolsVersion = '10.0.26100.4948'
 $TimestampUrl = 'http://timestamp.acs.microsoft.com'
+
+function Get-SigningScratchRoot {
+    if ($env:AO_JOB_SCRATCH) {
+        return $env:AO_JOB_SCRATCH
+    }
+
+    return [IO.Path]::GetTempPath()
+}
 
 function Get-NuGetPackageCached {
     # Downloads and expands a NuGet package into the local cache once, so the
@@ -93,9 +108,17 @@ function Get-NuGetPackageCached {
         return $existing.FullName
     }
 
+    if ($env:AO_JOB_SCRATCH) {
+        $cacheRoot = Join-Path (Get-SigningScratchRoot) "nuget-tools\$PackageId\$Version"
+        $existing = Get-ChildItem -Path (Join-Path $cacheRoot $ProbePattern) -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($existing) {
+            return $existing.FullName
+        }
+    }
+
     Write-Host "Downloading $PackageId $Version from nuget.org..."
     $packageUrl = "https://www.nuget.org/api/v2/package/$PackageId/$Version"
-    $tempFile = Join-Path ([IO.Path]::GetTempPath()) ($PackageId + '-' + [Guid]::NewGuid().ToString('N') + '.zip')
+    $tempFile = Join-Path (Get-SigningScratchRoot) ($PackageId + '-' + [Guid]::NewGuid().ToString('N') + '.zip')
     try {
         Invoke-WebRequest -Uri $packageUrl -OutFile $tempFile -UseBasicParsing
         New-Item -ItemType Directory -Path $cacheRoot -Force | Out-Null
@@ -170,6 +193,20 @@ function Get-TrustedSigningDlibPath {
         -ProbePattern 'bin\x64\Azure.CodeSigning.Dlib.dll'
 }
 
+function Test-FirstPartyBinary {
+    param([string]$Name, [string[]]$Patterns)
+
+    if ([IO.Path]::GetExtension($Name) -notin @('.dll', '.exe')) {
+        return $false
+    }
+    foreach ($pattern in $Patterns) {
+        if ($Name -like $pattern) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Get-EligibleFiles {
     param(
         [string[]]$Roots,
@@ -184,21 +221,14 @@ function Get-EligibleFiles {
             $candidates = @(Get-Item -LiteralPath $root)
         }
         elseif (Test-Path -LiteralPath $root -PathType Container) {
-            $candidates = @(Get-ChildItem -LiteralPath $root -Recurse -File -Include '*.dll', '*.exe')
+            $candidates = @(Get-ChildItem -LiteralPath $root -Recurse -Force -File)
         }
         else {
             throw "Sign path was not found: $root"
         }
 
         foreach ($candidate in $candidates) {
-            $matchesPattern = $false
-            foreach ($pattern in $Patterns) {
-                if ($candidate.Name -like $pattern) {
-                    $matchesPattern = $true
-                    break
-                }
-            }
-            if (-not $matchesPattern) {
+            if (-not (Test-FirstPartyBinary -Name $candidate.Name -Patterns $Patterns)) {
                 continue
             }
 
@@ -224,24 +254,6 @@ function Get-EligibleFiles {
     # with the caller's @() it produces a single-element array containing the whole list --
     # verified by experiment, not assumed.
     return $files
-}
-
-$resolvedConfig = Resolve-SigningConfigPath -Explicit $ConfigPath
-if ($null -eq $resolvedConfig) {
-    if ($SkipIfUnconfigured) {
-        Write-Host 'Trusted Signing is not configured; skipping code signing for this run.'
-        exit 0
-    }
-
-    throw 'No Trusted Signing configuration was found. Pass -ConfigPath, set OMP_TRUSTED_SIGNING_CONFIG, or create scripts/deployment/trusted-signing.json (see trusted-signing.sample.json).'
-}
-
-$configJson = Get-Content -LiteralPath $resolvedConfig -Raw | ConvertFrom-Json
-foreach ($required in @('Endpoint', 'CodeSigningAccountName', 'CertificateProfileName')) {
-    $value = $configJson.PSObject.Properties[$required]
-    if ($null -eq $value -or [string]::IsNullOrWhiteSpace([string]$value.Value)) {
-        throw "Trusted Signing config '$resolvedConfig' is missing required property '$required'."
-    }
 }
 
 function Get-OverlayIncludePatterns {
@@ -293,7 +305,156 @@ function Get-OverlayIncludePatterns {
     return $result
 }
 
+function ConvertTo-SigningArchivePath {
+    param([string]$EntryName)
+
+    return ($EntryName.Replace('\', '/').Trim().Split(@('/'), [StringSplitOptions]::RemoveEmptyEntries) -join '/')
+}
+
+function Get-InvalidArchiveSignatures {
+    param([string]$ArchivePath, [string[]]$Patterns)
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $root = Join-Path (Get-SigningScratchRoot) ('omp-signature-check-' + [Guid]::NewGuid().ToString('N'))
+    $archive = [IO.Compression.ZipFile]::OpenRead($ArchivePath)
+    $nested = $null
+    try {
+        $null = New-Item -ItemType Directory -Path $root
+        $entries = $archive.Entries
+        $manifestEntry = $entries | Where-Object { (ConvertTo-SigningArchivePath $_.FullName) -eq 'omp-artifact-package.json' } | Select-Object -First 1
+        if ($manifestEntry) {
+            $reader = [IO.StreamReader]::new($manifestEntry.Open())
+            try {
+                $manifest = $reader.ReadToEnd() | ConvertFrom-Json
+            }
+            finally {
+                $reader.Dispose()
+            }
+            $payloadPath = ConvertTo-SigningArchivePath $manifest.payload.path
+            if ($manifest.formatVersion -ne 1 -or -not $payloadPath) {
+                throw 'The artifact archive has an invalid payload manifest.'
+            }
+            $typeProperty = $manifest.payload.PSObject.Properties['type']
+            $payloadType = if ($typeProperty) { ([string]$typeProperty.Value).Trim() } else { '' }
+            if ($payloadType -notin @('', 'zip', 'directory')) {
+                throw 'The artifact archive payload type must be directory or zip.'
+            }
+            if ($payloadType -eq 'zip' -or (-not $payloadType -and $payloadPath.EndsWith('.zip', [StringComparison]::OrdinalIgnoreCase))) {
+                $payloadEntry = $entries | Where-Object { (ConvertTo-SigningArchivePath $_.FullName) -eq $payloadPath } | Select-Object -First 1
+                if (-not $payloadEntry) {
+                    throw 'The artifact archive is missing its declared payload zip.'
+                }
+                $payloadZip = Join-Path $root 'payload.zip'
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($payloadEntry, $payloadZip)
+                $nested = [IO.Compression.ZipFile]::OpenRead($payloadZip)
+                $entries = $nested.Entries
+            }
+            else {
+                $prefix = $payloadPath.TrimEnd('/') + '/'
+                $entries = @($entries | Where-Object {
+                    $entryPath = ConvertTo-SigningArchivePath $_.FullName
+                    $entryPath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+                })
+            }
+        }
+
+        $fileCount = 0
+        foreach ($entry in $entries) {
+            if (-not $entry.Name) {
+                continue
+            }
+            $name = (ConvertTo-SigningArchivePath $entry.FullName).Split('/')[-1].TrimEnd(' ', '.')
+            $fileCount++
+            if (Test-FirstPartyBinary -Name $name -Patterns $Patterns) {
+                # Never use an archive-controlled path to write files.
+                $binary = Join-Path $root ($fileCount.ToString() + [IO.Path]::GetExtension($name))
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $binary)
+                try {
+                    $signature = Get-AuthenticodeSignature -LiteralPath $binary
+                    if ($signature.Status -ne 'Valid') {
+                        "$($entry.FullName) ($($signature.Status))"
+                    }
+                }
+                finally {
+                    Remove-Item -LiteralPath $binary -Force
+                }
+            }
+        }
+        if ($fileCount -eq 0) {
+            throw 'The artifact archive payload is empty.'
+        }
+    }
+    finally {
+        if ($nested) {
+            $nested.Dispose()
+        }
+        $archive.Dispose()
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-ValidatedSigningConfigPath {
+    $resolved = Resolve-SigningConfigPath -Explicit $ConfigPath
+    if ($null -eq $resolved) {
+        if ($SkipIfUnconfigured -and $Mode -eq 'Sign') { return $null }
+
+        throw 'No Trusted Signing configuration was found. Pass -ConfigPath, set OMP_TRUSTED_SIGNING_CONFIG, or create scripts/deployment/trusted-signing.json (see trusted-signing.sample.json).'
+    }
+
+    try {
+        $configJson = Get-Content -LiteralPath $resolved -Raw | ConvertFrom-Json
+    }
+    catch {
+        throw 'Trusted Signing configuration could not be read as JSON.'
+    }
+    foreach ($required in @('Endpoint', 'CodeSigningAccountName', 'CertificateProfileName')) {
+        $value = if ($null -ne $configJson) { $configJson.PSObject.Properties[$required] }
+        if ($null -eq $value -or $value.Value -isnot [string] -or [string]::IsNullOrWhiteSpace($value.Value)) {
+            throw "Trusted Signing configuration must provide a non-empty '$required' string."
+        }
+    }
+    $endpoint = $null
+    if (-not [Uri]::TryCreate($configJson.Endpoint, [UriKind]::Absolute, [ref]$endpoint) -or $endpoint.Scheme -ne 'https') {
+        throw 'Trusted Signing configuration must provide an absolute HTTPS endpoint.'
+    }
+
+    return $resolved
+}
+
+if ($Mode -in @('Sign', 'ValidateConfiguration')) {
+    try {
+        $resolvedConfig = Get-ValidatedSigningConfigPath
+    }
+    catch {
+        Write-Error -Message $_.Exception.Message -ErrorAction Continue
+        exit 1
+    }
+    if ($null -eq $resolvedConfig) {
+        Write-Host 'Trusted Signing is not configured; skipping code signing for this run.'
+        exit 0
+    }
+
+    if ($Mode -eq 'ValidateConfiguration') {
+        exit 0
+    }
+}
+
+if ($Path.Count -eq 0) {
+    throw "Provide at least one path for signing mode '$Mode'."
+}
+
 $effectivePatterns = @($IncludePattern) + @($AdditionalIncludePattern | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) + @(Get-OverlayIncludePatterns -Explicit $ExternalOverlayPath)
+if ($Mode -eq 'VerifyArchive') {
+    foreach ($archivePath in $Path) {
+        $invalid = @(Get-InvalidArchiveSignatures -ArchivePath $archivePath -Patterns $effectivePatterns)
+        if ($invalid.Count -gt 0) {
+            Write-Host "Release signature verification failed for '$archivePath': $($invalid -join ', ')."
+            exit 2
+        }
+    }
+    exit 0
+}
+
 $targets = @(Get-EligibleFiles -Roots $Path -Patterns $effectivePatterns)
 if ($targets.Count -eq 0) {
     Write-Host 'No unsigned first-party binaries were found under the given paths; nothing to sign.'
@@ -303,16 +464,23 @@ if ($targets.Count -eq 0) {
 $signTool = Get-SignToolPath
 $dlib = Get-TrustedSigningDlibPath
 
-Write-Host "Signing $($targets.Count) file(s) with Trusted Signing profile '$($configJson.CertificateProfileName)'..."
+Write-Host "Signing $($targets.Count) file(s) with Trusted Signing..."
 
 $batchSize = 25
 for ($offset = 0; $offset -lt $targets.Count; $offset += $batchSize) {
     $count = [Math]::Min($batchSize, $targets.Count - $offset)
     $batch = @($targets[$offset..($offset + $count - 1)])
     $arguments = @('sign', '/fd', 'SHA256', '/tr', $TimestampUrl, '/td', 'SHA256', '/dlib', $dlib, '/dmdf', $resolvedConfig) + @($batch)
-    & $signTool @arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "signtool failed with exit code $LASTEXITCODE. Check Azure authentication (az login or AZURE_* service principal variables) and that the identity holds the 'Trusted Signing Certificate Profile Signer' role."
+    # Native diagnostics can contain the endpoint and signing profile.
+    $signExitCode = & {
+        $ErrorActionPreference = 'Continue'
+        $LASTEXITCODE = 1
+        & $signTool @arguments *> $null
+        $LASTEXITCODE
+    }
+    if ($signExitCode -ne 0) {
+        Write-Error -Message "signtool failed with exit code $signExitCode. Check Azure authentication, the certificate profile signer role, and that the endpoint matches the account region." -ErrorAction Continue
+        exit 1
     }
 }
 

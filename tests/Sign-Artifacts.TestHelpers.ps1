@@ -14,7 +14,8 @@ function New-SignArtifactsSandbox {
     empty folder to sign. With nothing to sign the script stops before it looks
     for signtool or downloads anything, so only the overlay handling runs.
     #>
-    $root = Join-Path ([System.IO.Path]::GetTempPath()) ('sign-artifacts-' + [Guid]::NewGuid().ToString('N'))
+    $scratch = if ($env:AO_JOB_SCRATCH) { $env:AO_JOB_SCRATCH } else { [IO.Path]::GetTempPath() }
+    $root = Join-Path $scratch ('sign-artifacts-' + [Guid]::NewGuid().ToString('N'))
     $signRoot = Join-Path $root 'publish'
     $null = New-Item -ItemType Directory -Path $signRoot -Force
 

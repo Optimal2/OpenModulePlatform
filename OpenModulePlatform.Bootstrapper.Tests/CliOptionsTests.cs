@@ -4,6 +4,27 @@ namespace OpenModulePlatform.Bootstrapper.Tests;
 
 public sealed class CliOptionsTests
 {
+    [Theory]
+    [InlineData("--sync-package-objects")]
+    [InlineData("--refresh-and-stage-package")]
+    public void Parse_PackageOperations_RequireExplicitReleaseSigning(string operation)
+    {
+        Assert.False(CliOptions.Parse([operation, "--config", "bootstrap.json"]).ReleaseSigning);
+        Assert.True(CliOptions.Parse([operation, "--release-signing", "--config", "bootstrap.json"]).ReleaseSigning);
+    }
+
+    [Theory]
+    [InlineData("--refresh-installer-package")]
+    [InlineData("--check-developer-source-status")]
+    [InlineData("--upgrade-or-complete")]
+    public void Parse_ReleaseSigningOnOtherOperations_Throws(string operation)
+    {
+        var exception = Assert.Throws<InvalidOperationException>(
+            () => CliOptions.Parse([operation, "--release-signing", "--config", "bootstrap.json"]));
+
+        Assert.Contains("--release-signing requires", exception.Message);
+    }
+
     [Fact]
     public void Parse_CheckDeveloperSourceStatus_SetsFlag()
     {
