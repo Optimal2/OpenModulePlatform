@@ -49,7 +49,9 @@ values:
 ```
 
 Use the endpoint shown on the signing account overview. The endpoint host must
-match the account region.
+match the account region. For example, an account in North Europe uses
+`https://neu.codesigning.azure.net`; requests sent to another region's endpoint,
+such as `https://weu.codesigning.azure.net`, fail.
 
 Use the release switch on the surface that builds your package.
 
@@ -86,6 +88,44 @@ Sign something manually (for example a hotfix binary):
 Authentication uses `DefaultAzureCredential`: run `az login` first for
 interactive use, or set the `AZURE_*` service principal variables.
 
+## Release identity
+
+An artifact's identity is its app key, version, package type and target name,
+together with the SHA-256 of its payload tree. Signing changes the binary bytes
+and adds a unique RFC 3161 timestamp. A signed build therefore has a different
+content hash from an unsigned build of the same commit, and two separate signing
+operations also differ from each other.
+
+The HostAgent import refuses changed content under an unchanged version. Release
+signing does not weaken that identity check. Before spending the first
+signature, the Bootstrapper release route checks every component against the
+registered `omp.Artifacts` identity. If a component that must be rebuilt and
+signed already has its version registered, the entire release is refused and all
+blocked components are listed. An unreadable registered state also fails the
+release closed. Bump each affected version with the canonical command shown in
+the refusal:
+
+```powershell
+.\scripts\omp\bump-version.ps1 -ComponentKey <component-key>
+```
+
+When every component is blocked, `.\scripts\omp\bump-version.ps1 -AllComponents`
+is the equivalent repository-wide bump. A reused archive whose first-party
+payload signatures are all `Valid` may keep the same version only when its
+payload hash equals the registered hash, which makes it an identical-content
+re-import rather than changed content.
+
+A node that never imported the unsigned version can import the signed artifact
+with that same version cleanly. The `package-hostagent-first.ps1` fresh-install
+route has no target database to check and is intended for such nodes. On a node
+that already imported the unsigned version, bump the component before building
+the signed package; the HostAgent same-version content refusal still applies.
+
+A full universal release measured 272 first-party signatures on 2026-12-15. A
+release that must bump and rebuild everything therefore also re-signs
+everything. At 5,000 signatures per month, that is approximately 18 full
+releases.
+
 ## What gets signed
 
 The signing and verification steps use the same first-party filename patterns
@@ -99,11 +139,10 @@ repositories are added per machine, either with `-AdditionalIncludePattern
 An overlay that exists without `codeSigning.includePatterns` entries produces a
 warning, or an error with `-Strict`.
 Microsoft and other third-party dependencies are outside the include patterns.
-First-party binaries with a `Valid` signature are reused. A full universal
-package measured 272 first-party binaries, which costs 272 signatures when
-all are unsigned. At 5,000 signatures per month, the Basic tier covers about
-18 such release builds per month. Each copy of a DLL in a different component
-costs a signature when signed, even if those copies started with identical bytes.
+First-party binaries with a `Valid` signature are reused. Each copy of a DLL in
+a different component costs a signature when signed, even if those copies
+started with identical bytes. See [Release identity](#release-identity) for the
+measured full-release volume and the version-bump rule.
 
 ## Verifying a release
 

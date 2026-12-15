@@ -28,6 +28,10 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 . (Join-Path $PSScriptRoot '..\omp\Assert-SafeToClean.ps1')
 . (Join-Path $PSScriptRoot 'component-release-signing.ps1')
 
+# This fresh-install route has no target database and cannot check registered
+# artifact versions. Use it on nodes that have never imported these versions.
+# On a node that already imported an unsigned version, bump that component
+# before signing: HostAgent refuses changed content under an unchanged version.
 Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode ValidateConfiguration -ConfigPath $CodeSigningConfigPath
 
 if ([string]::IsNullOrWhiteSpace($ConfigPath)) {

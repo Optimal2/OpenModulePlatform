@@ -3267,6 +3267,14 @@ internal static partial class Program
                 updated++;
             }
 
+            IReadOnlyDictionary<string, ReleaseArtifactPackagePlan>? releaseArtifactPlans = null;
+            if (signing is not null)
+            {
+                Report("Checking registered artifact identities before release signing...");
+                releaseArtifactPlans = PlanReleaseArtifactPackages(sourceComponents, artifactSearchRoots, lines, signing);
+                await EnforceReleaseVersionGateAsync(releaseArtifactPlans.Values, lines);
+            }
+
             lines.Add(string.Empty);
             lines.Add("Artifact packages:");
             foreach (var component in sourceComponents)
@@ -3281,15 +3289,8 @@ internal static partial class Program
                 {
                     var expectedSource = $"data/global/artifacts/{packageName}";
                     var payloadPath = ResolvePackagePath(expectedSource);
-                    var existingPackagePaths = new List<string> { libraryPath, payloadPath };
-                    if (current is not null
-                        && string.Equals(Path.GetFileName(current.Source), packageName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        existingPackagePaths.Add(ResolvePackagePath(current.Source));
-                    }
-
                     var signedPackage = ResolveReleaseArtifactPackage(
-                        component, packageName, artifactSearchRoots, existingPackagePaths, lines, signing);
+                        releaseArtifactPlans![packageName], lines, signing);
                     var copied = CopyFileIfDifferent(signedPackage, libraryPath);
                     CopyArtifactBuildStampIfPresent(signedPackage, libraryPath);
                     if (current is not null)
@@ -5059,36 +5060,74 @@ internal static partial class Program
             }
         }
 
-        private string ResolveReleaseArtifactPackage(
-            ManifestComponent component,
-            string packageName,
+        private sealed record ReleaseArtifactPackagePlan(
+            ManifestComponent Component,
+            string PackageName,
+            string? ReusablePackagePath)
+        {
+            public bool WillBeSigned
+                => ReusablePackagePath is null && !string.IsNullOrWhiteSpace(Component.ProjectPath);
+        }
+
+        private IReadOnlyDictionary<string, ReleaseArtifactPackagePlan> PlanReleaseArtifactPackages(
+            IReadOnlyList<ManifestComponent> components,
             IReadOnlyList<string> artifactSearchRoots,
-            IReadOnlyList<string> existingPackagePaths,
             List<string> lines,
             ReleaseComponentSigning signing)
         {
-            var hasProject = !string.IsNullOrWhiteSpace(component.ProjectPath);
-            var candidates = existingPackagePaths.Concat(artifactSearchRoots.Select(root => Path.Join(root, packageName)))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .Where(File.Exists)
-                .ToArray();
-            foreach (var candidate in candidates)
+            var plans = new Dictionary<string, ReleaseArtifactPackagePlan>(StringComparer.OrdinalIgnoreCase);
+            foreach (var component in components)
             {
-                if ((!hasProject || TryReuseStampedArtifactPackage(component, packageName, candidate, lines, reportReuse: false))
-                    && signing.TryVerifyArchive(candidate, lines.Add))
+                var packageName = GetArtifactPackageFileName(component);
+                var libraryPath = Path.Join(ResolvePackageArtifactsRoot(_payloadRoot), packageName);
+                var payloadPath = ResolvePackagePath($"data/global/artifacts/{packageName}");
+                var existingPackagePaths = new List<string> { libraryPath, payloadPath };
+                var current = FindConfiguredArtifact(component);
+                if (current is not null
+                    && string.Equals(Path.GetFileName(current.Source), packageName, StringComparison.OrdinalIgnoreCase))
                 {
-                    return candidate;
+                    existingPackagePaths.Add(ResolvePackagePath(current.Source));
                 }
+
+                var hasProject = !string.IsNullOrWhiteSpace(component.ProjectPath);
+                var candidates = existingPackagePaths.Concat(artifactSearchRoots.Select(root => Path.Join(root, packageName)))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Where(File.Exists)
+                    .ToArray();
+                string? reusablePackagePath = null;
+                foreach (var candidate in candidates)
+                {
+                    if ((!hasProject || TryReuseStampedArtifactPackage(component, packageName, candidate, lines, reportReuse: false))
+                        && signing.TryVerifyArchive(candidate, lines.Add))
+                    {
+                        reusablePackagePath = candidate;
+                        break;
+                    }
+                }
+
+                if (reusablePackagePath is null && !hasProject)
+                {
+                    throw new InvalidOperationException($"No verified archive for {packageName} was found. This component has no project to rebuild.");
+                }
+
+                plans.Add(packageName, new ReleaseArtifactPackagePlan(component, packageName, reusablePackagePath));
             }
 
-            if (hasProject)
+            return plans;
+        }
+
+        private string ResolveReleaseArtifactPackage(
+            ReleaseArtifactPackagePlan plan,
+            List<string> lines,
+            ReleaseComponentSigning signing)
+        {
+            if (plan.ReusablePackagePath is not null)
             {
-                WarnWhenRebuildingUnbumpedVersion(component, candidates.FirstOrDefault(), lines);
-                return TryBuildSourceArtifactPackage(component, packageName, lines, signing)
-                    ?? throw new InvalidOperationException($"Could not build release artifact {packageName} from its declared project.");
+                return plan.ReusablePackagePath;
             }
 
-            throw new InvalidOperationException($"No verified archive for {packageName} was found. This component has no project to rebuild.");
+            return TryBuildSourceArtifactPackage(plan.Component, plan.PackageName, lines, signing)
+                ?? throw new InvalidOperationException($"Could not build release artifact {plan.PackageName} from its declared project.");
         }
 
         private string ResolveSelectiveArtifactOutputRoot(ManifestComponent component)
@@ -5404,6 +5443,78 @@ internal static partial class Program
 
         private static string GetTextSha256Hex(string text)
             => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+
+        private async Task EnforceReleaseVersionGateAsync(
+            IEnumerable<ReleaseArtifactPackagePlan> plans,
+            List<string> lines)
+        {
+            var components = new List<ReleaseVersionComponent>();
+            var databaseChecked = false;
+            string? databaseFailure = null;
+            var workRoot = Path.Join(Path.GetTempPath(), "omp-release-version-check");
+            try
+            {
+                await using var connection = new SqlConnection(BuildConnectionString(_config.Sql, _config.Sql.Database));
+                await connection.OpenAsync();
+                foreach (var plan in plans)
+                {
+                    var component = plan.Component;
+                    var identity = new PreStageArtifactIdentity(
+                        plan.PackageName,
+                        component.ModuleKey,
+                        component.AppKey,
+                        component.PackageType,
+                        component.TargetName,
+                        component.Version);
+                    var registered = await FindRegisteredArtifactAsync(connection, identity, CancellationToken.None);
+                    string? packageSha256 = null;
+                    string? measurementFailure = null;
+                    if (!plan.WillBeSigned && registered is not null && !string.IsNullOrWhiteSpace(registered.Sha256))
+                    {
+                        try
+                        {
+                            packageSha256 = await ReleaseArtifactContentProbe.MeasureAsync(
+                                plan.ReusablePackagePath!,
+                                registered.Sha256,
+                                workRoot,
+                                CancellationToken.None);
+                        }
+                        catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException or UnauthorizedAccessException)
+                        {
+                            measurementFailure = ex.Message;
+                        }
+                    }
+
+                    components.Add(new ReleaseVersionComponent(
+                        component.ComponentKey,
+                        component.Version,
+                        plan.WillBeSigned,
+                        registered?.Version,
+                        registered?.Sha256,
+                        packageSha256,
+                        identity.Describe(),
+                        measurementFailure));
+                }
+
+                databaseChecked = true;
+            }
+            catch (Exception ex) when (ex is SqlException or InvalidOperationException)
+            {
+                databaseFailure = ex.Message;
+            }
+
+            var verdict = ReleaseVersionGate.Evaluate(
+                releaseSigning: true,
+                components,
+                databaseChecked,
+                databaseFailure);
+            if (!verdict.MayProceed)
+            {
+                throw new InvalidOperationException(verdict.Message);
+            }
+
+            lines.Add(verdict.Message);
+        }
 
         private sealed record PreStageMeasurement(
             IReadOnlyList<PreStageComponent> Components,
