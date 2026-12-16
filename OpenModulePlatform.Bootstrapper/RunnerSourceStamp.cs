@@ -1,7 +1,10 @@
 // File: OpenModulePlatform.Bootstrapper/RunnerSourceStamp.cs
+using System.ComponentModel;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using OpenModulePlatform.Installation;
+using static OpenModulePlatform.Installation.InstallationEngine;
 
 namespace OpenModulePlatform.Bootstrapper;
 
@@ -11,6 +14,14 @@ namespace OpenModulePlatform.Bootstrapper;
 /// <param name="Refuse">True when the refresh must not run with this runner.</param>
 /// <param name="Message">One line that says what was compared, or why nothing was.</param>
 internal sealed record RunnerFreshness(bool Refuse, string Message);
+
+/// <summary>
+/// Git state of the source clone next to the runner, used to explain a mismatch.
+/// </summary>
+/// <param name="LocalCommit">Short HEAD commit of the clone, or null when it could not be read.</param>
+/// <param name="BehindOrigin">True when the clone is behind its upstream/origin ref, false when it is not, null when unknown.</param>
+/// <param name="BehindBy">Number of commits the clone is behind origin when measured, otherwise 0.</param>
+internal sealed record RunnerSourceGitState(string? LocalCommit, bool? BehindOrigin, int BehindBy = 0);
 
 /// <summary>
 /// Detects an installer runner that is older than the OpenModulePlatform sources next to it.
@@ -75,22 +86,87 @@ internal static class RunnerSourceStamp
     }
 
     /// <summary>
+    /// Updates the OpenModulePlatform source repository (unless --skip-refresh) and then
+    /// evaluates the runner against the sources. A package-root runner that was built from
+    /// newer sources than a clone that is behind origin must not refuse the very refresh
+    /// that would bring the clone up to date, so the locked fast-forward step runs first.
+    /// A failed update is never treated as approval: the runner cannot be verified against
+    /// origin and the refresh is refused.
+    /// </summary>
+    /// <param name="updateSourceRepository">Runs the existing locked source update step; returns 0 on success.</param>
+    /// <param name="report">Receives progress lines without a prefix.</param>
+    internal static RunnerFreshness RefreshSourcesAndEvaluate(
+        string? runnerPath,
+        string payloadRoot,
+        string? repositoryRoot,
+        bool skipRefresh,
+        Func<string, int> updateSourceRepository,
+        Action<string> report,
+        Func<string, RunnerSourceGitState>? probeGitState = null)
+    {
+        if (!IsCheckedPackageRootRunner(runnerPath, payloadRoot, repositoryRoot))
+        {
+            return Evaluate(runnerPath, payloadRoot, repositoryRoot, probeGitState);
+        }
+
+        if (skipRefresh)
+        {
+            report("Runner source check: --skip-refresh was given, so the source repository is not updated and the runner is compared with the clone as it is.");
+            return Evaluate(runnerPath, payloadRoot, repositoryRoot, probeGitState);
+        }
+
+        report($"Runner source check: updating the OpenModulePlatform source repository {repositoryRoot} before comparing the runner.");
+        int updateResult;
+        try
+        {
+            updateResult = updateSourceRepository(repositoryRoot!);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or TimeoutException or Win32Exception)
+        {
+            return new RunnerFreshness(true, $"Runner source check: the source repository {repositoryRoot} could not be updated ({ex.Message}), so the runner cannot be verified against origin. The refresh was not run and the universal package was not created.");
+        }
+
+        if (updateResult != 0)
+        {
+            // A failed fetch or lock wait leaves the clone at whatever it had. Even a stamp
+            // that matches that stale clone proves nothing about origin, so never approve.
+            return new RunnerFreshness(true, $"Runner source check: the source repository {repositoryRoot} could not be updated, so the runner cannot be verified against origin. The refresh was not run and the universal package was not created.");
+        }
+
+        return Evaluate(runnerPath, payloadRoot, repositoryRoot, probeGitState);
+    }
+
+    private static bool IsCheckedPackageRootRunner(string? runnerPath, string payloadRoot, string? repositoryRoot)
+    {
+        if (string.IsNullOrWhiteSpace(runnerPath) || string.IsNullOrWhiteSpace(repositoryRoot))
+        {
+            return false;
+        }
+
+        var runnerDirectory = Path.GetDirectoryName(Path.GetFullPath(runnerPath));
+        return string.Equals(
+            Path.TrimEndingDirectorySeparator(runnerDirectory ?? string.Empty),
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(payloadRoot)),
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
     /// Compares the runner with the sources. Only the runner in the package root is checked:
     /// that is the tracked copy that falls behind. A runner started from a build output folder
     /// is the source itself.
     /// </summary>
-    internal static RunnerFreshness Evaluate(string? runnerPath, string payloadRoot, string? repositoryRoot)
+    internal static RunnerFreshness Evaluate(
+        string? runnerPath,
+        string payloadRoot,
+        string? repositoryRoot,
+        Func<string, RunnerSourceGitState>? probeGitState = null)
     {
         if (string.IsNullOrWhiteSpace(runnerPath) || string.IsNullOrWhiteSpace(repositoryRoot))
         {
             return new RunnerFreshness(false, "Runner source check: skipped, no OpenModulePlatform source root is configured.");
         }
 
-        var runnerDirectory = Path.GetDirectoryName(Path.GetFullPath(runnerPath));
-        if (!string.Equals(
-                Path.TrimEndingDirectorySeparator(runnerDirectory ?? string.Empty),
-                Path.TrimEndingDirectorySeparator(Path.GetFullPath(payloadRoot)),
-                StringComparison.OrdinalIgnoreCase))
+        if (!IsCheckedPackageRootRunner(runnerPath, payloadRoot, repositoryRoot))
         {
             return new RunnerFreshness(false, "Runner source check: skipped, this runner is not the package-root copy.");
         }
@@ -120,10 +196,102 @@ internal static class RunnerSourceStamp
             return new RunnerFreshness(true, $"Runner source check: {stampPath} is missing or unreadable, so the runner cannot show which sources it was built from.{UpdateHint(runnerPath, repositoryRoot)}");
         }
 
-        return string.Equals(recorded.Trim(), expected, StringComparison.OrdinalIgnoreCase)
-            ? new RunnerFreshness(false, "Runner source check: the runner matches the installer sources.")
-            : new RunnerFreshness(true, $"Runner source check: the runner was built from older installer sources than {repositoryRoot}. Its artifact hashing and gates can disagree with the host agent.{UpdateHint(runnerPath, repositoryRoot)}");
+        if (string.Equals(recorded.Trim(), expected, StringComparison.OrdinalIgnoreCase))
+        {
+            return new RunnerFreshness(false, "Runner source check: the runner matches the installer sources.");
+        }
+
+        var state = (probeGitState ?? ProbeGitState)(repositoryRoot);
+        return new RunnerFreshness(true, MismatchMessage(runnerPath, repositoryRoot, state));
     }
+
+    /// <summary>
+    /// Explains a real mismatch without claiming a direction the unequal hashes do not
+    /// carry: names the local commit, says whether the clone is behind origin, and suggests
+    /// git pull when it is behind, otherwise updating the runner.
+    /// </summary>
+    private static string MismatchMessage(string runnerPath, string repositoryRoot, RunnerSourceGitState state)
+    {
+        var message = new StringBuilder();
+        message.Append("Runner source check: the runner and the installer sources at ")
+            .Append(repositoryRoot)
+            .Append(" differ, so the runner was not built from these sources; its artifact hashing and gates can disagree with the host agent. Local commit: ")
+            .Append(string.IsNullOrWhiteSpace(state.LocalCommit) ? "unknown" : state.LocalCommit)
+            .Append('.');
+
+        if (state.BehindOrigin == true)
+        {
+            message.Append(" The clone is behind origin");
+            if (state.BehindBy > 0)
+            {
+                message.Append(" by ").Append(state.BehindBy).Append(state.BehindBy == 1 ? " commit" : " commits");
+            }
+
+            message.Append(". Run \"git pull\" in ")
+                .Append(repositoryRoot)
+                .Append(" to update the sources, then retry.");
+            return message.ToString();
+        }
+
+        message.Append(state.BehindOrigin == false
+            ? " The clone is not behind origin, so the runner is older than the sources."
+            : " Whether the clone is behind origin could not be determined.");
+        message.Append(UpdateHint(runnerPath, repositoryRoot));
+        return message.ToString();
+    }
+
+    /// <summary>Reads the local HEAD commit and whether the clone is behind its upstream (or origin/main).</summary>
+    internal static RunnerSourceGitState ProbeGitState(string repositoryRoot)
+    {
+        var head = RunGit(repositoryRoot, ["rev-parse", "--short", "HEAD"]);
+        var localCommit = head.ExitCode == 0 ? FirstOutputLine(head.StdOut) : null;
+        if (string.IsNullOrWhiteSpace(localCommit))
+        {
+            localCommit = null;
+        }
+
+        var upstreamRef = "origin/main";
+        var upstream = RunGit(repositoryRoot, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
+        if (upstream.ExitCode == 0)
+        {
+            var name = FirstOutputLine(upstream.StdOut);
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                upstreamRef = name;
+            }
+        }
+
+        var behind = RunGit(repositoryRoot, ["rev-list", "--count", $"HEAD..{upstreamRef}"]);
+        if (behind.ExitCode != 0
+            || !int.TryParse(FirstOutputLine(behind.StdOut), out var behindCount))
+        {
+            return new RunnerSourceGitState(localCommit, null, 0);
+        }
+
+        return new RunnerSourceGitState(localCommit, behindCount > 0, behindCount);
+    }
+
+    private static ProcessResult RunGit(string repositoryRoot, IReadOnlyList<string> arguments)
+    {
+        try
+        {
+            return RunProcess(
+                "git",
+                ["-C", repositoryRoot, .. arguments],
+                throwOnFailure: false,
+                workingDirectory: repositoryRoot,
+                timeout: TimeSpan.FromSeconds(30));
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or IOException)
+        {
+            return new ProcessResult(-1, string.Empty, ex.Message);
+        }
+    }
+
+    private static string FirstOutputLine(string value)
+        => value
+            .Split([Environment.NewLine, "\n"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .FirstOrDefault() ?? string.Empty;
 
     private static string UpdateHint(string runnerPath, string repositoryRoot)
         => " Update it: powershell -NoProfile -File \""

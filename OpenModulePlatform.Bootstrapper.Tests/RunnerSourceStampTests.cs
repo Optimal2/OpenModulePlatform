@@ -55,6 +55,7 @@ public sealed class RunnerSourceStampTests : IDisposable
 
         Assert.True(result.Refuse);
         Assert.Contains("update-installer-runner-only.ps1", result.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("built from older", result.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -64,7 +65,148 @@ public sealed class RunnerSourceStampTests : IDisposable
 
         Assert.True(result.Refuse);
         Assert.Contains(RunnerSourceStamp.StampFileSuffix, result.Message, StringComparison.Ordinal);
+        Assert.Contains("missing or unreadable", result.Message, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void ARunnerMatchingOriginIsAcceptedAfterTheRefreshUpdatesABehindClone()
+    {
+        // origin/main has v2 (the runner's stamp); the local clone is still at v1.
+        WriteRunnerSources("// v2");
+        RunnerSourceStamp.Write(_runner, _repository);
+        WriteRunnerSources("// v1");
+        var before = RunnerSourceStamp.Evaluate(
+            _runner,
+            _packageRoot,
+            _repository,
+            _ => new RunnerSourceGitState("8bc56b4", true, 1));
+        Assert.True(before.Refuse, "The stale clone must differ from the runner before the refresh step.");
+
+        var events = new List<string>();
+        var result = RunnerSourceStamp.RefreshSourcesAndEvaluate(
+            _runner,
+            _packageRoot,
+            _repository,
+            skipRefresh: false,
+            repositoryRoot =>
+            {
+                events.Add("update:" + Path.GetFileName(repositoryRoot));
+                Assert.Equal("// v1", File.ReadAllText(Path.Join(_repository, "OpenModulePlatform.Bootstrapper", "Program.cs")));
+                WriteRunnerSources("// v2");
+                events.Add("updated");
+                return 0;
+            },
+            message => events.Add("report:" + message),
+            _ => new RunnerSourceGitState("8bc56b4", true, 1));
+
+        Assert.False(result.Refuse, result.Message);
+        Assert.Contains("matches the installer sources", result.Message, StringComparison.Ordinal);
+        Assert.Equal(
+            new[] { "update:repo", "updated" },
+            events.Where(entry => !entry.StartsWith("report:", StringComparison.Ordinal)));
+        Assert.Contains(events, entry => entry.StartsWith("report:Runner source check: updating the OpenModulePlatform source repository", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void WithSkipRefreshNothingIsFetchedAndTheCloneIsEvaluatedAsItIs()
+    {
+        WriteRunnerSources("// v2");
+        RunnerSourceStamp.Write(_runner, _repository);
+        WriteRunnerSources("// v1");
+
+        var updateCalls = 0;
+        var result = RunnerSourceStamp.RefreshSourcesAndEvaluate(
+            _runner,
+            _packageRoot,
+            _repository,
+            skipRefresh: true,
+            _ =>
+            {
+                updateCalls++;
+                return 0;
+            },
+            _ => { },
+            _ => new RunnerSourceGitState("8bc56b4", true, 3));
+
+        Assert.Equal(0, updateCalls);
+        Assert.True(result.Refuse);
+        Assert.Contains("8bc56b4", result.Message, StringComparison.Ordinal);
+        Assert.Contains("behind origin", result.Message, StringComparison.Ordinal);
+        Assert.Contains("git pull", result.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("update-installer-runner-only.ps1", result.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AnOldRunnerIsStillRefusedAfterTheRefreshStepBeforeAnyPackageIsWritten()
+    {
+        RunnerSourceStamp.Write(_runner, _repository);
+        WriteRunnerSources("// v2");
+
+        var updateCalls = 0;
+        var result = RunnerSourceStamp.RefreshSourcesAndEvaluate(
+            _runner,
+            _packageRoot,
+            _repository,
+            skipRefresh: false,
+            _ =>
+            {
+                updateCalls++;
+                return 0;
+            },
+            _ => { },
+            _ => new RunnerSourceGitState("9885984", false));
+
+        Assert.Equal(1, updateCalls);
+        Assert.True(result.Refuse);
+        Assert.Contains("9885984", result.Message, StringComparison.Ordinal);
+        Assert.Contains("not behind origin", result.Message, StringComparison.Ordinal);
+        Assert.Contains("update-installer-runner-only.ps1", result.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("git pull", result.Message, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(Path.Join(_packageRoot, "exports")));
+    }
+
+    [Fact]
+    public void AFailedFetchIsNeverTurnedIntoAnApproval()
+    {
+        // The stamp matches the stale local clone, so evaluating without a successful
+        // update would approve the runner. A failed fetch must still refuse.
+        RunnerSourceStamp.Write(_runner, _repository);
+
+        var result = RunnerSourceStamp.RefreshSourcesAndEvaluate(
+            _runner,
+            _packageRoot,
+            _repository,
+            skipRefresh: false,
+            _ => 1,
+            _ => { },
+            _ => new RunnerSourceGitState("8bc56b4", true, 2));
+
+        Assert.True(result.Refuse);
+        Assert.Contains("could not be updated", result.Message, StringComparison.Ordinal);
+        Assert.Contains("not be verified against origin", result.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AThrowingUpdateStepIsNeverTurnedIntoAnApproval()
+    {
+        RunnerSourceStamp.Write(_runner, _repository);
+
+        var result = RunnerSourceStamp.RefreshSourcesAndEvaluate(
+            _runner,
+            _packageRoot,
+            _repository,
+            skipRefresh: false,
+            _ => throw new InvalidOperationException("fetch failed"),
+            _ => { },
+            _ => new RunnerSourceGitState("8bc56b4", true, 2));
+
+        Assert.True(result.Refuse);
+        Assert.Contains("fetch failed", result.Message, StringComparison.Ordinal);
+        Assert.Contains("not be verified against origin", result.Message, StringComparison.Ordinal);
+    }
+
+    private void WriteRunnerSources(string content)
+        => File.WriteAllText(Path.Join(_repository, "OpenModulePlatform.Bootstrapper", "Program.cs"), content);
 
     [Fact]
     public void ARunnerOutsideThePackageRootIsNotChecked()

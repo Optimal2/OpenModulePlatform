@@ -1683,11 +1683,22 @@ internal static partial class Program
             }
 
             // A runner that is older than the installer sources measures and gates with old
-            // rules; see RunnerSourceStamp. Checked before anything is refreshed or built.
-            var runnerFreshness = RunnerSourceStamp.Evaluate(
+            // rules; see RunnerSourceStamp. When the refresh runs, the OpenModulePlatform
+            // source repository is fast-forwarded through the same locked update step the
+            // refresh uses BEFORE the runner is compared: a clone that is behind origin
+            // otherwise refuses a runner built from origin, and the refresh that would
+            // update the clone never runs. Checked before anything is refreshed or built.
+            var runnerFreshness = RunnerSourceStamp.RefreshSourcesAndEvaluate(
                 Environment.ProcessPath,
                 _payloadRoot,
-                RunnerSourceStamp.FindRepositoryRoot(ResolveDeveloperSourceRoots(throwIfMissing: false)));
+                RunnerSourceStamp.FindRepositoryRoot(ResolveDeveloperSourceRoots(throwIfMissing: false)),
+                skipRefresh,
+                repositoryRoot => PullDeveloperSourceRepositories(
+                    [repositoryRoot],
+                    message => Report("> " + message),
+                    message => Report("> " + message),
+                    throwOnFailure: false),
+                message => Report("> " + message));
             Report("> " + runnerFreshness.Message);
             if (runnerFreshness.Refuse)
             {
