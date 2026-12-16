@@ -1,16 +1,30 @@
 using Microsoft.Data.SqlClient;
+using OpenModulePlatform.Web.Shared.Runtime;
 using OpenModulePlatform.Web.Shared.Services;
 
 namespace OpenModulePlatform.Portal.Services;
 
+/// <summary>
+/// The Portal's own <c>/health/live</c> and <c>/health/ready</c> backend.
+/// Liveness is unchanged: the process can answer a request. Readiness
+/// combines the database + schema probe with the shared runtime-integrity
+/// check so that a Portal started against an incomplete .NET shared
+/// framework directory (the gap after an ASP.NET Core Hosting Bundle
+/// update) reports unhealthy instead of healthy.
+/// </summary>
 public sealed class PortalHealthService
 {
     private readonly SqlConnectionFactory _db;
+    private readonly OmpRuntimeIntegrityChecker _integrity;
     private readonly ILogger<PortalHealthService> _logger;
 
-    public PortalHealthService(SqlConnectionFactory db, ILogger<PortalHealthService> logger)
+    public PortalHealthService(
+        SqlConnectionFactory db,
+        OmpRuntimeIntegrityChecker integrity,
+        ILogger<PortalHealthService> logger)
     {
         _db = db;
+        _integrity = integrity;
         _logger = logger;
     }
 
@@ -23,6 +37,22 @@ public sealed class PortalHealthService
     public async Task<PortalReadinessResult> CheckReadyAsync(CancellationToken ct)
     {
         var checkedUtc = DateTime.UtcNow;
+
+        // Run the integrity probe first so the readiness answer never depends
+        // on the database being reachable -- a process that has lost its
+        // shared framework directory cannot serve real traffic regardless of
+        // database state.
+        var integrity = _integrity.Check();
+        if (!integrity.IsHealthy)
+        {
+            return new PortalReadinessResult(
+                IsHealthy: false,
+                MachineName: Environment.MachineName,
+                DatabaseOk: false,
+                CheckedUtc: checkedUtc,
+                Error: integrity.Reason);
+        }
+
         try
         {
             await using var conn = _db.Create();

@@ -15,7 +15,7 @@ namespace OpenModulePlatform.Portal.Tests.Integration;
 /// and switches authentication to the test handler so the SignalR client can connect
 /// with a known OMP user principal.
 /// </summary>
-public sealed class PortalWebApplicationFactory : WebApplicationFactory<PortalResource>
+public class PortalWebApplicationFactory : WebApplicationFactory<PortalResource>
 {
     private readonly PushEventPipelineTestFixture _fixture;
 

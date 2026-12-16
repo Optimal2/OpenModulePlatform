@@ -135,6 +135,24 @@ Portal exposes these anonymous health endpoints:
   missing" and is fixed by running the SQL repair for the `omp_core` and
   `omp_portal` module definitions.
 
+  `/health/ready` also reports the shared runtime-integrity check
+  (`OpenModulePlatform.Web.Shared.Runtime.OmpRuntimeIntegrityChecker`,
+  registered by `AddOmpRuntimeIntegrityCheck`). That check verifies that the
+  `Microsoft.NETCore.App` and `Microsoft.AspNetCore.App` directories the
+  process loaded still exist on disk and that every runtime assembly listed
+  in their companion `*.deps.json` is present; a missing directory, a
+  missing companion file, or any missing listed runtime file returns HTTP
+  503 with a reason that names the framework, the version directory and the
+  first few missing files plus a count. This guards the gap that appears
+  when an ASP.NET Core Hosting Bundle update restarts IIS before the new
+  shared framework files are all in place and removes the previous version
+  seconds later: a worker process started in that window answers the
+  readiness probe unhealthy even when the database probe alone would still
+  succeed, so the load balancer stops routing traffic to it. The check
+  itself does not load any assembly that is not already loaded; its deps.json
+  parser only uses types from `System.Private.CoreLib`. The OMP Auth web
+  app exposes the same endpoints via `MapOmpHealthEndpoints()`.
+
 Use `/health/ready` for Portal-specific routing decisions. If a deployment
 fronts several applications through the same DNS name, use equivalent
 application-specific checks for those applications instead of a single

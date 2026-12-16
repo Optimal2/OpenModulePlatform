@@ -15,6 +15,10 @@ using System.Globalization;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddOmpTime(builder.Configuration);
+// Shared runtime-integrity check: the readiness probe fails when the
+// .NET shared framework directory the process loaded is gone or
+// incomplete. The same check backs the Portal's /health/ready.
+builder.Services.AddOmpRuntimeIntegrityCheck();
 var authWebAppOptions = new WebAppOptions
 {
     DefaultCulture = "sv-SE",
@@ -145,6 +149,11 @@ app.MapRazorPages();
 // CSP violation reports land in the app log (see
 // docs/CONTENT_SECURITY_POLICY.md).
 app.MapOmpCspReportEndpoint();
+
+// Shared anonymous health endpoints, matching the Portal's:
+// /health/live always answers 200 while the process can serve a request,
+// /health/ready returns 503 when the runtime-integrity check fails.
+app.MapOmpHealthEndpoints();
 
 app.MapGet("/localization/set-language", (
     HttpContext context,

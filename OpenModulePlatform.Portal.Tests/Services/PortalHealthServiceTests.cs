@@ -84,7 +84,12 @@ public sealed class PortalHealthServiceTests
     }
 
     private static PortalHealthService CreateService(IConfiguration configuration)
-        => new(new SqlConnectionFactory(configuration), NullLogger<PortalHealthService>.Instance);
+        => new(
+            new SqlConnectionFactory(configuration),
+            new OpenModulePlatform.Web.Shared.Runtime.OmpRuntimeIntegrityChecker(
+                new OpenModulePlatform.Web.Shared.Runtime.OmpRuntimeIntegrityProbe(),
+                TimeProvider.System),
+            NullLogger<PortalHealthService>.Instance);
 
     private static async Task DropDatabaseAsync(string masterConnectionString, string databaseName)
     {

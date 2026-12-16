@@ -24,6 +24,12 @@ builder.WebHost.ConfigureKestrel(options =>
 
 builder.AddOmpWebDefaults<PortalResource>(optionsSectionName: "Portal");
 builder.AddOmpPushEventDispatcher();
+// Shared runtime-integrity check: the readiness probe combines the
+// database/schema probe with a check that the .NET shared framework
+// directory the process loaded is still on disk. A Portal started against
+// an incomplete framework (the gap during an ASP.NET Core Hosting Bundle
+// update) reports unhealthy instead of healthy until the next recycle.
+builder.Services.AddOmpRuntimeIntegrityCheck();
 
 builder.Services.AddScoped<AppCatalogService>();
 builder.Services.AddSingleton<LocalPasswordHasher>();

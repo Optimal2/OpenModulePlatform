@@ -25,6 +25,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\shared\RuntimeIntegrity.cs" Link="Runtime\RuntimeIntegrity.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
       <_Parameter1>OpenModulePlatform.Portal.Tests</_Parameter1>
     </AssemblyAttribute>
