@@ -1,4 +1,4 @@
-﻿# File: scripts/deployment/sign-artifacts.ps1
+# File: scripts/deployment/sign-artifacts.ps1
 #requires -Version 5.1
 <#
 .SYNOPSIS

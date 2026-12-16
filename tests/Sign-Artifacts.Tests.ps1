@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 # Pester 6's 'Should -Be/-Not -Be/-Match' parameters are provided by the pinned
 # Pester module (6.1.0), not by the inbox Pester 3.4.0 profile the compatibility
 # rule measures against; suppress for the whole file, not per assertion.

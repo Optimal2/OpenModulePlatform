@@ -1,4 +1,4 @@
-﻿# File: scripts/deployment/package-hostagent-first.ps1
+# File: scripts/deployment/package-hostagent-first.ps1
 [CmdletBinding()]
 param(
     [string]$ConfigPath = '',

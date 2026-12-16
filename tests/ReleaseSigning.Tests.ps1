@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 # The assertions use the pinned Pester module in both PowerShell hosts.
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseCompatibleCommands', '',
     Justification = 'Pester 6 assertions are provided by the pinned module.')]
@@ -22,6 +22,7 @@ Describe 'Component release signing' {
 
     BeforeEach {
         $sandbox = New-SignArtifactsSandbox
+        $script:ReleaseExpectedSignerSubject = ''
         Copy-Item -LiteralPath $script:componentSigningHelper -Destination $sandbox.Root
         . (Join-Path $sandbox.Root 'component-release-signing.ps1')
     }
