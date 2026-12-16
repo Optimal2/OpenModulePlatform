@@ -68,6 +68,7 @@ if ($PSVersionTable.PSVersion.Major -le 5) {
 $localCiTimer = [System.Diagnostics.Stopwatch]::StartNew()
 $buildDurationMs = $null
 $telemetrySuites = @()
+$testsOffloaded = $false
 $telemetryTestStatus = 'not-run'
 $telemetryTestCount = $null
 $telemetrySkipReason = ''
@@ -280,6 +281,7 @@ try {
         $buildStopwatch.Stop()
         $buildDurationMs = $buildStopwatch.ElapsedMilliseconds
 
+        $testsStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
         Invoke-Step 'Tests' {
             $projects = @(
                 'OpenModulePlatform.HostAgent.Runtime.Tests',
@@ -304,6 +306,47 @@ try {
             if (Test-Path -LiteralPath $testResultsDirectory) {
                 Remove-Item -LiteralPath $testResultsDirectory -Recurse -Force
             }
+            $null = New-Item -ItemType Directory -Path $testResultsDirectory
+            $filters = @{}
+            $minimumTrxFiles = $projects.Count
+            if ($env:LOCAL_CI_OFFLOAD -and -not (Test-Path Env:GITHUB_ACTIONS)) {
+                python $env:LOCAL_CI_OFFLOAD $repoRoot $testResultsDirectory
+                if ($LASTEXITCODE -eq 3) {
+                    Write-Host 'No remote tests started. Running all projects locally.'
+                }
+                elseif ($LASTEXITCODE -ne 0) {
+                    throw "Test offload failed (exit $LASTEXITCODE)."
+                }
+                else {
+                    $manifest = Join-Path $testResultsDirectory 'offload.json'
+                    # The pre-push hook runs Windows PowerShell 5.1, which has no System.Text.Json.
+                    $document = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
+                    $maps = @(if ($document -is [Management.Automation.PSCustomObject]) {
+                        $document.PSObject.Properties | Where-Object { $_.Name -ceq 'projects' }
+                    })
+                    if ($maps.Count -ne 1 -or $maps[0].Value -isnot [Management.Automation.PSCustomObject]) {
+                        throw 'Expected a projects object in offload.json.'
+                    }
+                    foreach ($entry in $maps[0].Value.PSObject.Properties) {
+                        if ($projects -cnotcontains $entry.Name) { throw "Unknown offload project: $($entry.Name)" }
+                        if ($entry.Value -isnot [string]) { throw "Invalid filter for $($entry.Name)" }
+                        $filters.Add($entry.Name, $entry.Value)
+                    }
+
+                    # Both TRX readers scan only the top level. Preserve the adapter's
+                    # originals and count exactly one copy per declared project.
+                    $script:testsOffloaded = $filters.Count -gt 0
+                    if ($testsOffloaded) {
+                        $remoteFiles = @(Get-ChildItem -LiteralPath (Join-Path $testResultsDirectory 'offload') -Recurse -File -Filter '*.trx')
+                        foreach ($name in $filters.Keys) {
+                            $files = @($remoteFiles | Where-Object Name -CEQ "$name.trx")
+                            if ($files.Count -ne 1) { throw "Expected one remote TRX for $name." }
+                            Copy-Item -LiteralPath $files[0].FullName -Destination (Join-Path $testResultsDirectory "$name.remote.trx")
+                            if ($filters[$name]) { $minimumTrxFiles++ }
+                        }
+                    }
+                }
+            }
             # A skipped project used to read as a passing one: the loop simply
             # never ran it. A missing csproj means a renamed/moved project, and
             # that is a hard failure, not a warning: the remaining projects
@@ -315,12 +358,24 @@ try {
                 if (-not (Test-Path $path)) {
                     throw "SKIPPED PROJECT: $project -- no project file at $path. A renamed/moved test project must update this list, not hide."
                 }
+                $filterArgs = @()
+                $logName = "$project.trx"
+                if ($filters.ContainsKey($project)) {
+                    if ($filters[$project] -eq '') { continue }
+                    # Splat directly to the native executable. A 25k filter fits
+                    # CreateProcess but exceeds the command interpreter's limit.
+                    $filterArgs = @('--filter', $filters[$project])
+                    $logName = "$project.local.trx"
+                }
                 # LogFileName names each trx after its project: the default
                 # machine/user/timestamp name lets two projects finishing in
                 # the same second overwrite each other, and named files make
                 # the gate's per-file output readable.
-                dotnet test $path --configuration Release --nologo -v q --no-build -nodeReuse:false -p:UseSharedCompilation=false --logger "trx;LogFileName=$project.trx" --results-directory $testResultsDirectory
+                dotnet test $path --configuration Release --nologo -v q --no-build -nodeReuse:false -p:UseSharedCompilation=false @filterArgs --logger "trx;LogFileName=$logName" --results-directory $testResultsDirectory
                 if ($LASTEXITCODE -ne 0) { throw "$project failed" }
+                if ($testsOffloaded -and -not (Test-Path -LiteralPath (Join-Path $testResultsDirectory $logName) -PathType Leaf)) {
+                    throw "Missing local result: $logName"
+                }
             }
             # Zero-execution gate: VSTest exits 0 even when nothing ran, so a
             # green step does not prove anything executed. -RequirePerFile is
@@ -328,8 +383,11 @@ try {
             # run at least one test (the UiTests project is deliberately not
             # in the list). -MinimumTrxFiles catches a results file that never
             # got written at all, which the per-file check cannot see.
-            & (Join-Path $repoRoot 'scripts\omp\assert-tests-executed.ps1') -ResultsDirectory $testResultsDirectory -SuiteName 'local tests' -ShowSkipReasons -RequirePerFile -MinimumTrxFiles $projects.Count
+            & (Join-Path $repoRoot 'scripts\omp\assert-tests-executed.ps1') -ResultsDirectory $testResultsDirectory -SuiteName 'local tests' -ShowSkipReasons -RequirePerFile -MinimumTrxFiles $minimumTrxFiles
             if ($LASTEXITCODE -ne 0) { throw "zero-execution gate failed ($LASTEXITCODE)" }
+        }
+        if ($env:LOCAL_CI_OFFLOAD -and -not (Test-Path Env:GITHUB_ACTIONS)) {
+            Write-Host "Tests duration: $($testsStopwatch.Elapsed)"
         }
 
         if ($IncludeUi) {
@@ -378,8 +436,11 @@ try {
         $unreadableTrxReason = ''
         if (Get-Command Get-LocalCiTrxCounters -ErrorAction SilentlyContinue) {
             try {
-                $suite = Get-LocalCiTrxCounters -ResultsDirectory $localCiTrxRoot -SuiteName 'unit tests (7 projects)'
-                if ($null -ne $suite) { $telemetrySuites += $suite }
+                $suite = Get-LocalCiTrxCounters -ResultsDirectory $localCiTrxRoot -SuiteName 'unit tests'
+                if ($null -ne $suite) {
+                    $suite['offloaded'] = $testsOffloaded
+                    $telemetrySuites += $suite
+                }
             }
             catch {
                 $unreadableTrxReason = "TRX counters could not be parsed: $($_.Exception.Message)"

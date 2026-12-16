@@ -96,6 +96,13 @@ Use the narrowest level that gives real confidence:
 - Formatting hygiene: `git diff --check`
 - Local web visibility: publish/update the runtime, then verify the relevant localhost URL
 
+Outside GitHub Actions, set `LOCAL_CI_OFFLOAD` to a Python adapter path to split the
+`scripts/local-ci.ps1` Tests step. The adapter receives the repository root and results
+directory. On success it writes `offload/<project>.trx` and an `offload.json` projects
+map from project names to remaining local filters. Empty filters mean fully remote,
+and omitted projects run locally in full. Only exit 3 permits a full local retry.
+Both parts must show executed tests and count toward the same gate and telemetry.
+
 ### Pushing a version bump
 
 `repositoryVersion` in `omp-components.json` is the repository's hottest field, and two
