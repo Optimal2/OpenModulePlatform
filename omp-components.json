@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "repositoryKey": "openmoduleplatform",
-  "repositoryVersion": "0.3.1166",
+  "repositoryVersion": "0.3.1167",
   "moduleDefinitions": [
     {
       "moduleKey": "omp_core",
@@ -35,7 +35,7 @@
     },
     {
       "moduleKey": "example_webapp",
-      "definitionVersion": "0.3.267",
+      "definitionVersion": "0.3.268",
       "path": "examples/WebAppModule/example_webapp.module-definition.json"
     },
     {
@@ -253,7 +253,7 @@
       "appKey": "example_webapp_webapp",
       "packageType": "web-app",
       "targetName": "example-webapp",
-      "version": "0.3.417",
+      "version": "0.3.418",
       "projectPath": "examples/WebAppModule/WebApp",
       "relativePathTemplate": "example-webapp/web/{version}",
       "packageFileTemplate": "payload/OpenModulePlatform.Web.ExampleWebAppModule.zip",
