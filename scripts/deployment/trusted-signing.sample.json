@@ -1,5 +1,6 @@
 {
   "Endpoint": "https://<account-region>.codesigning.azure.net",
   "CodeSigningAccountName": "<your Trusted Signing account name>",
-  "CertificateProfileName": "<your certificate profile name>"
+  "CertificateProfileName": "<your certificate profile name>",
+  "ExpectedSignerSubject": "<optional: exact signer certificate Subject; when omitted the release learns it from one probe signature>"
 }

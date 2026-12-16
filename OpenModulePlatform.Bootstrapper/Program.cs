@@ -1289,6 +1289,11 @@ internal sealed class CliOptions
                 throw new InvalidOperationException("--release-signing requires --sync-package-objects or --refresh-and-stage-package.");
             }
 
+            if (RefreshAndStagePackage && ReleaseSigning && SkipRefresh)
+            {
+                throw new InvalidOperationException("--release-signing cannot be combined with --skip-refresh: the release identity gate and component signing run during the refresh, so skipping it would stage unverified content. Run --refresh-and-stage-package --release-signing without --skip-refresh.");
+            }
+
             if ((RemoveRuntimeFiles || RemoveDatabaseObjects) && !Uninstall)
             {
                 throw new InvalidOperationException("--remove-runtime-files and --remove-database-objects can only be used with --uninstall.");

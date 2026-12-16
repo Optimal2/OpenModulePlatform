@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 # Pester 6's 'Should -Be/-Not -Be/-Match' parameters are provided by the pinned
 # Pester module (6.1.0), not by the inbox Pester 3.4.0 profile the compatibility
 # rule measures against; suppress for the whole file, not per assertion.
@@ -86,5 +86,122 @@ Describe 'sign-artifacts: external overlay codeSigning section' {
         [System.IO.File]::WriteAllText($script:sandbox.OverlayPath, '{ "sharedProjects": [] }', [System.Text.Encoding]::UTF8)
 
         { Invoke-SignArtifacts -Sandbox $script:sandbox -Strict } | Should -Throw -ExpectedMessage '*codeSigning.includePatterns*'
+    }
+}
+
+Describe 'sign-artifacts: the expected signer pins Valid signatures' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'Sign-Artifacts.TestHelpers.ps1')
+        $parsed = [System.Management.Automation.Language.Parser]::ParseFile($script:SignArtifactsPath, [ref]$null, [ref]$null)
+        foreach ($wanted in @('Test-FirstPartyBinary', 'Get-EligibleFiles')) {
+            $found = $parsed.Find({
+                param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                    $node.Name -eq $wanted
+            }, $false)
+            Set-Variable -Name ("func_" + ($wanted -replace '-', '')) -Value $found.Extent.Text -Scope Script
+        }
+    }
+
+    BeforeEach {
+        $script:pinned = New-SignArtifactsSandbox
+        . ([scriptblock]::Create($script:func_TestFirstPartyBinary))
+        . ([scriptblock]::Create($script:func_GetEligibleFiles))
+    }
+
+    AfterEach {
+        Remove-SignArtifactsSandbox -Sandbox $script:pinned
+    }
+
+    It 'Skips a Valid signature whose subject matches the expected signer' {
+        Copy-Item -LiteralPath (Join-Path ([Environment]::SystemDirectory) 'kernel32.dll') -Destination (Join-Path $script:pinned.SignRoot 'OpenModulePlatform.System.dll')
+        $msSubject = (Get-AuthenticodeSignature -LiteralPath (Join-Path ([Environment]::SystemDirectory) 'kernel32.dll')).SignerCertificate.Subject
+
+        $eligible = @(Get-EligibleFiles -Roots @($script:pinned.SignRoot) -Patterns @('OpenModulePlatform.*.dll') -ExpectedSignerSubject $msSubject)
+
+        $eligible.Count | Should -Be 0
+    }
+
+    It 'Refuses a Valid first-party signature from another signer' {
+        Copy-Item -LiteralPath (Join-Path ([Environment]::SystemDirectory) 'kernel32.dll') -Destination (Join-Path $script:pinned.SignRoot 'OpenModulePlatform.System.dll')
+
+        $errorMessage = ''
+        try {
+            Get-EligibleFiles -Roots @($script:pinned.SignRoot) -Patterns @('OpenModulePlatform.*.dll') -ExpectedSignerSubject 'CN=Someone Else' | Out-Null
+        }
+        catch {
+            $errorMessage = $_.Exception.Message
+        }
+
+        $errorMessage | Should -Match 'foreign-signed'
+        $errorMessage | Should -Match 'OpenModulePlatform\.System\.dll'
+        $errorMessage | Should -Match 'Someone Else'
+    }
+
+    It 'Returns unsigned first-party binaries even when a subject is pinned' {
+        Set-Content -LiteralPath (Join-Path $script:pinned.SignRoot 'OpenModulePlatform.Plain.dll') -Value 'unsigned'
+
+        $eligible = @(Get-EligibleFiles -Roots @($script:pinned.SignRoot) -Patterns @('OpenModulePlatform.*.dll', 'OpenModulePlatform.*.exe') -ExpectedSignerSubject 'CN=Someone Else')
+
+        $eligible.Count | Should -Be 1
+    }
+}
+
+Describe 'sign-artifacts: renamed first-party binaries in archives' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'Sign-Artifacts.TestHelpers.ps1')
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+        function New-RenamedBinaryArchive {
+            param([string]$Destination, [string]$PayloadDirectory)
+            $envelope = New-Item -ItemType Directory -Path (Join-Path $Destination 'envelope\payload') -Force
+            [IO.Compression.ZipFile]::CreateFromDirectory($PayloadDirectory, (Join-Path $envelope.FullName 'artifact.zip'))
+            Set-Content -LiteralPath (Join-Path $envelope.Parent.FullName 'omp-artifact-package.json') -Value '{"formatVersion":1,"payload":{"type":"zip","path":"payload/artifact.zip"}}'
+            $archive = Join-Path $Destination 'renamed.zip'
+            [IO.Compression.ZipFile]::CreateFromDirectory($envelope.Parent.FullName, $archive)
+            return $archive
+        }
+    }
+
+    BeforeEach {
+        $script:renamed = New-SignArtifactsSandbox
+        [System.IO.File]::WriteAllText($script:renamed.OverlayPath, '{ "codeSigning": { "includePatterns": [ "ExampleModule.*.dll" ] } }', [System.Text.Encoding]::UTF8)
+        $payload = New-Item -ItemType Directory -Path (Join-Path $script:renamed.Root 'payload-src') -Force
+        $script:renamedPayload = $payload.FullName
+    }
+
+    AfterEach {
+        Remove-SignArtifactsSandbox -Sandbox $script:renamed
+    }
+
+    It 'Flags a renamed unsigned PE only when a subject is pinned' {
+        $probe = New-Object byte[] 64
+        $probe[0] = 0x4D
+        $probe[1] = 0x5A
+        [IO.File]::WriteAllBytes((Join-Path $script:renamedPayload 'OpenModulePlatform.Renamed.dat'), $probe)
+        Set-Content -LiteralPath (Join-Path $script:renamedPayload 'OpenModulePlatform.Notes.dat') -Value 'plain text, no MZ magic'
+        $archive = New-RenamedBinaryArchive -Destination $script:renamed.Root -PayloadDirectory $script:renamedPayload
+
+        $pinned = & $script:SignArtifactsPath -Mode VerifyArchive -Path $archive -ExpectedSignerSubject 'CN=Someone Else' *>&1 | Out-String -Width 4096
+        $LASTEXITCODE | Should -Be 2
+        $pinned | Should -Match 'OpenModulePlatform\.Renamed\.dat'
+        $pinned | Should -Not -Match 'Notes\.dat'
+
+        $legacy = & $script:SignArtifactsPath -Mode VerifyArchive -Path $archive *>&1 | Out-String -Width 4096
+        $LASTEXITCODE | Should -Be 0
+    }
+
+    It 'Rejects a renamed Microsoft-signed binary on subject mismatch and accepts it on match' {
+        Copy-Item -LiteralPath (Join-Path ([Environment]::SystemDirectory) 'kernel32.dll') -Destination (Join-Path $script:renamedPayload 'OpenModulePlatform.MsRenamed.dat')
+        $archive = New-RenamedBinaryArchive -Destination $script:renamed.Root -PayloadDirectory $script:renamedPayload
+        $actual = (Get-AuthenticodeSignature -LiteralPath (Join-Path ([Environment]::SystemDirectory) 'kernel32.dll')).SignerCertificate.Subject
+
+        $wrong = & $script:SignArtifactsPath -Mode VerifyArchive -Path $archive -ExpectedSignerSubject 'CN=Someone Else' *>&1 | Out-String -Width 4096
+        $LASTEXITCODE | Should -Be 2
+        $wrong | Should -Match 'MsRenamed\.dat'
+        $wrong | Should -Match 'unexpected signer'
+
+        $right = & $script:SignArtifactsPath -Mode VerifyArchive -Path $archive -ExpectedSignerSubject $actual *>&1 | Out-String -Width 4096
+        $LASTEXITCODE | Should -Be 0
     }
 }

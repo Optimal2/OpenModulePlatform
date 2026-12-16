@@ -9,6 +9,8 @@ internal sealed class ReleaseComponentSigning
 
     private readonly string _scriptPath;
 
+    internal string ExpectedSignerSubject { get; }
+
     internal ReleaseComponentSigning(string sourceRoot)
     {
         _scriptPath = Path.Join(sourceRoot, "scripts", "deployment", "sign-artifacts.ps1");
@@ -18,6 +20,7 @@ internal sealed class ReleaseComponentSigning
         }
 
         Run("ValidateConfiguration");
+        ExpectedSignerSubject = ProbeExpectedSignerSubject();
     }
 
     internal void Sign(string publishRoot, Action<string> report)
@@ -43,6 +46,17 @@ internal sealed class ReleaseComponentSigning
 
     internal void VerifyArchive(string archivePath) => Run("VerifyArchive", archivePath);
 
+    private string ProbeExpectedSignerSubject()
+    {
+        var subject = Run("ProbeSignerSubject").Trim();
+        if (string.IsNullOrWhiteSpace(subject))
+        {
+            throw new InvalidOperationException("Release signing ProbeSignerSubject returned no signer subject.");
+        }
+
+        return subject;
+    }
+
     private string Run(string mode, string? path = null, bool allowInvalidSignature = false)
     {
         // The explicit system executable uses the normal PowerShell execution
@@ -54,10 +68,15 @@ internal sealed class ReleaseComponentSigning
             arguments = [.. arguments, "-Path", path];
         }
 
+        if (!string.IsNullOrWhiteSpace(ExpectedSignerSubject) && mode is "Sign" or "VerifyArchive")
+        {
+            arguments = [.. arguments, "-ExpectedSignerSubject", ExpectedSignerSubject];
+        }
+
         var result = RunProcess(powershell, arguments, throwOnFailure: false);
         if (result.ExitCode == 0)
         {
-            return mode == "Sign" ? result.StdOut : string.Empty;
+            return mode is "Sign" or "ProbeSignerSubject" ? result.StdOut : string.Empty;
         }
 
         var detail = new StringBuilder($"Release signing {mode} failed (exit {result.ExitCode}).");

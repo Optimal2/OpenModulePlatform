@@ -1,4 +1,4 @@
-# File: scripts/deployment/sign-artifacts.ps1
+﻿# File: scripts/deployment/sign-artifacts.ps1
 #requires -Version 5.1
 <#
 .SYNOPSIS
@@ -14,8 +14,12 @@
         {
           "Endpoint": "https://<account-region>.codesigning.azure.net",
           "CodeSigningAccountName": "<your Trusted Signing account name>",
-          "CertificateProfileName": "<your certificate profile name>"
+          "CertificateProfileName": "<your certificate profile name>",
+          "ExpectedSignerSubject": "<optional exact signer certificate Subject>"
         }
+
+    When ExpectedSignerSubject is absent, release runs learn the signer once
+    per run by signing one synthetic probe binary (ProbeSignerSubject mode).
 
     The config path resolves in order: -ConfigPath, the OMP_TRUSTED_SIGNING_CONFIG
     environment variable, then scripts/deployment/trusted-signing.json next to
@@ -49,10 +53,21 @@
 .PARAMETER Strict
     Turn the missing codeSigning.includePatterns warning into an error.
 
+.PARAMETER ExpectedSignerSubject
+    Exact signer certificate Subject that every accepted signature must carry
+    in Sign and VerifyArchive mode. Release runs resolve it once per run
+    (ProbeSignerSubject mode) and pass it to every sign and verify call: a
+    Valid signature from any other signer is then a failure, never silently
+    skipped or accepted. When empty, any Valid signature is skipped or
+    accepted, which is the legacy behavior for non-release use.
+
 .PARAMETER Mode
     Sign signs a publish directory or binary. ValidateConfiguration checks
     signing metadata without using Azure. VerifyArchive checks the actual
     payload inside an artifact zip and exits 2 for an invalid signature.
+    ProbeSignerSubject prints the expected signer Subject (the
+    configuration value, or the signer of one freshly signed probe binary)
+    and exits 0.
 
 .PARAMETER SkipIfUnconfigured
     Exit successfully without signing when no configuration is found. Used by
@@ -70,10 +85,11 @@ param(
     ),
     [string[]]$AdditionalIncludePattern = @(),
     [string]$ExternalOverlayPath = '',
-    [ValidateSet('Sign', 'ValidateConfiguration', 'VerifyArchive')]
+    [ValidateSet('Sign', 'ValidateConfiguration', 'VerifyArchive', 'ProbeSignerSubject')]
     [string]$Mode = 'Sign',
     [switch]$Strict,
-    [switch]$SkipIfUnconfigured
+    [switch]$SkipIfUnconfigured,
+    [string]$ExpectedSignerSubject = ''
 )
 
 Set-StrictMode -Version Latest
@@ -207,10 +223,54 @@ function Test-FirstPartyBinary {
     return $false
 }
 
+function Test-FirstPartyNameStem {
+    # A first-party PE renamed to another extension (OpenModulePlatform.X.dat)
+    # is still first-party content. Matches the base name without extension
+    # against each pattern with its trailing extension stripped, so
+    # 'OpenModulePlatform.*.dll' also covers 'OpenModulePlatform.Foo.dat'.
+    param([string]$Name, [string[]]$Patterns)
+
+    $stem = [IO.Path]::GetFileNameWithoutExtension($Name)
+    foreach ($pattern in $Patterns) {
+        $patternStem = $pattern
+        $lastDot = $pattern.LastIndexOf('.')
+        if ($lastDot -gt 0) {
+            $patternStem = $pattern.Substring(0, $lastDot)
+        }
+        if ($stem -like $patternStem) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-ArchiveEntryIsPortableExecutable {
+    # Reads only the first two bytes through the entry stream: 'MZ'.
+    param([System.IO.Compression.ZipArchiveEntry]$Entry)
+
+    try {
+        $stream = $Entry.Open()
+        try {
+            $prefix = New-Object byte[] 2
+            if ($stream.Read($prefix, 0, 2) -ne 2) {
+                return $false
+            }
+            return ($prefix[0] -eq 0x4D -and $prefix[1] -eq 0x5A)
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+    catch {
+        return $false
+    }
+}
+
 function Get-EligibleFiles {
     param(
         [string[]]$Roots,
-        [string[]]$Patterns
+        [string[]]$Patterns,
+        [string]$ExpectedSignerSubject = ''
     )
 
     $files = New-Object System.Collections.Generic.List[string]
@@ -234,7 +294,16 @@ function Get-EligibleFiles {
 
             $signature = Get-AuthenticodeSignature -LiteralPath $candidate.FullName
             if ($signature.Status -eq 'Valid') {
-                continue
+                if ([string]::IsNullOrWhiteSpace($ExpectedSignerSubject)) {
+                    continue
+                }
+
+                $actualSubject = if ($null -ne $signature.SignerCertificate) { $signature.SignerCertificate.Subject.Trim() } else { '' }
+                if ($actualSubject -ceq $ExpectedSignerSubject.Trim()) {
+                    continue
+                }
+
+                throw "Refusing release signing: '$($candidate.FullName)' carries a Valid signature from another signer (expected '$($ExpectedSignerSubject.Trim())', actual '$actualSubject'). A foreign-signed first-party binary is a red flag: investigate before releasing."
             }
 
             if ($seen.Add($candidate.FullName)) {
@@ -312,7 +381,7 @@ function ConvertTo-SigningArchivePath {
 }
 
 function Get-InvalidArchiveSignatures {
-    param([string]$ArchivePath, [string[]]$Patterns)
+    param([string]$ArchivePath, [string[]]$Patterns, [string]$ExpectedSignerSubject = '')
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $root = Join-Path (Get-SigningScratchRoot) ('omp-signature-check-' + [Guid]::NewGuid().ToString('N'))
@@ -365,7 +434,15 @@ function Get-InvalidArchiveSignatures {
             }
             $name = (ConvertTo-SigningArchivePath $entry.FullName).Split('/')[-1].TrimEnd(' ', '.')
             $fileCount++
-            if (Test-FirstPartyBinary -Name $name -Patterns $Patterns) {
+            $isFirstParty = Test-FirstPartyBinary -Name $name -Patterns $Patterns
+            if (-not $isFirstParty -and -not [string]::IsNullOrWhiteSpace($ExpectedSignerSubject) -and (Test-FirstPartyNameStem -Name $name -Patterns $Patterns) -and (Test-ArchiveEntryIsPortableExecutable -Entry $entry)) {
+                # A first-party PE under another name or extension is still
+                # first-party content. This renamed-binary check only runs when
+                # the release pins an expected signer, which every release
+                # verification does.
+                $isFirstParty = $true
+            }
+            if ($isFirstParty) {
                 # Never use an archive-controlled path to write files.
                 $binary = Join-Path $root ($fileCount.ToString() + [IO.Path]::GetExtension($name))
                 [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $binary)
@@ -373,6 +450,12 @@ function Get-InvalidArchiveSignatures {
                     $signature = Get-AuthenticodeSignature -LiteralPath $binary
                     if ($signature.Status -ne 'Valid') {
                         "$($entry.FullName) ($($signature.Status))"
+                    }
+                    elseif (-not [string]::IsNullOrWhiteSpace($ExpectedSignerSubject)) {
+                        $actualSubject = if ($null -ne $signature.SignerCertificate) { $signature.SignerCertificate.Subject.Trim() } else { '' }
+                        if ($actualSubject -cne $ExpectedSignerSubject.Trim()) {
+                            "$($entry.FullName) (Valid signature from unexpected signer '$actualSubject'; expected '$($ExpectedSignerSubject.Trim())')"
+                        }
                     }
                 }
                 finally {
@@ -418,7 +501,78 @@ function Get-ValidatedSigningConfigPath {
         throw 'Trusted Signing configuration must provide an absolute HTTPS endpoint.'
     }
 
+    $signerProperty = $configJson.PSObject.Properties['ExpectedSignerSubject']
+    if ($null -ne $signerProperty -and $null -ne $signerProperty.Value -and $signerProperty.Value -isnot [string]) {
+        throw "Trusted Signing configuration 'ExpectedSignerSubject' must be a string when present."
+    }
+
     return $resolved
+}
+
+function Resolve-ExpectedSignerSubject {
+    # The release pins its expected signer once per run. A configured
+    # ExpectedSignerSubject string wins; otherwise one synthetic first-party
+    # probe binary is built and signed in a scratch folder (one signature) and
+    # its signer certificate Subject is used. Besides learning the signer,
+    # the probe fails fast on a missing Azure login before anything is built.
+    $resolved = Get-ValidatedSigningConfigPath
+    $configJson = Get-Content -LiteralPath $resolved -Raw | ConvertFrom-Json
+    $property = $configJson.PSObject.Properties['ExpectedSignerSubject']
+    if ($null -ne $property -and $property.Value -is [string] -and -not [string]::IsNullOrWhiteSpace($property.Value)) {
+        return $property.Value.Trim()
+    }
+
+    if (-not (Get-Command dotnet -CommandType Application -ErrorAction SilentlyContinue)) {
+        throw 'The dotnet SDK is required to learn the expected signer: no ExpectedSignerSubject is configured and the probe binary cannot be built without dotnet.'
+    }
+
+    $probeRoot = Join-Path (Get-SigningScratchRoot) ('omp-signer-probe-' + [Guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $probeRoot -Force
+    try {
+        $probeProjectXml = ([string[]]@(
+            '<Project Sdk="Microsoft.NET.Sdk">',
+            '  <PropertyGroup>',
+            '    <OutputType>Exe</OutputType>',
+            '    <TargetFramework>net10.0</TargetFramework>',
+            '    <AssemblyName>OpenModulePlatform.ReleaseProbe</AssemblyName>',
+            '    <Deterministic>true</Deterministic>',
+            '  </PropertyGroup>',
+            '</Project>') -join [Environment]::NewLine) + [Environment]::NewLine
+        Set-Content -LiteralPath (Join-Path $probeRoot 'OpenModulePlatform.ReleaseProbe.csproj') -Encoding ascii -Value $probeProjectXml
+        Set-Content -LiteralPath (Join-Path $probeRoot 'Program.cs') -Encoding ascii -Value 'System.Console.WriteLine("OMP release signer probe");'
+        $publishRoot = Join-Path $probeRoot 'publish'
+        $buildOutput = & dotnet publish (Join-Path $probeRoot 'OpenModulePlatform.ReleaseProbe.csproj') -c Release -o $publishRoot --disable-build-servers -p:NuGetAudit=false 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not build the signer probe binary: $($buildOutput -join [Environment]::NewLine)"
+        }
+        $probeBinary = Join-Path $publishRoot 'OpenModulePlatform.ReleaseProbe.dll'
+        if (-not (Test-Path -LiteralPath $probeBinary -PathType Leaf)) {
+            throw 'The signer probe build produced no OpenModulePlatform.ReleaseProbe.dll.'
+        }
+        $signTool = Get-SignToolPath
+        $dlib = Get-TrustedSigningDlibPath
+        $probeArguments = @('sign', '/fd', 'SHA256', '/tr', $TimestampUrl, '/td', 'SHA256', '/dlib', $dlib, '/dmdf', $resolved, $probeBinary)
+        $signLog = Join-Path $probeRoot 'signtool.log'
+        # Direct read, like Sign mode: presetting $LASTEXITCODE in a wrapper
+        # block would report failure even when signing succeeds.
+        & $signTool @probeArguments *> $signLog
+        $signExitCode = $LASTEXITCODE
+        if ($signExitCode -ne 0) {
+            # Native diagnostics can contain the endpoint and signing profile,
+            # so they stay out of the error text and in a scratch log instead.
+            $keptLog = Join-Path (Get-SigningScratchRoot) ('omp-signer-probe-failure-' + [Guid]::NewGuid().ToString('N') + '.log')
+            Copy-Item -LiteralPath $signLog -Destination $keptLog -Force -ErrorAction SilentlyContinue
+            throw "Could not sign the signer probe binary (exit $signExitCode). Check Azure authentication, the certificate profile signer role, and that the endpoint matches the account region. The full signtool output was kept at: $keptLog"
+        }
+        $probeSignature = Get-AuthenticodeSignature -LiteralPath $probeBinary
+        if ($probeSignature.Status -ne 'Valid' -or $null -eq $probeSignature.SignerCertificate -or [string]::IsNullOrWhiteSpace($probeSignature.SignerCertificate.Subject)) {
+            throw 'The signer probe signature could not be read back.'
+        }
+        return $probeSignature.SignerCertificate.Subject.Trim()
+    }
+    finally {
+        Remove-Item -LiteralPath $probeRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 if ($Mode -in @('Sign', 'ValidateConfiguration')) {
@@ -439,6 +593,11 @@ if ($Mode -in @('Sign', 'ValidateConfiguration')) {
     }
 }
 
+if ($Mode -eq 'ProbeSignerSubject') {
+    Write-Output (Resolve-ExpectedSignerSubject)
+    exit 0
+}
+
 if ($Path.Count -eq 0) {
     throw "Provide at least one path for signing mode '$Mode'."
 }
@@ -446,7 +605,7 @@ if ($Path.Count -eq 0) {
 $effectivePatterns = @($IncludePattern) + @($AdditionalIncludePattern | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) + @(Get-OverlayIncludePatterns -Explicit $ExternalOverlayPath)
 if ($Mode -eq 'VerifyArchive') {
     foreach ($archivePath in $Path) {
-        $invalid = @(Get-InvalidArchiveSignatures -ArchivePath $archivePath -Patterns $effectivePatterns)
+        $invalid = @(Get-InvalidArchiveSignatures -ArchivePath $archivePath -Patterns $effectivePatterns -ExpectedSignerSubject $ExpectedSignerSubject)
         if ($invalid.Count -gt 0) {
             Write-Host "Release signature verification failed for '$archivePath': $($invalid -join ', ')."
             exit 2
@@ -455,7 +614,7 @@ if ($Mode -eq 'VerifyArchive') {
     exit 0
 }
 
-$targets = @(Get-EligibleFiles -Roots $Path -Patterns $effectivePatterns)
+$targets = @(Get-EligibleFiles -Roots $Path -Patterns $effectivePatterns -ExpectedSignerSubject $ExpectedSignerSubject)
 if ($targets.Count -eq 0) {
     Write-Host 'No unsigned first-party binaries were found under the given paths; nothing to sign.'
     exit 0
@@ -472,12 +631,11 @@ for ($offset = 0; $offset -lt $targets.Count; $offset += $batchSize) {
     $batch = @($targets[$offset..($offset + $count - 1)])
     $arguments = @('sign', '/fd', 'SHA256', '/tr', $TimestampUrl, '/td', 'SHA256', '/dlib', $dlib, '/dmdf', $resolvedConfig) + @($batch)
     # Native diagnostics can contain the endpoint and signing profile.
-    $signExitCode = & {
-        $ErrorActionPreference = 'Continue'
-        $LASTEXITCODE = 1
-        & $signTool @arguments *> $null
-        $LASTEXITCODE
-    }
+    # $LASTEXITCODE is read directly after the call: presetting it inside a
+    # wrapper block freezes the read (the preset value is returned even when
+    # the tool succeeds), which would fail every signing run.
+    & $signTool @arguments *> $null
+    $signExitCode = $LASTEXITCODE
     if ($signExitCode -ne 0) {
         Write-Error -Message "signtool failed with exit code $signExitCode. Check Azure authentication, the certificate profile signer role, and that the endpoint matches the account region." -ErrorAction Continue
         exit 1

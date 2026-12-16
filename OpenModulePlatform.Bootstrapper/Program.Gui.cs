@@ -1671,6 +1671,17 @@ internal static partial class Program
                 }
             }
 
+            // The release identity gate and component signing run inside the
+            // refresh (SyncDeveloperPackageObjectsCoreAsync): skipping it in a
+            // signed run would stage content the release never gated or signed.
+            // The CLI refuses this combination during argument validation and
+            // the GUI never passes skipRefresh with release signing; this guards
+            // every other caller of this core method the same way.
+            if (skipRefresh && releaseSigning)
+            {
+                throw new InvalidOperationException("--release-signing cannot be combined with --skip-refresh: the release identity gate and component signing run during the refresh, so skipping it would stage unverified content. Run --refresh-and-stage-package --release-signing without --skip-refresh.");
+            }
+
             // A runner that is older than the installer sources measures and gates with old
             // rules; see RunnerSourceStamp. Checked before anything is refreshed or built.
             var runnerFreshness = RunnerSourceStamp.Evaluate(
@@ -3273,6 +3284,18 @@ internal static partial class Program
                 Report("Checking registered artifact identities before release signing...");
                 releaseArtifactPlans = PlanReleaseArtifactPackages(sourceComponents, artifactSearchRoots, lines, signing);
                 await EnforceReleaseVersionGateAsync(releaseArtifactPlans.Values, lines);
+
+                Report("Checking the package library for artifact packages outside the configured sources...");
+                var ungated = FindReleaseUngatedArtifactPackages(
+                    releaseArtifactPlans.Keys,
+                    EnumerateLibraryArtifactPackages());
+                if (ungated.Count > 0)
+                {
+                    throw new InvalidOperationException(
+                        "Refusing release sync: these artifact package(s) in the package library are not backed by any configured source component, so the release version gate never evaluated them: "
+                        + string.Join(", ", ungated)
+                        + ". Add the owning source repository to the developer sources or remove the file(s), then run the release again.");
+                }
             }
 
             lines.Add(string.Empty);
@@ -5811,13 +5834,18 @@ ORDER BY ar.ArtifactId DESC;
                 component.TargetName,
                 component.Version) + ".zip";
 
-        private static ArtifactPackageIdentity? ParseArtifactPackageIdentity(string source)
+        private IEnumerable<string> EnumerateLibraryArtifactPackages()
         {
-            var fileName = Path.GetFileNameWithoutExtension(source);
-            var parts = fileName.Split(["__"], StringSplitOptions.None);
-            return parts.Length == 5
-                ? new ArtifactPackageIdentity(parts[0], parts[1], parts[2], parts[3], parts[4])
-                : null;
+            foreach (var directory in new[] { ResolvePackageArtifactsRoot(_payloadRoot), ResolvePackagePath("data/global/artifacts") })
+            {
+                if (Directory.Exists(directory))
+                {
+                    foreach (var file in Directory.EnumerateFiles(directory, "*.zip", SearchOption.TopDirectoryOnly))
+                    {
+                        yield return file;
+                    }
+                }
+            }
         }
 
         private static async Task<string?> QueryScalarStringAsync(
@@ -7168,6 +7196,48 @@ ORDER BY ar.ArtifactId DESC;
         return candidate.ToString(AutomaticUniversalPackageVersionFormat, CultureInfo.InvariantCulture);
     }
 
+    internal static ArtifactPackageIdentity? ParseArtifactPackageIdentity(string source)
+    {
+        var fileName = Path.GetFileNameWithoutExtension(source);
+        var parts = fileName.Split(["__"], StringSplitOptions.None);
+        return parts.Length == 5
+            ? new ArtifactPackageIdentity(parts[0], parts[1], parts[2], parts[3], parts[4])
+            : null;
+    }
+
+    // Artifact packages in the package library that no configured source
+    // component backs: the release version gate only evaluates planned
+    // (source-backed) packages, so these would be signature-verified at
+    // build time but never version-gated. A signed release refuses them
+    // instead of shipping ungated content.
+    internal static IReadOnlyList<string> FindReleaseUngatedArtifactPackages(
+        IEnumerable<string> plannedPackageNames,
+        IEnumerable<string> libraryPackageFiles)
+    {
+        ArgumentNullException.ThrowIfNull(plannedPackageNames);
+        ArgumentNullException.ThrowIfNull(libraryPackageFiles);
+
+        var planned = new HashSet<string>(plannedPackageNames, StringComparer.OrdinalIgnoreCase);
+        var ungated = new List<string>();
+        foreach (var file in libraryPackageFiles)
+        {
+            var fileName = Path.GetFileName(file);
+            if (ParseArtifactPackageIdentity(fileName) is null)
+            {
+                continue;
+            }
+
+            if (!planned.Contains(fileName)
+                && !ungated.Contains(fileName, StringComparer.OrdinalIgnoreCase))
+            {
+                ungated.Add(fileName);
+            }
+        }
+
+        ungated.Sort(StringComparer.OrdinalIgnoreCase);
+        return ungated;
+    }
+
     internal static UniversalPackageBuildResult CreateUniversalPackageZip(
         UniversalPackageBuildRequest request,
         Action<string>? reportWarning = null,
@@ -8049,7 +8119,7 @@ ORDER BY ar.ArtifactId DESC;
         string DestinationName,
         string? Version);
 
-    private sealed record ArtifactPackageIdentity(
+    internal sealed record ArtifactPackageIdentity(
         string ModuleKey,
         string AppKey,
         string PackageType,

@@ -44,9 +44,15 @@ values:
 {
   "Endpoint": "https://<account-region>.codesigning.azure.net",
   "CodeSigningAccountName": "<your Trusted Signing account name>",
-  "CertificateProfileName": "<your certificate profile name>"
+  "CertificateProfileName": "<your certificate profile name>",
+  "ExpectedSignerSubject": "<optional: exact signer certificate Subject>"
 }
 ```
+
+`ExpectedSignerSubject` is optional. When it is absent, a release run learns
+the signer once by signing one synthetic probe binary at the start of the run
+(see [The expected signer](#the-expected-signer) below). The sample value above
+is a placeholder: replace it with the real Subject or remove the key.
 
 Use the endpoint shown on the signing account overview. The endpoint host must
 match the account region. For example, an account in North Europe uses
@@ -68,16 +74,58 @@ Use the release switch on the surface that builds your package.
 Set `OMP_TRUSTED_SIGNING_CONFIG` to use a configuration outside the source
 checkout, or pass `-CodeSigningConfigPath` to `package-hostagent-first.ps1`.
 With the switch off, each component build prints one line stating that release
-signing was not requested. The installer runner and Bootstrapper keep their
-existing configuration-gated signing. Reusing an archive preserves its existing
-signatures.
+signing was not requested. The installer runner keeps its existing
+configuration-gated signing, but it signs only the runner executable itself
+(`OpenModulePlatform.Bootstrapper.exe`): the rest of the multi-file
+Bootstrapper publish closure is never signed unless the release switch is on.
+With the switch on, the whole runner folder is signed and the resulting
+package is verified like a component archive. Reusing an archive preserves its
+existing signatures.
 
 With the switch on, missing or unusable configuration, a signing tool or
 authentication failure, or a payload signature that is not `Valid` fails the
 operation. The Bootstrapper rebuilds unsigned archives when a source project
 is available and refuses to ship any unverified archive. It verifies all
-selected artifact ZIPs before creating the universal package, including with
-`--skip-refresh`. Fast mode continues to apply to non-artifact objects.
+selected artifact ZIPs before creating the universal package. Fast mode
+continues to apply to non-artifact objects.
+
+`--refresh-and-stage-package --release-signing --skip-refresh` is refused
+with a clear message: the release identity gate and the component signing run
+inside the refresh, so skipping it would stage content the release never
+gated or signed. The GUI has no skip control on its release path. A release
+also refuses artifact packages in the package library that no configured
+source component backs: the version gate only evaluates planned
+(source-backed) packages, so such files would be signature-verified at build
+time but never version-gated. Add the owning source repository to the
+developer sources or remove the file, then run the release again.
+
+## The expected signer
+
+A `Valid` signature alone does not prove a binary is ours: a first-party
+binary signed by someone else still reports `Valid`. Release mode therefore
+pins the expected signer once per run and compares the signer certificate
+Subject (exact string) on every sign and verify step:
+
+- If the configuration carries an `ExpectedSignerSubject` string, it is used.
+- Otherwise the release signs one tiny synthetic first-party probe binary in
+  a scratch folder at the start of the run (one signature) and takes the
+  signer certificate Subject from the fresh signature. Besides learning the
+  signer, the probe fails fast on a missing Azure login before anything is
+  built.
+
+The comparison uses the Subject, not the certificate thumbprint: Trusted
+Signing certificates are short-lived and rotate. A `Valid` binary whose
+Subject differs is treated as a failure, never skipped or re-signed: Sign
+mode refuses the release and names the file with both the expected and the
+actual Subject, because a foreign-signed first-party binary is a red flag to
+investigate before releasing. Already-signed binaries whose Subject matches
+are skipped without spending another signature. Without the switch none of
+this runs and no probe signature is spent.
+
+The check also covers renamed binaries: a file whose first two bytes are
+`MZ` (a portable executable) and whose base name matches a first-party
+pattern stem is verified regardless of its file extension, but only when an
+expected signer is pinned — which every release verification does.
 
 Sign something manually (for example a hotfix binary):
 
@@ -121,7 +169,8 @@ route has no target database to check and is intended for such nodes. On a node
 that already imported the unsigned version, bump the component before building
 the signed package; the HostAgent same-version content refusal still applies.
 
-A full universal release measured 272 first-party signatures on 2026-12-15. A
+A full universal release measured 272 first-party signatures on 2026-12-15,
+plus one signer-probe signature at the start of the run, for 273 in total. A
 release that must bump and rebuild everything therefore also re-signs
 everything. At 5,000 signatures per month, that is approximately 18 full
 releases.
@@ -139,7 +188,9 @@ repositories are added per machine, either with `-AdditionalIncludePattern
 An overlay that exists without `codeSigning.includePatterns` entries produces a
 warning, or an error with `-Strict`.
 Microsoft and other third-party dependencies are outside the include patterns.
-First-party binaries with a `Valid` signature are reused. Each copy of a DLL in
+First-party binaries with a `Valid` signature from the expected signer are
+reused; a `Valid` signature from any other signer fails the release (see
+[The expected signer](#the-expected-signer)). Each copy of a DLL in
 a different component costs a signature when signed, even if those copies
 started with identical bytes. See [Release identity](#release-identity) for the
 measured full-release volume and the version-bump rule.
@@ -158,5 +209,7 @@ certificate issued by Microsoft's public trust CA and a timestamp from
 For an opt-in live proof using an existing Azure session, run
 `scripts/deployment/Invoke-ReleaseSigningProof.ps1 -ConfigPath <path>` in
 PowerShell 7. It uses two synthetic first-party binaries and a Microsoft-signed
-DLL, checks switch-on, switch-off, and missing-configuration behavior, and uses
-at most two live signatures. The offline test suite does not run this proof.
+DLL, checks switch-on, switch-off, and missing-configuration behavior, prints
+the learned expected signer in the switch-on case, and uses at most three live
+signatures (one probe, two binaries). The offline test suite does not run this
+proof.

@@ -1,7 +1,8 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 <#
 .SYNOPSIS
-    Opt-in Azure proof for the release signing step. Uses at most two signatures.
+    Opt-in Azure proof for the release signing step. Uses at most three signatures
+    (one signer probe plus the two synthetic first-party binaries).
 .PARAMETER ConfigPath
     Trusted Signing configuration to use for the proof.
 .PARAMETER ScratchRoot
@@ -61,11 +62,17 @@ try {
 
     Write-Host 'A. Release signing requested with configuration'
     Invoke-OmpComponentSigning -ReleaseSigning -Mode ValidateConfiguration -ConfigPath $ConfigPath
-    Invoke-OmpComponentSigning -ReleaseSigning -Mode Sign -Path $release -ConfigPath $ConfigPath
+    $probeOutput = @( & (Join-Path $PSScriptRoot 'sign-artifacts.ps1') -Mode ProbeSignerSubject -ConfigPath $ConfigPath )
+    if ($probeOutput.Count -eq 0 -or [string]::IsNullOrWhiteSpace([string]$probeOutput[-1])) {
+        throw 'ProbeSignerSubject returned no subject.'
+    }
+    $expectedSubject = ([string]$probeOutput[-1]).Trim()
+    Write-Host "Learned expected signer: $expectedSubject"
+    Invoke-OmpComponentSigning -ReleaseSigning -Mode Sign -Path $release -ConfigPath $ConfigPath -ExpectedSignerSubject $expectedSubject
     $archive = Join-Path $root 'release.zip'
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::CreateFromDirectory($release, $archive)
-    Invoke-OmpComponentSigning -ReleaseSigning -Mode VerifyArchive -Path $archive
+    Invoke-OmpComponentSigning -ReleaseSigning -Mode VerifyArchive -Path $archive -ExpectedSignerSubject $expectedSubject
     foreach ($name in $firstParty) {
         $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $release $name)
         if ($signature.Status -ne 'Valid') {

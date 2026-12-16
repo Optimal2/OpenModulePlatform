@@ -26,6 +26,25 @@ public sealed class CliOptionsTests
     }
 
     [Fact]
+    public void Parse_RefreshAndStagePackageWithReleaseSigningAndSkipRefresh_Throws()
+    {
+        var exception = Assert.Throws<InvalidOperationException>(
+            () => CliOptions.Parse(["--refresh-and-stage-package", "--release-signing", "--skip-refresh", "--config", "bootstrap.json"]));
+
+        Assert.Contains("--release-signing cannot be combined with --skip-refresh", exception.Message);
+    }
+
+    [Fact]
+    public void Parse_RefreshAndStagePackageWithReleaseSigningWithoutSkipRefresh_Succeeds()
+    {
+        var options = CliOptions.Parse(["--refresh-and-stage-package", "--release-signing", "--config", "bootstrap.json"]);
+
+        Assert.True(options.RefreshAndStagePackage);
+        Assert.True(options.ReleaseSigning);
+        Assert.False(options.SkipRefresh);
+    }
+
+    [Fact]
     public void Parse_CheckDeveloperSourceStatus_SetsFlag()
     {
         var options = CliOptions.Parse(["--config", "bootstrap.json", "--check-developer-source-status"]);

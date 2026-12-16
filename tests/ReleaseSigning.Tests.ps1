@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 # The assertions use the pinned Pester module in both PowerShell hosts.
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseCompatibleCommands', '',
     Justification = 'Pester 6 assertions are provided by the pinned module.')]
@@ -68,6 +68,16 @@ exit 0
         } | Should -Throw '*exit code 23*'
     }
 
+    It 'wraps a terminating signer error with mode context instead of trusting a stale exit code' {
+        $stub = Join-Path $sandbox.Root 'sign-artifacts.ps1'
+        Set-Content -LiteralPath $stub -Value 'throw "boom from the signer"'
+        $global:LASTEXITCODE = 0
+
+        {
+            Invoke-OmpComponentSigning -ReleaseSigning -Mode Sign -Path $sandbox.SignRoot -ConfigPath $sandbox.ConfigPath
+        } | Should -Throw '*failed in Sign mode*boom from the signer*'
+    }
+
     It 'refuses a reused unsigned artifact archive, including binaries named by the overlay' {
         Set-Content -LiteralPath $sandbox.OverlayPath -Value '{ "codeSigning": { "includePatterns": ["ExampleModule.*.dll"] } }'
         # Match the default overlay location relative to the signer in the real checkout.
@@ -99,5 +109,89 @@ exit 0
         } | Should -Throw '*exit code 2*'
         Test-Path -LiteralPath (Join-Path $outputRoot.FullName 'reused.zip') | Should -BeFalse
         $copied.Count | Should -Be 0
+    }
+}
+
+Describe 'bootstrapper runner-only signing without the switch' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'Sign-Artifacts.TestHelpers.ps1')
+        $deploymentRoot = Split-Path -Parent $script:SignArtifactsPath
+        $parsed = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $deploymentRoot 'package-hostagent-first.ps1'), [ref]$null, [ref]$null)
+        $runnerFunction = $parsed.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq 'Invoke-ReleaseCodeSigning'
+        }, $false)
+        $script:runnerFunctionText = $runnerFunction.Extent.Text
+    }
+
+    BeforeEach {
+        $script:f1 = New-SignArtifactsSandbox
+        $publish = New-Item -ItemType Directory -Path (Join-Path $script:f1.Root 'publish\OpenModulePlatform.Bootstrapper') -Force
+        foreach ($name in @('OpenModulePlatform.Bootstrapper.exe', 'OpenModulePlatform.Bootstrapper.dll', 'OpenModulePlatform.Artifacts.dll')) {
+            Set-Content -LiteralPath (Join-Path $publish.FullName $name) -Value 'dummy binary content'
+        }
+        $deployment = New-Item -ItemType Directory -Path (Join-Path $script:f1.Root 'deploy') -Force
+        $script:f1Deployment = $deployment.FullName
+        $script:f1Publish = $publish.FullName
+        $script:SignedPublishRoots = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        . ([scriptblock]::Create(($script:runnerFunctionText -replace '\$PSScriptRoot', "'$($deployment.FullName)'")))
+    }
+
+    AfterEach {
+        Remove-SignArtifactsSandbox $script:f1
+    }
+
+    It 'signs only the runner executable when the switch is off' {
+        $ReleaseSigning = $false
+        $CodeSigningConfigPath = $script:f1.ConfigPath
+        $stubLines = @(
+            'param([string[]]$Path, [string]$ConfigPath, [string[]]$IncludePattern, [switch]$SkipIfUnconfigured)',
+            '$records = Join-Path $PSScriptRoot ''signed.txt''',
+            '@($Path | ForEach-Object { Get-ChildItem -LiteralPath $_ -File } | Where-Object { $_.Name -like $IncludePattern[0] } | ForEach-Object { $_.FullName }) | Set-Content -LiteralPath $records', 'exit 0'
+        )
+        Set-Content -LiteralPath (Join-Path $script:f1Deployment 'sign-artifacts.ps1') -Value ($stubLines -join [Environment]::NewLine)
+        Invoke-ReleaseCodeSigning -PublishFolder $script:f1Publish
+
+        $signed = @(Get-Content -LiteralPath (Join-Path $script:f1Deployment 'signed.txt'))
+        $signed.Count | Should -Be 1
+        $signed[0] | Should -Be (Join-Path $script:f1Publish 'OpenModulePlatform.Bootstrapper.exe')
+    }
+
+    It 'signs the whole folder and verifies the archive when the switch is on' {
+        $ReleaseSigning = $true
+        $CodeSigningConfigPath = $script:f1.ConfigPath
+        $script:ReleaseExpectedSignerSubject = 'CN=Test Signer'
+        $calls = New-Object System.Collections.ArrayList
+        function Invoke-OmpComponentSigning {
+            param([switch]$ReleaseSigning, $Mode, $Path, $ConfigPath, $ExpectedSignerSubject)
+            $null = $calls.Add([pscustomobject]@{ Mode = [string]$Mode; Path = @($Path); Subject = [string]$ExpectedSignerSubject })
+        }
+        function Compress-FolderToZip {
+            param($Source, $Destination)
+            New-Item -ItemType File -Path $Destination -Force | Out-Null
+        }
+        $zip = Join-Path $script:f1.Root 'bootstrapper.zip'
+        Invoke-ReleaseCodeSigning -PublishFolder $script:f1Publish -ZipPath $zip
+
+        $signCalls = @($calls | Where-Object { $_.Mode -eq 'Sign' })
+        $signCalls.Count | Should -Be 1
+        $signCalls[0].Path[0] | Should -Be $script:f1Publish
+        $signCalls[0].Subject | Should -Be 'CN=Test Signer'
+        @($calls | Where-Object { $_.Mode -eq 'VerifyArchive' }).Count | Should -Be 1
+    }
+
+    It 'refuses an unsigned loose runner in release mode' {
+        $ReleaseSigning = $true
+        $CodeSigningConfigPath = $script:f1.ConfigPath
+        $script:ReleaseExpectedSignerSubject = 'CN=Test Signer'
+        function Invoke-OmpComponentSigning {
+            param([switch]$ReleaseSigning, $Mode, $Path, $ConfigPath, $ExpectedSignerSubject)
+        }
+
+        {
+            Invoke-ReleaseCodeSigning -PublishFolder $script:f1Publish
+        } | Should -Throw '*Release runner verification failed*'
     }
 }

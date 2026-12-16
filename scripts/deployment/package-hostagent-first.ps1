@@ -1,4 +1,4 @@
-# File: scripts/deployment/package-hostagent-first.ps1
+﻿# File: scripts/deployment/package-hostagent-first.ps1
 [CmdletBinding()]
 param(
     [string]$ConfigPath = '',
@@ -34,6 +34,19 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 # before signing: HostAgent refuses changed content under an unchanged version.
 Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode ValidateConfiguration -ConfigPath $CodeSigningConfigPath
 
+# The release pins its expected signer once per run and passes it to every
+# later sign/verify call. Without the switch nothing is resolved and no probe
+# signature is spent.
+$script:ReleaseExpectedSignerSubject = ''
+if ($ReleaseSigning) {
+    $probeOutput = @( & (Join-Path $PSScriptRoot 'sign-artifacts.ps1') -Mode ProbeSignerSubject -ConfigPath $CodeSigningConfigPath )
+    if ($probeOutput.Count -eq 0 -or [string]::IsNullOrWhiteSpace([string]$probeOutput[-1])) {
+        throw 'Could not learn the expected release signer; ProbeSignerSubject returned no subject.'
+    }
+    $script:ReleaseExpectedSignerSubject = ([string]$probeOutput[-1]).Trim()
+    Write-Host "Release signer: $script:ReleaseExpectedSignerSubject"
+}
+
 if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
     $ConfigPath = Join-Path $PSScriptRoot 'hostagent-first.local.psd1'
 }
@@ -46,21 +59,55 @@ function Write-Step {
 $script:SignedPublishRoots = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 
 function Invoke-ReleaseCodeSigning {
-    # Signs first-party binaries in a publish folder with Azure Trusted Signing
-    # before the folder is zipped into a package. A no-op unless signing is
-    # configured (see scripts/deployment/sign-artifacts.ps1), so unsigned
-    # developer packaging keeps working without an Azure account.
-    param([Parameter(Mandatory = $true)][string]$PublishFolder)
+    # Signs the installer runner before it is zipped into a package.
+    # Without -ReleaseSigning only the runner executable itself is signed, so
+    # the multi-file Bootstrapper publish closure (OpenModulePlatform.
+    # Bootstrapper.exe/.dll, .Artifacts, .Installation, .HostAgent.Runtime,
+    # .Worker.Abstractions) is never signed as a side effect when signing was
+    # not requested. With -ReleaseSigning the whole folder is signed and the
+    # result is verified like a component archive.
+    param(
+        [Parameter(Mandatory = $true)][string]$PublishFolder,
+        [string]$ZipPath = ''
+    )
 
     $resolved = [IO.Path]::GetFullPath($PublishFolder)
     if (-not $script:SignedPublishRoots.Add($resolved)) {
         return
     }
 
-    $signScript = Join-Path $PSScriptRoot 'sign-artifacts.ps1'
-    & $signScript -Path $resolved -ConfigPath $CodeSigningConfigPath -SkipIfUnconfigured
-    if ($LASTEXITCODE -ne 0) {
-        throw "Code signing failed for '$resolved' with exit code $LASTEXITCODE."
+    if ($ReleaseSigning) {
+        Invoke-OmpComponentSigning -ReleaseSigning -Mode Sign -Path $resolved -ConfigPath $CodeSigningConfigPath -ExpectedSignerSubject $script:ReleaseExpectedSignerSubject
+    }
+    else {
+        $signScript = Join-Path $PSScriptRoot 'sign-artifacts.ps1'
+        & $signScript -Path $resolved -IncludePattern @('OpenModulePlatform.Bootstrapper.exe') -ConfigPath $CodeSigningConfigPath -SkipIfUnconfigured
+        if ($LASTEXITCODE -ne 0) {
+            throw "Code signing failed for '$resolved' with exit code $LASTEXITCODE."
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ZipPath)) {
+        Compress-FolderToZip -Source $resolved -Destination $ZipPath
+        if ($ReleaseSigning) {
+            Invoke-OmpComponentSigning -ReleaseSigning -Mode VerifyArchive -Path $ZipPath -ExpectedSignerSubject $script:ReleaseExpectedSignerSubject
+        }
+    }
+
+    if ($ReleaseSigning -and [string]::IsNullOrWhiteSpace($ZipPath)) {
+        # Loose runner files are not an archive, so VerifyArchive cannot check
+        # them: verify the runner executable itself instead.
+        $runnerExe = Join-Path $resolved 'OpenModulePlatform.Bootstrapper.exe'
+        $runnerSignature = Get-AuthenticodeSignature -LiteralPath $runnerExe
+        if ($runnerSignature.Status -ne 'Valid') {
+            throw "Release runner verification failed for '$runnerExe': $($runnerSignature.Status)."
+        }
+        if (-not [string]::IsNullOrWhiteSpace($script:ReleaseExpectedSignerSubject)) {
+            $runnerSubject = if ($null -ne $runnerSignature.SignerCertificate) { $runnerSignature.SignerCertificate.Subject.Trim() } else { '' }
+            if ($runnerSubject -cne $script:ReleaseExpectedSignerSubject.Trim()) {
+                throw "Release runner verification failed for '$runnerExe': unexpected signer '$runnerSubject'; expected '$($script:ReleaseExpectedSignerSubject.Trim())'."
+            }
+        }
     }
 }
 
@@ -445,7 +492,7 @@ function Copy-AvailableArtifactPackage {
     $sourceFullPath = [System.IO.Path]::GetFullPath($Source)
     $destinationFullPath = [System.IO.Path]::GetFullPath($destination)
     if (-not [string]::Equals($sourceFullPath, $destinationFullPath, [StringComparison]::OrdinalIgnoreCase)) {
-        Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode VerifyArchive -Path $Source
+        Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode VerifyArchive -Path $Source -ExpectedSignerSubject $script:ReleaseExpectedSignerSubject
         Copy-RequiredFile -Source $Source -Destination $destination
     }
 
@@ -920,7 +967,7 @@ function Copy-AdditionalArtifactFiles {
             throw "Additional artifact payload path must be relative and stay inside the package: $payloadPath"
         }
 
-        Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode VerifyArchive -Path $resolvedSource
+        Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode VerifyArchive -Path $resolvedSource -ExpectedSignerSubject $script:ReleaseExpectedSignerSubject
         $destination = Join-Path $PackageRoot $payloadPath
         Copy-RequiredFile -Source $resolvedSource -Destination $destination
         Add-ArtifactEntry `
@@ -1241,11 +1288,11 @@ foreach ($component in $components) {
     $projectName = Get-ProjectNameFromComponent -RepositoryRoot $RepositoryRoot -Component $component
     $source = Join-Path $publishRoot $projectName
     if ($ReleaseSigning -and $script:SignedPublishRoots.Add([IO.Path]::GetFullPath($source))) {
-        Invoke-OmpComponentSigning -ReleaseSigning -Mode Sign -Path $source -ConfigPath $CodeSigningConfigPath
+        Invoke-OmpComponentSigning -ReleaseSigning -Mode Sign -Path $source -ConfigPath $CodeSigningConfigPath -ExpectedSignerSubject $script:ReleaseExpectedSignerSubject
     }
     $payloadZip = Join-Path $componentPayloadRoot "$componentKey.zip"
     Compress-FolderToZip -Source $source -Destination $payloadZip
-    Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode VerifyArchive -Path $payloadZip
+    Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode VerifyArchive -Path $payloadZip -ExpectedSignerSubject $script:ReleaseExpectedSignerSubject
 
     if (Test-ComponentHasArtifactIdentity -Component $component) {
         $artifactPayloadZip = Join-Path $componentPayloadRoot "$componentKey.artifact.zip"
@@ -1334,7 +1381,7 @@ if (-not (Test-Path -LiteralPath $OpenDocViewerRoot -PathType Container)) {
 Write-Host "OpenDocViewer version: $openDocViewerVersion"
 
 if (-not [string]::IsNullOrWhiteSpace($openDocViewerPackageZip)) {
-    Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode VerifyArchive -Path $openDocViewerPackageZip
+    Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode VerifyArchive -Path $openDocViewerPackageZip -ExpectedSignerSubject $script:ReleaseExpectedSignerSubject
     if (Test-ZipContainsEntry -ZipPath $openDocViewerPackageZip -EntryName 'omp-artifact-package.json') {
         Copy-RequiredFile -Source $openDocViewerPackageZip -Destination $openDocViewerArtifactPackagePath
     }
@@ -1362,7 +1409,7 @@ else {
 
     $openDocViewerDistZip = Join-Path $buildRoot 'OpenDocViewer.dist.zip'
     Compress-FolderToZip -Source (Join-Path $OpenDocViewerRoot 'dist') -Destination $openDocViewerDistZip
-    Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode VerifyArchive -Path $openDocViewerDistZip
+    Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode VerifyArchive -Path $openDocViewerDistZip -ExpectedSignerSubject $script:ReleaseExpectedSignerSubject
     New-OpenDocViewerArtifactPackage `
         -PayloadZip $openDocViewerDistZip `
         -Destination $openDocViewerArtifactPackagePath `
@@ -1557,8 +1604,7 @@ $bootstrapSql += [Environment]::NewLine
 Set-Content -LiteralPath (Join-Path $sqlRoot 'bootstrap-local.sql') -Value $bootstrapSql -Encoding UTF8
 
 Write-Step 'Copying bootstrapper'
-Invoke-ReleaseCodeSigning -PublishFolder (Join-Path $publishRoot 'OpenModulePlatform.Bootstrapper')
-Compress-FolderToZip -Source (Join-Path $publishRoot 'OpenModulePlatform.Bootstrapper') -Destination (Join-Path $toolsRoot 'OpenModulePlatform.Bootstrapper.zip')
+Invoke-ReleaseCodeSigning -PublishFolder (Join-Path $publishRoot 'OpenModulePlatform.Bootstrapper') -ZipPath (Join-Path $toolsRoot 'OpenModulePlatform.Bootstrapper.zip')
 Copy-Item -LiteralPath (Join-Path $publishRoot 'OpenModulePlatform.Bootstrapper') -Destination (Join-Path $toolsRoot 'OpenModulePlatform.Bootstrapper') -Recurse -Force
 
 $rootBootstrapperPublishRoot = Join-Path $buildRoot 'bootstrapper-root'
@@ -1620,7 +1666,7 @@ if ($ReleaseSigning) {
     })
     $componentArchives += @($artifacts | ForEach-Object { Join-Path $packageRoot $_.source })
     $componentArchives += $directComponentArchives
-    Invoke-OmpComponentSigning -ReleaseSigning -Mode VerifyArchive -Path ($componentArchives | Sort-Object -Unique)
+    Invoke-OmpComponentSigning -ReleaseSigning -Mode VerifyArchive -Path ($componentArchives | Sort-Object -Unique) -ExpectedSignerSubject $script:ReleaseExpectedSignerSubject
 }
 
 $versionOverrides = @{}
