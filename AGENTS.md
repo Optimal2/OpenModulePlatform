@@ -27,8 +27,8 @@ Before making changes:
   hand-made or edited stamp is rejected and only costs a full gate rerun, and
   every rejection prints one line saying why (`local-ci stamp rejected: ...`).
 - A gate that runs longer than your command limit is started in the background
-  with its output in a log file that is polled - never as a visible window and
-  never left unwatched. Exact headless command for this repository, run from
+  with its output in a log file that is polled, or left to AO's host
+  verification - never as a visible window and never left unwatched. Exact headless command for this repository, run from
   the repository root:
 
 ```powershell
