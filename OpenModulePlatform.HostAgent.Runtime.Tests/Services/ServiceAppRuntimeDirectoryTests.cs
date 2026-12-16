@@ -92,6 +92,38 @@ public sealed class ServiceAppRuntimeDirectoryTests : IDisposable
         Assert.Equal(threshold + 2, probe.ProcessIds.Count);
     }
 
+    [Fact]
+    public async Task ManagedServiceWithIncompleteRuntimeDirectory_IsRestartedAndReportsReason()
+    {
+        const int processId = 4243;
+        const string runtimeDirectory = @"C:\Program Files\dotnet\shared\Microsoft.NETCore.App\10.0.1";
+        const string reason = "Microsoft.NETCore.App directory 'C:\\Program Files\\dotnet\\shared\\Microsoft.NETCore.App\\10.0.1' is incomplete: 1 of 2 runtime files are missing (first: System.IO.dll).";
+        var probe = new FakeServiceProcessRuntimeProbe
+        {
+            Result = ServiceProcessRuntimeProbeResult.Incomplete(runtimeDirectory, reason)
+        };
+        var logger = new ServiceAppDeploymentServiceTests.CaptureLogger();
+        var (service, repository, control, deployment, _) = _fixture.CreateScenario(
+            logger: logger,
+            processRuntimeProbe: probe);
+        control.SetState(deployment.DeployedRuntimeName!, "RUNNING");
+        control.SetProcessId(deployment.DeployedRuntimeName!, processId);
+
+        await service.DeployDesiredServiceAppsAsync(deployment.HostKey, CancellationToken.None);
+
+        Assert.Single(control.StopAttempts, deployment.DeployedRuntimeName!);
+        Assert.Single(control.StartAttempts, deployment.DeployedRuntimeName!);
+        Assert.True(control.IsServiceRunning(deployment.DeployedRuntimeName!));
+        var warning = Assert.Single(logger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains("incomplete .NET runtime directory", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(reason, warning.Message, StringComparison.Ordinal);
+        Assert.Contains(
+            "incomplete .NET runtime directory",
+            repository.PublishedServiceAppResults[0].Result.DiagnosticWarningMessage,
+            StringComparison.OrdinalIgnoreCase);
+    }
+
     private sealed class FakeServiceProcessRuntimeProbe : IServiceProcessRuntimeProbe
     {
         public required ServiceProcessRuntimeProbeResult Result { get; init; }

@@ -21,6 +21,7 @@ public sealed class HostAgentEngine
     private readonly HostAgentSelfUpgradeService _selfUpgradeService;
     private readonly HostAgentFileMirrorService _fileMirrorService;
     private readonly WebAppHealthMonitor _webAppHealthMonitor;
+    private readonly RuntimeIntegrityHealthMonitor _runtimeIntegrityHealthMonitor;
     private readonly HostResourceCollector _resourceCollector;
     private readonly HostAgentJobProcessor _jobProcessor;
     private readonly DeploySetConsistencyService _deploySetConsistencyService;
@@ -59,6 +60,7 @@ public sealed class HostAgentEngine
         HostAgentSelfUpgradeService selfUpgradeService,
         HostAgentFileMirrorService fileMirrorService,
         WebAppHealthMonitor webAppHealthMonitor,
+        RuntimeIntegrityHealthMonitor runtimeIntegrityHealthMonitor,
         HostResourceCollector resourceCollector,
         HostAgentJobProcessor jobProcessor,
         DeploySetConsistencyService deploySetConsistencyService,
@@ -75,6 +77,7 @@ public sealed class HostAgentEngine
         _selfUpgradeService = selfUpgradeService;
         _fileMirrorService = fileMirrorService;
         _webAppHealthMonitor = webAppHealthMonitor;
+        _runtimeIntegrityHealthMonitor = runtimeIntegrityHealthMonitor;
         _resourceCollector = resourceCollector;
         _jobProcessor = jobProcessor;
         _deploySetConsistencyService = deploySetConsistencyService;
@@ -272,6 +275,9 @@ public sealed class HostAgentEngine
                 await _webAppHealthMonitor.ProbePortalAsync(
                     lease.HostId.Value,
                     recycleIfUnhealthy: false,
+                    leaseRenewalCancellation.Token);
+                await _runtimeIntegrityHealthMonitor.RunAsync(
+                    lease.HostId.Value,
                     leaseRenewalCancellation.Token);
                 await _serviceAppDeploymentService.DeployDesiredServiceAppsAsync(
                     hostKey,

@@ -1,8 +1,9 @@
+extern alias HostAgentRuntime;
 using System.IO.Compression;
 using System.Text.Json.Nodes;
 using OpenModulePlatform.Artifacts;
-using OpenModulePlatform.HostAgent.Runtime.Models;
-using OpenModulePlatform.HostAgent.Runtime.Services;
+using HostAgentRuntime::OpenModulePlatform.HostAgent.Runtime.Models;
+using HostAgentRuntime::OpenModulePlatform.HostAgent.Runtime.Services;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace OpenModulePlatform.Portal.Tests.Services;

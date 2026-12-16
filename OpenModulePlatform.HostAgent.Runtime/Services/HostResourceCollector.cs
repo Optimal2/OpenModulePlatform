@@ -226,7 +226,7 @@ public sealed partial class HostResourceCollector
     /// -host installation, where another host's process id could otherwise collide with a live
     /// local process that has nothing to do with OMP.
     /// </remarks>
-    private static bool IsLocalWorkerHostProcess(int processId)
+    internal static bool IsLocalWorkerHostProcess(int processId)
     {
         try
         {

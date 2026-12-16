@@ -1215,16 +1215,22 @@ public sealed class ServiceAppDeploymentService
             }
 
             runtimeProbeResult = _processRuntimeProbe.Probe(serviceProcessId.Value);
-            if (runtimeProbeResult.Status != ServiceProcessRuntimeStatus.Missing)
+            if (!runtimeProbeResult.IsUnhealthy)
             {
+                // Healthy and inconclusive (Unknown) probes both leave the service alone:
+                // an inspection that could not be completed never proves a runtime fault.
                 _consecutiveStartAttemptsByServiceName.TryRemove(serviceName, out _);
                 return null;
             }
         }
 
-        var missingRuntimeDirectory = runtimeProbeResult?.Status == ServiceProcessRuntimeStatus.Missing
+        var missingRuntimeDirectory = runtimeProbeResult is { IsUnhealthy: true }
             ? runtimeProbeResult.RuntimeDirectory ?? "<unknown>"
             : null;
+        var runtimeFaultReason = runtimeProbeResult is { IsUnhealthy: true } ? runtimeProbeResult.Reason : null;
+        var runtimeFaultDescription = runtimeProbeResult?.Status == ServiceProcessRuntimeStatus.Incomplete
+            ? "incomplete .NET runtime directory"
+            : "missing .NET runtime directory";
 
         // Decay the crash-loop counter over time. It previously reset only when the
         // service was observed RUNNING or the host process restarted, so after three
@@ -1249,15 +1255,16 @@ public sealed class ServiceAppDeploymentService
             // Deliberately do NOT touch LastAttemptUtc here: leaving it at the last
             // real attempt is what lets the cool-down window actually expire.
             var persistentWarning = missingRuntimeDirectory is not null
-                ? $"Service '{serviceName}' has a missing .NET runtime directory and has exceeded the maximum number of restart attempts ({MaxConsecutiveStartAttempts}). Manual intervention required."
+                ? $"Service '{serviceName}' has a {runtimeFaultDescription} and has exceeded the maximum number of restart attempts ({MaxConsecutiveStartAttempts}). Manual intervention required."
                 : $"Service '{serviceName}' was stopped during reconcile and has exceeded the maximum number of restart attempts ({MaxConsecutiveStartAttempts}). Manual intervention required.";
             _logger.LogWarning(
-                "Service app reconcile will not restart a service because the crash-loop threshold has been reached. AppInstanceId={AppInstanceId}, ServiceName={ServiceName}, ProcessId={ProcessId}, Attempts={Attempts}, MissingRuntimeDirectory={MissingRuntimeDirectory}",
+                "Service app reconcile will not restart a service because the crash-loop threshold has been reached. AppInstanceId={AppInstanceId}, ServiceName={ServiceName}, ProcessId={ProcessId}, Attempts={Attempts}, MissingRuntimeDirectory={MissingRuntimeDirectory}, Reason={Reason}",
                 deployment.AppInstanceId,
                 serviceName,
                 serviceProcessId,
                 attempts,
-                missingRuntimeDirectory);
+                missingRuntimeDirectory,
+                runtimeFaultReason);
             // Succeeded-with-warning, not Warning: reconcile only runs on the
             // already-applied fast path, so the deployment content IS in place and
             // only the RUN state is wrong. Publishing state Warning demoted the row
@@ -1276,11 +1283,13 @@ public sealed class ServiceAppDeploymentService
         if (missingRuntimeDirectory is not null)
         {
             _logger.LogWarning(
-                "Service app reconcile detected a missing .NET runtime directory and will restart the managed service. AppInstanceId={AppInstanceId}, ServiceName={ServiceName}, ProcessId={ProcessId}, RuntimeDirectory={RuntimeDirectory}, Attempt={Attempt}",
+                "Service app reconcile detected a {RuntimeFault} and will restart the managed service. AppInstanceId={AppInstanceId}, ServiceName={ServiceName}, ProcessId={ProcessId}, RuntimeDirectory={RuntimeDirectory}, Reason={Reason}, Attempt={Attempt}",
+                runtimeFaultDescription,
                 deployment.AppInstanceId,
                 serviceName,
                 serviceProcessId,
                 missingRuntimeDirectory,
+                runtimeFaultReason,
                 attempts);
         }
         else
@@ -1303,7 +1312,7 @@ public sealed class ServiceAppDeploymentService
             return AppDeploymentResult
                 .Succeeded(targetPath, serviceName, applied: false)
                 .WithDiagnosticWarning(missingRuntimeDirectory is not null
-                    ? $"Service '{serviceName}' was running from missing .NET runtime directory '{missingRuntimeDirectory}'; attempted restart. Verify service health."
+                    ? $"Service '{serviceName}' was running from {runtimeFaultDescription} '{missingRuntimeDirectory}'; attempted restart. Verify service health."
                     : $"Service '{serviceName}' was stopped during reconcile; attempted restart. Verify service health.");
         }
         catch (Exception ex) when (IsExpectedDeploymentFailure(ex))
@@ -1318,7 +1327,7 @@ public sealed class ServiceAppDeploymentService
             return AppDeploymentResult
                 .Succeeded(targetPath, serviceName, applied: false)
                 .WithDiagnosticWarning(missingRuntimeDirectory is not null
-                    ? $"Service '{serviceName}' had missing .NET runtime directory '{missingRuntimeDirectory}'; attempted restart failed. {ex.Message}"
+                    ? $"Service '{serviceName}' had {runtimeFaultDescription} '{missingRuntimeDirectory}'; attempted restart failed. {ex.Message}"
                     : $"Service '{serviceName}' was stopped during reconcile; attempted restart failed. {ex.Message}");
         }
     }

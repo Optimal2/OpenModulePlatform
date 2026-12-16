@@ -425,6 +425,12 @@ public sealed class WebAppHealthProbeResult
 {
     public string HealthKey { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Optional app key written to omp.WebAppHealthStates.AppKey. Null keeps the
+    /// historic "omp_portal" value for the portal readiness probe.
+    /// </summary>
+    public string? AppKey { get; set; }
+
     public string DisplayName { get; set; } = string.Empty;
 
     public string ProbeUrl { get; set; } = string.Empty;
@@ -442,6 +448,19 @@ public sealed class WebAppHealthProbeResult
     public string? ResponseSummary { get; set; }
 
     public string? Error { get; set; }
+
+    /// <summary>
+    /// The runtime-integrity reason returned by the readiness endpoint when the
+    /// probe failed with a shared-framework integrity problem. Null for healthy
+    /// answers and for non-integrity failures.
+    /// </summary>
+    public string? RuntimeIntegrityReason { get; set; }
+
+    public string? RuntimeIntegrityDirectory { get; set; }
+
+    public string? RuntimeIntegrityVersion { get; set; }
+
+    public bool HasRuntimeIntegrityFailure => !string.IsNullOrEmpty(RuntimeIntegrityReason);
 
     public bool IsHealthy => Status == WebAppHealthStatuses.Healthy;
 }

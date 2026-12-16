@@ -100,7 +100,8 @@ WHERE HostId = @HostId
         await using var cmd = new SqlCommand(sql, conn);
         Add(cmd, "@HostId", SqlDbType.UniqueIdentifier, hostId);
         Add(cmd, "@HealthKey", SqlDbType.NVarChar, 200, Truncate(probe.HealthKey, 200));
-        Add(cmd, "@AppKey", SqlDbType.NVarChar, 200, "omp_portal");
+        Add(cmd, "@AppKey", SqlDbType.NVarChar, 200,
+            Truncate(string.IsNullOrWhiteSpace(probe.AppKey) ? "omp_portal" : probe.AppKey, 200));
         Add(cmd, "@DisplayName", SqlDbType.NVarChar, 200, Truncate(probe.DisplayName, 200));
         Add(cmd, "@ProbeUrl", SqlDbType.NVarChar, 1000, Truncate(probe.ProbeUrl, 1000));
         Add(cmd, "@AppPoolName", SqlDbType.NVarChar, 200, Truncate(probe.AppPoolName, 200));

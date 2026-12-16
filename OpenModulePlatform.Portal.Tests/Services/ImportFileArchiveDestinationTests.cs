@@ -1,4 +1,5 @@
-using OpenModulePlatform.HostAgent.Runtime.Services;
+extern alias HostAgentRuntime;
+using HostAgentRuntime::OpenModulePlatform.HostAgent.Runtime.Services;
 
 namespace OpenModulePlatform.Portal.Tests.Services;
 

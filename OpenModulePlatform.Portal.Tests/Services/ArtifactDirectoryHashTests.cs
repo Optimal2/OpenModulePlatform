@@ -1,5 +1,6 @@
+extern alias HostAgentRuntime;
 using System.Reflection;
-using OpenModulePlatform.HostAgent.Runtime.Services;
+using HostAgentRuntime::OpenModulePlatform.HostAgent.Runtime.Services;
 using OpenModulePlatform.Portal.Pages.Admin;
 using OpenModulePlatform.Portal.Services;
 using OpenModulePlatform.TestSupport;

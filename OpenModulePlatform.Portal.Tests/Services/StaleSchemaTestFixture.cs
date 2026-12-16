@@ -1,7 +1,8 @@
+extern alias HostAgentRuntime;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
-using OpenModulePlatform.HostAgent.Runtime.Services;
-using HostAgentSqlConnectionFactory = OpenModulePlatform.HostAgent.Runtime.Services.SqlConnectionFactory;
+using HostAgentRuntime::OpenModulePlatform.HostAgent.Runtime.Services;
+using HostAgentSqlConnectionFactory = HostAgentRuntime::OpenModulePlatform.HostAgent.Runtime.Services.SqlConnectionFactory;
 using PortalSqlConnectionFactory = OpenModulePlatform.Web.Shared.Services.SqlConnectionFactory;
 using OpenModulePlatform.Portal.Services;
 using OpenModulePlatform.TestSupport;

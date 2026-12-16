@@ -1,10 +1,11 @@
+extern alias HostAgentRuntime;
 using System.Text.Json.Nodes;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
-using OpenModulePlatform.HostAgent.Runtime.Models;
-using OpenModulePlatform.HostAgent.Runtime.Services;
+using HostAgentRuntime::OpenModulePlatform.HostAgent.Runtime.Models;
+using HostAgentRuntime::OpenModulePlatform.HostAgent.Runtime.Services;
 using OpenModulePlatform.Portal.Services;
 
 namespace OpenModulePlatform.Portal.Tests.Services;

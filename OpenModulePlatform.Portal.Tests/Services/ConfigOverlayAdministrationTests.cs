@@ -1,11 +1,12 @@
+extern alias HostAgentRuntime;
 using System.Text.Json;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using OpenModulePlatform.Artifacts;
-using OpenModulePlatform.HostAgent.Runtime.Models;
+using HostAgentRuntime::OpenModulePlatform.HostAgent.Runtime.Models;
 using OpenModulePlatform.Portal.Models;
 using OpenModulePlatform.Portal.Services;
 using OpenModulePlatform.TestSupport;
-using static OpenModulePlatform.HostAgent.Runtime.Services.OmpHostArtifactRepository;
+using static HostAgentRuntime::OpenModulePlatform.HostAgent.Runtime.Services.OmpHostArtifactRepository;
 
 namespace OpenModulePlatform.Portal.Tests.Services;
 
@@ -17,7 +18,7 @@ public sealed class ConfigOverlayAdministrationTests
     [InlineData("replace", "file.json")]
     [InlineData("legacy-unknown", "file.json")]
     public void EffectiveModeMatchesRuntimeIncludingLegacyRows(string? mode, string path)
-        => Assert.Equal(OpenModulePlatform.HostAgent.Runtime.Services.ArtifactConfigurationFileWriter
+        => Assert.Equal(HostAgentRuntime::OpenModulePlatform.HostAgent.Runtime.Services.ArtifactConfigurationFileWriter
             .ShouldMergeOverlayConfiguration(mode, path), ConfigOverlayAdministration.Mode(mode, path) == "merge");
 
     [Theory]

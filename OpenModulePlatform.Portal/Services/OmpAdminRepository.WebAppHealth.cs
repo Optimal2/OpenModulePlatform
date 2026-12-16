@@ -54,10 +54,10 @@ SELECT host.HostId,
 FROM omp.Hosts host
 LEFT JOIN omp.WebAppHealthStates state
     ON state.HostId = host.HostId
-   AND state.HealthKey = N'portal'
 WHERE host.IsEnabled = 1
 ORDER BY CASE COALESCE(state.Status, CAST(0 AS tinyint)) WHEN 3 THEN 0 WHEN 2 THEN 1 WHEN 0 THEN 2 ELSE 3 END,
          host.HostKey,
+         CASE WHEN state.HealthKey IS NULL OR state.HealthKey = N'portal' THEN 0 ELSE 1 END,
          COALESCE(state.HealthKey, N'portal');";
 
         var rows = new List<WebAppHealthStateRow>();

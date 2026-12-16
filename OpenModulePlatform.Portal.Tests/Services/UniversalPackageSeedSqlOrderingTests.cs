@@ -1,11 +1,12 @@
+extern alias HostAgentRuntime;
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
-using OpenModulePlatform.HostAgent.Runtime.Models;
-using OpenModulePlatform.HostAgent.Runtime.Services;
+using HostAgentRuntime::OpenModulePlatform.HostAgent.Runtime.Models;
+using HostAgentRuntime::OpenModulePlatform.HostAgent.Runtime.Services;
 using OpenModulePlatform.Portal.Options;
 using OpenModulePlatform.Portal.Services;
 

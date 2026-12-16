@@ -1,6 +1,7 @@
+extern alias HostAgentRuntime;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 using OpenModulePlatform.Artifacts;
-using OpenModulePlatform.HostAgent.Runtime.Services;
+using HostAgentRuntime::OpenModulePlatform.HostAgent.Runtime.Services;
 using OpenModulePlatform.TestSupport;
 
 namespace OpenModulePlatform.Portal.Tests.Services;

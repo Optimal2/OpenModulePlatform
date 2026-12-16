@@ -661,6 +661,58 @@ small log tail from the affected host. Enable `AutoRecycleAppPool` only when the
 environment has agreed that repeated readiness failures should be remediated by
 HostAgent without an operator click.
 
+### Runtime integrity checks in the HostAgent health round
+
+The existing HostAgent convergence cycle (the same round that runs the Portal
+readiness probe; no additional timer) also verifies that shared .NET framework
+directories still exist on disk and are complete according to their companion
+`.deps.json` file:
+
+- **HostAgent itself** is checked in-process on the directory containing its
+  loaded `System.Private.CoreLib.dll`. A partly removed version directory is
+  unhealthy, not just a missing directory.
+- **Managed service processes and WorkerManager** are inspected through
+  `ServiceProcessRuntimeProbe`: the directory of each process's loaded
+  `coreclr.dll` must exist and pass the same deps.json completeness check.
+  **Worker processes** reported in `omp.WorkerInstanceRuntimeStates` are
+  inspected the same way. An inspection that cannot be completed (process
+  exited, access denied, modules unavailable) stays `Unknown` and is never
+  reported as unhealthy.
+- **Web apps** use the readiness answer the Portal probe already fetches.
+  When `/health/ready` returns 503 with a runtime-integrity reason, the reason
+  (framework, directory and missing-file summary) is stored in the existing
+  `LastError` column and shown in the Host deployments page message column.
+
+Each process state is stored in the existing `omp.WebAppHealthStates` table
+(no schema change) under a stable health key: `runtime:hostagent`,
+`runtime:service:<service-name>` and `runtime:worker:<worker-instance-key>`.
+The Host deployments page lists these rows next to the Portal health row, so
+their status, probe directory and message are visible with the existing
+columns. HostAgent logs exactly one error event per process when its state
+enters unhealthy, and one information event when it recovers; repeated rounds
+in the same state do not log again. Each event names the process, the
+framework directory and version, and the reason.
+
+Recovery recycles an affected OMP IIS application pool at most once per
+unhealthy episode and only through the existing app-pool recycle path, with
+the existing `AutoRecycleCooldownMinutes` cooldown, deployment-lock skip and
+the `RecycleWebAppAppPool` precondition: at least one complete 10.x version of
+both `Microsoft.NETCore.App` and `Microsoft.AspNetCore.App` must exist under
+the dotnet root's `shared` directory (`DOTNET_ROOT`, otherwise
+`%ProgramFiles%\dotnet`; overridable in tests). When no complete .NET 10
+framework pair exists the pool is not recycled and the action message
+`no complete .NET 10 framework on disk; recycle refused` is recorded and shown
+instead.
+
+Windows service processes are reported through the same health rows; WP2 does
+not add a new automatic service restart. Existing recovery paths remain:
+HostAgent itself exits on a removed runtime directory through
+`RuntimeDirectoryWatchdog` (SCM recovery restarts it, see
+`docs/runbooks/hostagent-runtime-directory-removed.md`), and managed service apps
+on a removed runtime directory are restarted by the
+`ServiceAppDeploymentService` reconcile path (bounded to three attempts per 30
+minutes). The Sentinel supervises a stopped or failed HostAgent service.
+
 An app instance with `HostId = NULL` is treated as host-neutral. HostAgent
 deploys that same logical app instance on every enabled host that runs the
 agent, while `omp.HostAppDeploymentStates` still tracks one deployment state per

@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using OpenModulePlatform.Shared.RuntimeIntegrity;
 
 namespace OpenModulePlatform.HostAgent.Runtime.Services;
 
@@ -7,21 +8,34 @@ public enum ServiceProcessRuntimeStatus
 {
     Unknown,
     Healthy,
-    Missing
+    Missing,
+    Incomplete
 }
 
 public sealed record ServiceProcessRuntimeProbeResult(
     ServiceProcessRuntimeStatus Status,
-    string? RuntimeDirectory)
+    string? RuntimeDirectory,
+    string? Reason = null)
 {
+    /// <summary>
+    /// True when the process's loaded shared framework directory is missing or
+    /// fails the shared completeness check. An inconclusive probe (<see cref="Unknown"/>)
+    /// is never unhealthy.
+    /// </summary>
+    public bool IsUnhealthy
+        => Status is ServiceProcessRuntimeStatus.Missing or ServiceProcessRuntimeStatus.Incomplete;
+
     public static ServiceProcessRuntimeProbeResult Unknown()
         => new(ServiceProcessRuntimeStatus.Unknown, null);
 
     public static ServiceProcessRuntimeProbeResult Healthy(string runtimeDirectory)
         => new(ServiceProcessRuntimeStatus.Healthy, runtimeDirectory);
 
-    public static ServiceProcessRuntimeProbeResult Missing(string runtimeDirectory)
-        => new(ServiceProcessRuntimeStatus.Missing, runtimeDirectory);
+    public static ServiceProcessRuntimeProbeResult Missing(string runtimeDirectory, string? reason = null)
+        => new(ServiceProcessRuntimeStatus.Missing, runtimeDirectory, reason);
+
+    public static ServiceProcessRuntimeProbeResult Incomplete(string runtimeDirectory, string reason)
+        => new(ServiceProcessRuntimeStatus.Incomplete, runtimeDirectory, reason);
 }
 
 /// <summary>
@@ -62,9 +76,36 @@ public sealed class ServiceProcessRuntimeProbe : IServiceProcessRuntimeProbe
                     return ServiceProcessRuntimeProbeResult.Unknown();
                 }
 
-                return Directory.Exists(runtimeDirectory) && File.Exists(modulePath)
+                if (!Directory.Exists(runtimeDirectory) || !File.Exists(modulePath))
+                {
+                    return ServiceProcessRuntimeProbeResult.Missing(
+                        runtimeDirectory,
+                        $"Microsoft.NETCore.App directory '{runtimeDirectory}' is missing.");
+                }
+
+                // Same completeness check as the in-process readiness probe: every
+                // runtime file listed in the framework's .deps.json must still be on
+                // disk. A partly removed version directory is as unhealthy as a missing
+                // one even though coreclr.dll itself is still present.
+                RuntimeIntegrityCheckResult integrity;
+                try
+                {
+                    integrity = RuntimeIntegrityScanner.Scan(
+                        new RuntimeIntegrityCheckInput(runtimeDirectory, AspNetCoreAppDirectory: null),
+                        DateTimeOffset.UtcNow);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // The directory could not be enumerated between the existence check
+                    // and the deps.json scan. That is inconclusive, not proof of a fault.
+                    return ServiceProcessRuntimeProbeResult.Unknown();
+                }
+
+                return integrity.IsHealthy
                     ? ServiceProcessRuntimeProbeResult.Healthy(runtimeDirectory)
-                    : ServiceProcessRuntimeProbeResult.Missing(runtimeDirectory);
+                    : ServiceProcessRuntimeProbeResult.Incomplete(
+                        runtimeDirectory,
+                        integrity.Reason ?? $"Microsoft.NETCore.App directory '{runtimeDirectory}' is incomplete.");
             }
         }
         catch (Exception ex) when (ex is ArgumentException

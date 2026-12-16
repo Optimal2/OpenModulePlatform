@@ -40,6 +40,7 @@ public sealed class HostAgentEngineTierDTests
             selfUpgradeService: null!,
             fileMirrorService: null!,
             webAppHealthMonitor: null!,
+            runtimeIntegrityHealthMonitor: null!,
             resourceCollector: null!,
             jobProcessor: null!,
             consistencyService,

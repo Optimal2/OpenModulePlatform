@@ -56,6 +56,12 @@ var builder = Host.CreateDefaultBuilder(hostArgs)
                 ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
             });
         services.AddSingleton<WebAppHealthMonitor>();
+        services.AddSingleton<IServiceProcessRuntimeProbe>(static _ => ServiceProcessRuntimeProbe.Instance);
+        services.AddSingleton<IDotNetSharedFrameworkInspector, DotNetSharedFrameworkInspector>();
+        services.AddSingleton<IWebAppAppPoolRecycler, IisWebAppAppPoolRecycler>();
+        services.AddSingleton<IRuntimeSelfIntegrityProbe, RuntimeSelfIntegrityProbe>();
+        services.AddSingleton<IRuntimeProcessTargetProvider, RuntimeProcessTargetProvider>();
+        services.AddSingleton<RuntimeIntegrityHealthMonitor>();
         services.AddSingleton<HostResourceCollector>();
         services.AddSingleton<HostAgentJobProcessor>();
         services.AddSingleton<HostAgentCredentialStoreService>();

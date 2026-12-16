@@ -45,5 +45,6 @@
     <Compile Include="..\shared\ModuleRuntimeMaintenanceExecutor.cs" Link="ModuleDefinitions\ModuleRuntimeMaintenanceExecutor.cs" />
     <Compile Include="..\shared\PlatformConfigurationMigration.cs" Link="ModuleDefinitions\PlatformConfigurationMigration.cs" />
     <Compile Include="..\shared\PortalAppEntrySync.cs" Link="ModuleDefinitions\PortalAppEntrySync.cs" />
+    <Compile Include="..\shared\RuntimeIntegrity.cs" Link="Runtime\RuntimeIntegrity.cs" />
   </ItemGroup>
 </Project>

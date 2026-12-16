@@ -349,12 +349,28 @@ public sealed class FakeOmpHostArtifactRepository : IOmpHostArtifactRepository
         return Task.FromResult<IReadOnlyList<OrphanHostCandidate>>(OrphanHostCandidates);
     }
 
+    public Func<DateTime> UtcNow { get; set; } = static () => DateTime.UtcNow;
+
+    public List<(Guid HostId, string HealthKey, string Message)> RecordedWebAppHealthActions { get; } = [];
+
+    public List<(Guid HostId, WebAppHealthProbeResult Probe)> UpsertedWebAppHealthStates { get; } = [];
+
+    private readonly Dictionary<(Guid HostId, string HealthKey), DateTime> _webAppHealthLastActionUtc = [];
+
     public Task<WebAppHealthProbeResult> UpsertWebAppHealthStateAsync(
         Guid hostId,
         WebAppHealthProbeResult probe,
         CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        probe.ConsecutiveFailures = probe.Status == WebAppHealthStatuses.Healthy
+            ? 0
+            : probe.ConsecutiveFailures + 1;
+        if (_webAppHealthLastActionUtc.TryGetValue((hostId, probe.HealthKey), out var lastActionUtc))
+        {
+            probe.LastActionUtc = lastActionUtc;
+        }
+        UpsertedWebAppHealthStates.Add((hostId, CloneHealthProbe(probe)));
         return Task.FromResult(probe);
     }
 
@@ -365,8 +381,29 @@ public sealed class FakeOmpHostArtifactRepository : IOmpHostArtifactRepository
         CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        RecordedWebAppHealthActions.Add((hostId, healthKey, message));
+        _webAppHealthLastActionUtc[(hostId, healthKey)] = UtcNow();
         return Task.CompletedTask;
     }
+
+    private static WebAppHealthProbeResult CloneHealthProbe(WebAppHealthProbeResult probe)
+        => new()
+        {
+            HealthKey = probe.HealthKey,
+            AppKey = probe.AppKey,
+            DisplayName = probe.DisplayName,
+            ProbeUrl = probe.ProbeUrl,
+            AppPoolName = probe.AppPoolName,
+            Status = probe.Status,
+            HttpStatusCode = probe.HttpStatusCode,
+            ConsecutiveFailures = probe.ConsecutiveFailures,
+            LastActionUtc = probe.LastActionUtc,
+            ResponseSummary = probe.ResponseSummary,
+            Error = probe.Error,
+            RuntimeIntegrityReason = probe.RuntimeIntegrityReason,
+            RuntimeIntegrityDirectory = probe.RuntimeIntegrityDirectory,
+            RuntimeIntegrityVersion = probe.RuntimeIntegrityVersion
+        };
 
     public sealed record CompletedDeployment(
         long HostDeploymentId,

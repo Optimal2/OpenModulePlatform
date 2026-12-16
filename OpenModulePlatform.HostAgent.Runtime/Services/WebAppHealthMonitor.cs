@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OpenModulePlatform.Artifacts;
@@ -10,6 +11,19 @@ public sealed class WebAppHealthMonitor
     public const string PortalHealthHttpClientName = "PortalHealth";
 
     public const string PortalHealthAllowInvalidTlsHttpClientName = "PortalHealthAllowInvalidTls";
+
+    /// <summary>
+    /// Recorded as the web-app health action message when a runtime-integrity
+    /// failure is observed but the machine has no complete .NET 10 shared
+    /// framework on disk, so recycling the application pool cannot help.
+    /// </summary>
+    public const string RecycleRefusedNoCompleteFrameworkMessage = "no complete .NET 10 framework on disk; recycle refused";
+
+    private static readonly string[] RuntimeIntegrityFrameworkPrefixes =
+    [
+        "Microsoft.NETCore.App",
+        "Microsoft.AspNetCore.App"
+    ];
 
     internal static async Task ProbeDeploymentAsync(Uri url, int timeoutSeconds, CancellationToken ct,
         HttpMessageHandler? handler = null, string? hostHeader = null)
@@ -44,18 +58,32 @@ public sealed class WebAppHealthMonitor
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IOmpHostArtifactRepository _repository;
     private readonly ILogger<WebAppHealthMonitor> _logger;
+    private readonly IDotNetSharedFrameworkInspector _frameworkInspector;
+    private readonly IWebAppAppPoolRecycler _appPoolRecycler;
+    private readonly TimeProvider _clock;
+    private readonly object _integrityStateLock = new();
+    private readonly Dictionary<string, ReadinessIntegrityState> _readinessIntegrityStates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _integrityRecycleAttempted = new(StringComparer.OrdinalIgnoreCase);
 
     public WebAppHealthMonitor(
         IOptionsMonitor<HostAgentSettings> settings,
         IHttpClientFactory httpClientFactory,
         IOmpHostArtifactRepository repository,
-        ILogger<WebAppHealthMonitor> logger)
+        ILogger<WebAppHealthMonitor> logger,
+        IDotNetSharedFrameworkInspector? frameworkInspector = null,
+        IWebAppAppPoolRecycler? appPoolRecycler = null,
+        TimeProvider? clock = null)
     {
         _settings = settings;
         _httpClientFactory = httpClientFactory;
         _repository = repository;
         _logger = logger;
+        _frameworkInspector = frameworkInspector ?? new DotNetSharedFrameworkInspector();
+        _appPoolRecycler = appPoolRecycler ?? IisWebAppAppPoolRecycler.Instance;
+        _clock = clock ?? TimeProvider.System;
     }
+
+    private sealed record ReadinessIntegrityState(bool Unhealthy, string? Directory, string? Version);
 
     public async Task<WebAppHealthProbeResult?> ProbePortalAsync(
         Guid hostId,
@@ -71,6 +99,25 @@ public sealed class WebAppHealthMonitor
 
         var result = await ExecutePortalProbeAsync(settings, cancellationToken);
         result = await _repository.UpsertWebAppHealthStateAsync(hostId, result, cancellationToken);
+        LogReadinessIntegrityStateChange(result);
+
+        if (result.HasRuntimeIntegrityFailure)
+        {
+            // The readiness endpoint answered with a shared-framework integrity
+            // reason (WP1's 503 body). This path owns the recycle decision for the
+            // failure: once per unhealthy episode, inside the cooldown, and only
+            // when a complete .NET 10 framework pair exists on disk.
+            await HandleRuntimeIntegrityFailureAsync(hostId, settings, result, cancellationToken);
+            return result;
+        }
+
+        if (result.IsHealthy)
+        {
+            lock (_integrityStateLock)
+            {
+                _integrityRecycleAttempted.Remove(result.HealthKey);
+            }
+        }
 
         var shouldRecycle = recycleIfUnhealthy
             || ShouldAutoRecycle(settings, result);
@@ -88,13 +135,20 @@ public sealed class WebAppHealthMonitor
                 return result;
             }
 
-            var message = RecycleAppPool(result.AppPoolName);
+            var availability = _frameworkInspector.Inspect();
+            if (!availability.HasCompleteDotNet10Framework)
+            {
+                await RecordRecycleRefusedAsync(hostId, result, cancellationToken);
+                return result;
+            }
+
+            var message = _appPoolRecycler.Recycle(result.AppPoolName);
             await _repository.RecordWebAppHealthActionAsync(
                 hostId,
                 result.HealthKey,
                 message,
                 cancellationToken);
-            result.LastActionUtc = DateTime.UtcNow;
+            result.LastActionUtc = _clock.GetUtcNow().UtcDateTime;
             _logger.LogWarning(
                 "Recycled web app application pool after failed health probe. HealthKey={HealthKey}, AppPoolName={AppPoolName}, Message={Message}",
                 result.HealthKey,
@@ -103,6 +157,157 @@ public sealed class WebAppHealthMonitor
         }
 
         return result;
+    }
+
+    private async Task HandleRuntimeIntegrityFailureAsync(
+        Guid hostId,
+        HostAgentSettings settings,
+        WebAppHealthProbeResult result,
+        CancellationToken cancellationToken)
+    {
+        var healthKey = result.HealthKey;
+
+        lock (_integrityStateLock)
+        {
+            if (_integrityRecycleAttempted.Contains(healthKey))
+            {
+                // One recycle per unhealthy episode; cleared when the probe is healthy again.
+                return;
+            }
+        }
+
+        if (IsWithinRecycleCooldown(settings, result))
+        {
+            return;
+        }
+
+        var lockStatus = GetActivePortalDeploymentLock(settings);
+        if (lockStatus is not null)
+        {
+            _logger.LogInformation(
+                "Skipped runtime-integrity app-pool recycle because a deployment lock is active. HealthKey={HealthKey}, AppPoolName={AppPoolName}, LockPath={LockPath}, LockId={LockId}",
+                healthKey,
+                result.AppPoolName,
+                lockStatus.Path,
+                lockStatus.Document?.LockId);
+            return;
+        }
+
+        var availability = _frameworkInspector.Inspect();
+        if (!availability.HasCompleteDotNet10Framework)
+        {
+            await RecordRecycleRefusedAsync(hostId, result, cancellationToken);
+            return;
+        }
+
+        lock (_integrityStateLock)
+        {
+            if (!_integrityRecycleAttempted.Add(healthKey))
+            {
+                return;
+            }
+        }
+
+        string message;
+        try
+        {
+            message = _appPoolRecycler.Recycle(result.AppPoolName);
+        }
+        catch
+        {
+            // A failed IIS call must not consume the one attempt for this episode.
+            lock (_integrityStateLock)
+            {
+                _integrityRecycleAttempted.Remove(healthKey);
+            }
+
+            throw;
+        }
+
+        await _repository.RecordWebAppHealthActionAsync(
+            hostId,
+            healthKey,
+            message,
+            cancellationToken);
+        result.LastActionUtc = _clock.GetUtcNow().UtcDateTime;
+        _logger.LogWarning(
+            "Recycled web app application pool after .NET runtime integrity failure. HealthKey={HealthKey}, AppPoolName={AppPoolName}, Message={Message}, FrameworkDirectory={FrameworkDirectory}, FrameworkVersion={FrameworkVersion}, NetCoreAppVersion={NetCoreAppVersion}, AspNetCoreAppVersion={AspNetCoreAppVersion}",
+            healthKey,
+            result.AppPoolName,
+            message,
+            result.RuntimeIntegrityDirectory,
+            result.RuntimeIntegrityVersion,
+            availability.NetCoreAppVersion,
+            availability.AspNetCoreAppVersion);
+    }
+
+    private async Task RecordRecycleRefusedAsync(
+        Guid hostId,
+        WebAppHealthProbeResult result,
+        CancellationToken cancellationToken)
+    {
+        await _repository.RecordWebAppHealthActionAsync(
+            hostId,
+            result.HealthKey,
+            RecycleRefusedNoCompleteFrameworkMessage,
+            cancellationToken);
+        _logger.LogWarning(
+            "Refused to recycle web app application pool because {Message}. HealthKey={HealthKey}, AppPoolName={AppPoolName}, FrameworkDirectory={FrameworkDirectory}, FrameworkVersion={FrameworkVersion}, Reason={Reason}",
+            RecycleRefusedNoCompleteFrameworkMessage,
+            result.HealthKey,
+            result.AppPoolName,
+            result.RuntimeIntegrityDirectory,
+            result.RuntimeIntegrityVersion,
+            result.RuntimeIntegrityReason);
+    }
+
+    private void LogReadinessIntegrityStateChange(WebAppHealthProbeResult result)
+    {
+        var isUnhealthy = result.HasRuntimeIntegrityFailure;
+        var logUnhealthy = false;
+        var logRecovered = false;
+        ReadinessIntegrityState? previous = null;
+
+        lock (_integrityStateLock)
+        {
+            _readinessIntegrityStates.TryGetValue(result.HealthKey, out previous);
+            var wasUnhealthy = previous?.Unhealthy == true;
+            if (isUnhealthy && !wasUnhealthy)
+            {
+                _readinessIntegrityStates[result.HealthKey] = new ReadinessIntegrityState(
+                    Unhealthy: true,
+                    result.RuntimeIntegrityDirectory,
+                    result.RuntimeIntegrityVersion);
+                logUnhealthy = true;
+            }
+            else if (!isUnhealthy && wasUnhealthy && result.IsHealthy)
+            {
+                _readinessIntegrityStates[result.HealthKey] = new ReadinessIntegrityState(false, null, null);
+                logRecovered = true;
+            }
+        }
+
+        if (logUnhealthy)
+        {
+            _logger.LogError(
+                "Web app readiness reported a missing or incomplete .NET shared framework. Process={Process}, HealthKey={HealthKey}, AppPoolName={AppPoolName}, FrameworkDirectory={FrameworkDirectory}, FrameworkVersion={FrameworkVersion}, Reason={Reason}",
+                result.DisplayName,
+                result.HealthKey,
+                result.AppPoolName,
+                result.RuntimeIntegrityDirectory ?? "<unknown>",
+                result.RuntimeIntegrityVersion ?? "<unknown>",
+                result.RuntimeIntegrityReason);
+        }
+        else if (logRecovered)
+        {
+            _logger.LogInformation(
+                "Web app readiness recovered after a .NET shared framework integrity failure. Process={Process}, HealthKey={HealthKey}, AppPoolName={AppPoolName}, FrameworkDirectory={FrameworkDirectory}, FrameworkVersion={FrameworkVersion}",
+                result.DisplayName,
+                result.HealthKey,
+                result.AppPoolName,
+                previous?.Directory ?? "<unknown>",
+                previous?.Version ?? "<unknown>");
+        }
     }
 
     public async Task<RecycleWebAppAppPoolJobResult> RecyclePortalAppPoolAsync(
@@ -129,7 +334,28 @@ public sealed class WebAppHealthMonitor
             };
         }
 
-        var message = RecycleAppPool(resolvedAppPoolName);
+        var availability = _frameworkInspector.Inspect();
+        if (!availability.HasCompleteDotNet10Framework)
+        {
+            await _repository.RecordWebAppHealthActionAsync(
+                hostId,
+                resolvedHealthKey,
+                RecycleRefusedNoCompleteFrameworkMessage,
+                cancellationToken);
+            _logger.LogWarning(
+                "Refused to recycle web app application pool because {Message}. HealthKey={HealthKey}, AppPoolName={AppPoolName}",
+                RecycleRefusedNoCompleteFrameworkMessage,
+                resolvedHealthKey,
+                resolvedAppPoolName);
+            return new RecycleWebAppAppPoolJobResult
+            {
+                HealthKey = resolvedHealthKey,
+                AppPoolName = resolvedAppPoolName,
+                Message = RecycleRefusedNoCompleteFrameworkMessage
+            };
+        }
+
+        var message = _appPoolRecycler.Recycle(resolvedAppPoolName);
 
         await _repository.RecordWebAppHealthActionAsync(
             hostId,
@@ -245,6 +471,18 @@ public sealed class WebAppHealthMonitor
             using var response = await client.SendAsync(request, cancellationToken);
             var text = await response.Content.ReadAsStringAsync(cancellationToken);
             var isHealthy = (int)response.StatusCode is >= 200 and < 400;
+            var readinessReason = isHealthy ? null : TryExtractReadinessReason(text);
+            var runtimeIntegrityReason = LooksLikeRuntimeIntegrityReason(readinessReason) ? readinessReason : null;
+            var runtimeIntegrityDirectory = TryExtractFrameworkDirectory(runtimeIntegrityReason);
+            var error = isHealthy
+                ? null
+                : $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}".Trim();
+            if (!isHealthy && runtimeIntegrityReason is not null)
+            {
+                error = string.IsNullOrWhiteSpace(error)
+                    ? runtimeIntegrityReason
+                    : $"{error}: {runtimeIntegrityReason}";
+            }
 
             return new WebAppHealthProbeResult
             {
@@ -255,7 +493,10 @@ public sealed class WebAppHealthMonitor
                 Status = isHealthy ? WebAppHealthStatuses.Healthy : WebAppHealthStatuses.Unhealthy,
                 HttpStatusCode = (int)response.StatusCode,
                 ResponseSummary = Summarize(text),
-                Error = isHealthy ? null : $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}".Trim()
+                Error = error,
+                RuntimeIntegrityReason = runtimeIntegrityReason,
+                RuntimeIntegrityDirectory = runtimeIntegrityDirectory,
+                RuntimeIntegrityVersion = TryExtractFrameworkVersion(runtimeIntegrityDirectory)
             };
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested
@@ -273,7 +514,7 @@ public sealed class WebAppHealthMonitor
         }
     }
 
-    private static bool ShouldAutoRecycle(
+    private bool ShouldAutoRecycle(
         HostAgentSettings settings,
         WebAppHealthProbeResult result)
     {
@@ -285,12 +526,21 @@ public sealed class WebAppHealthMonitor
             return false;
         }
 
+        return !IsWithinRecycleCooldown(settings, result);
+    }
+
+    private bool IsWithinRecycleCooldown(
+        HostAgentSettings settings,
+        WebAppHealthProbeResult result)
+    {
         if (!result.LastActionUtc.HasValue)
         {
-            return true;
+            return false;
         }
 
-        return result.LastActionUtc.Value <= DateTime.UtcNow.AddMinutes(-healthSettings.AutoRecycleCooldownMinutes);
+        var lastActionUtc = DateTime.SpecifyKind(result.LastActionUtc.Value, DateTimeKind.Utc);
+        var cooldown = TimeSpan.FromMinutes(Math.Max(1, settings.PortalHealthCheck.AutoRecycleCooldownMinutes));
+        return _clock.GetUtcNow().UtcDateTime - lastActionUtc < cooldown;
     }
 
     internal static Uri BuildPortalHealthUrl(HostAgentSettings settings)
@@ -361,22 +611,101 @@ public sealed class WebAppHealthMonitor
         return $"{message} LockId={lockStatus.Document.LockId}; ExpiresUtc={lockStatus.Document.ExpiresUtc.UtcDateTime:u}.";
     }
 
-    private static string RecycleAppPool(string appPoolName)
+    private static string? TryExtractReadinessReason(string? body)
     {
-        if (string.IsNullOrWhiteSpace(appPoolName))
+        var text = body?.Trim();
+        if (string.IsNullOrEmpty(text) || text[0] != '{')
         {
-            throw new InvalidOperationException("IIS application pool name is required.");
+            return null;
         }
 
-        var state = IisAppCmd.GetAppPoolState(appPoolName);
-        if (string.Equals(state, "Started", StringComparison.OrdinalIgnoreCase))
+        try
         {
-            IisAppCmd.Run("recycle", "apppool", $"/apppool.name:{appPoolName}");
-            return $"Recycled IIS application pool '{appPoolName}'.";
+            using var document = JsonDocument.Parse(text);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            if (document.RootElement.TryGetProperty("isHealthy", out var isHealthy)
+                && isHealthy.ValueKind == JsonValueKind.True)
+            {
+                return null;
+            }
+
+            // Auth and the other Web.Shared apps answer { isHealthy, reason };
+            // Portal serializes PortalReadinessResult with an "error" property.
+            foreach (var propertyName in new[] { "reason", "error" })
+            {
+                if (document.RootElement.TryGetProperty(propertyName, out var value)
+                    && value.ValueKind == JsonValueKind.String)
+                {
+                    var reason = value.GetString();
+                    if (!string.IsNullOrWhiteSpace(reason))
+                    {
+                        return reason.Trim();
+                    }
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // A non-JSON readiness body is not an integrity reason.
         }
 
-        IisAppCmd.Run("start", "apppool", $"/apppool.name:{appPoolName}");
-        return $"Started IIS application pool '{appPoolName}' because its state was '{state ?? "unknown"}'.";
+        return null;
+    }
+
+    private static bool LooksLikeRuntimeIntegrityReason(string? reason)
+    {
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            return false;
+        }
+
+        foreach (var prefix in RuntimeIntegrityFrameworkPrefixes)
+        {
+            if (reason.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string? TryExtractFrameworkDirectory(string? reason)
+    {
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            return null;
+        }
+
+        const string marker = "directory '";
+        var markerIndex = reason.IndexOf(marker, StringComparison.Ordinal);
+        if (markerIndex < 0)
+        {
+            return null;
+        }
+
+        var start = markerIndex + marker.Length;
+        var end = reason.IndexOf('\'', start);
+        return end > start ? reason[start..end] : null;
+    }
+
+    private static string? TryExtractFrameworkVersion(string? frameworkDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(frameworkDirectory))
+        {
+            return null;
+        }
+
+        // Parse both '\' and '/' explicitly: the directory comes from the
+        // remote readiness body and the test suite runs on Windows and Linux.
+        var trimmed = frameworkDirectory.Trim().TrimEnd('/', '\\');
+        var lastSeparator = trimmed.LastIndexOfAny(['/', '\\']);
+        var name = lastSeparator >= 0 ? trimmed[(lastSeparator + 1)..] : trimmed;
+        return string.IsNullOrWhiteSpace(name) ? null : name;
     }
 
     private static LogTailResult ReadTail(string path, int maxLines)
