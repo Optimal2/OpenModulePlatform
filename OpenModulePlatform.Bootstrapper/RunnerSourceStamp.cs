@@ -302,7 +302,11 @@ internal static class RunnerSourceStamp
 internal static partial class Program
 {
     internal static string? ComputeRunnerScopedSourceStamp(string repositoryRoot, string projectFile)
-        => InstallerForm.ComputeScopedSourceStateStamp(repositoryRoot, projectFile, includeSourceRoot: false);
+    {
+        // This stamp decides whether the runner may build at all, so it always reads the files.
+        InstallerForm.ClearScopedSourceFileCaches();
+        return InstallerForm.ComputeScopedSourceStateStamp(repositoryRoot, projectFile, includeSourceRoot: false);
+    }
 
     /// <summary>
     /// --write-runner-source-stamp --repository-root &lt;path&gt;: records which installer sources

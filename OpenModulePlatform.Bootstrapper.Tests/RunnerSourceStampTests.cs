@@ -59,6 +59,27 @@ public sealed class RunnerSourceStampTests : IDisposable
     }
 
     [Fact]
+    public void AnEqualLengthChangeWithTheSameWriteTimeRefuses()
+    {
+        var source = Path.Join(_repository, "OpenModulePlatform.Bootstrapper", "Program.cs");
+        RunnerSourceStamp.Write(_runner, _repository);
+        var written = File.GetLastWriteTimeUtc(source);
+        File.WriteAllText(source, "// v2");
+        File.SetLastWriteTimeUtc(source, written);
+
+        Assert.True(RunnerSourceStamp.Evaluate(_runner, _packageRoot, _repository).Refuse);
+    }
+
+    [Fact]
+    public void ASourceFileAddedAfterTheStampRefuses()
+    {
+        RunnerSourceStamp.Write(_runner, _repository);
+        File.WriteAllText(Path.Join(_repository, "OpenModulePlatform.Bootstrapper", "Added.cs"), "// new");
+
+        Assert.True(RunnerSourceStamp.Evaluate(_runner, _packageRoot, _repository).Refuse);
+    }
+
+    [Fact]
     public void AMissingStampRefuses()
     {
         var result = RunnerSourceStamp.Evaluate(_runner, _packageRoot, _repository);

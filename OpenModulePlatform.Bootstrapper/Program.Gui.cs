@@ -494,8 +494,8 @@ internal static partial class Program
         // sync does not repeat the same Git and fallback source-state checks for every component.
         private readonly Dictionary<string, string> _sourceStateStampCache = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string?> _scopedSourceStateStampCache = new(StringComparer.OrdinalIgnoreCase);
-        private static readonly Dictionary<string, IReadOnlyList<string>> _scopedDirectoryFileCache = new(StringComparer.OrdinalIgnoreCase);
-        private static readonly Dictionary<string, string> _scopedFileContentStampCache = new(StringComparer.Ordinal);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, IReadOnlyList<string>> _scopedDirectoryFileCache = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _scopedFileContentStampCache = new(StringComparer.Ordinal);
         private int _unbumpedVersionWarningCount;
 
         private TabControl? _advancedActionTabs;
@@ -3086,6 +3086,11 @@ internal static partial class Program
                 lines.Add,
                 Report,
                 throwOnFailure: false);
+            // The update may have changed the sources, and an installer window can refresh more than
+            // once. Stamps from before the update would report changed components as current.
+            _sourceStateStampCache.Clear();
+            _scopedSourceStateStampCache.Clear();
+            ClearScopedSourceFileCaches();
             lines.Add(string.Empty);
             if (warnings > 0)
             {
@@ -4890,6 +4895,17 @@ internal static partial class Program
                 GetFileSha256Hex(file));
             _scopedFileContentStampCache[key] = stamp;
             return stamp;
+        }
+
+        /// <summary>
+        /// Forgets the file lists and content stamps that are shared by all components. The content
+        /// stamps are keyed by length and write time, so an edit of equal length within one tick of
+        /// the file system clock is otherwise missed, and a file added later is never seen.
+        /// </summary>
+        internal static void ClearScopedSourceFileCaches()
+        {
+            _scopedDirectoryFileCache.Clear();
+            _scopedFileContentStampCache.Clear();
         }
 
         private static IReadOnlyList<string> GetScopedDirectoryFiles(string directory)
