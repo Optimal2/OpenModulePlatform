@@ -332,21 +332,39 @@ public sealed class RuntimeIntegrityCheckTests : IDisposable
 
         var aspNetCoreDir = ResolveAspNetCoreDirectory();
 
-        var before = AppDomain.CurrentDomain.GetAssemblies();
-        _ = RuntimeIntegrityScanner.Scan(
-            new RuntimeIntegrityCheckInput(netCoreDir, aspNetCoreDir),
-            _clock.GetUtcNow());
-        var after = AppDomain.CurrentDomain.GetAssemblies();
-
-        // The check must not trigger any assembly load that the caller did
-        // not already trigger. Comparing sets catches "a new assembly
-        // appeared" without requiring an exact list.
-        Assert.Equal(before.Length, after.Length);
-        var beforeSet = new HashSet<string>(before.Select(static a => a.FullName!), StringComparer.Ordinal);
-        foreach (var assembly in after)
+        // Other test classes run in parallel and load assemblies into the same
+        // process, so a process-wide count says nothing about the scan. A load
+        // event is raised on the thread that caused the load.
+        var scanThread = Environment.CurrentManagedThreadId;
+        var loadedByScan = new List<string>();
+        AssemblyLoadEventHandler onLoad = (_, args) =>
         {
-            Assert.Contains(assembly.FullName!, beforeSet);
+            if (Environment.CurrentManagedThreadId == scanThread)
+            {
+                loadedByScan.Add(args.LoadedAssembly.FullName ?? string.Empty);
+            }
+        };
+
+        // Scanning synthetic directories first pulls in what the scanner itself
+        // needs without touching the real framework files.
+        _ = RuntimeIntegrityScanner.Scan(
+            new RuntimeIntegrityCheckInput(
+                CreateFrameworkDirectory("netcore", NetCoreFileNames, RuntimeIntegrityScanner.NetCoreDepsFileName),
+                CreateFrameworkDirectory("aspnetcore", AspNetCoreFileNames, RuntimeIntegrityScanner.AspNetCoreDepsFileName)),
+            _clock.GetUtcNow());
+        AppDomain.CurrentDomain.AssemblyLoad += onLoad;
+        try
+        {
+            _ = RuntimeIntegrityScanner.Scan(
+                new RuntimeIntegrityCheckInput(netCoreDir, aspNetCoreDir),
+                _clock.GetUtcNow());
         }
+        finally
+        {
+            AppDomain.CurrentDomain.AssemblyLoad -= onLoad;
+        }
+
+        Assert.Empty(loadedByScan);
     }
 
     private static string? ResolveAspNetCoreDirectory()
