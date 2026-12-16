@@ -13,6 +13,17 @@ pushed origin/main IS that commit, so it compares the change to itself and
 passes on everything. This script resolves the baseline the way CI does - the
 commit the push will be measured against - so it can actually fail.
 
+A green run stamps gate-cache evidence (scripts/omp/local-ci-gate-cache.ps1)
+under <git-common-dir>/local-ci-pass named "<tree>-<baseline>": JSON with the
+schema version, run id, UTC start/end, the tree and baseline SHAs, a validator
+key, per-step results and per .trx file the SHA-256 and counters. The pre-push
+hook accepts the stamp only when that evidence still matches the push; an
+empty or legacy stamp is rejected. This stops shortcuts and mistakes, not a
+deliberate forger with write access to the .git directory and the results.
+Never create, copy or edit files in <git-common-dir>/local-ci-pass by hand: a
+gate that outlasts the command limit runs in the background with its output
+in a log file that is polled, or is left to host verification.
+
 .PARAMETER BaseCommit
 Overrides the auto-detected baseline. Rarely needed; the default matches CI.
 
@@ -139,6 +150,12 @@ if (-not (Test-Path -LiteralPath $env:OMP_TEST_TEMP_ROOT)) {
 $failures = New-Object System.Collections.Generic.List[string]
 $notMeasuredSteps = New-Object System.Collections.Generic.List[string]
 
+# Gate-cache evidence: every Invoke-Step below records its name and result
+# (PASS, SKIP for NOT MEASURED, FAIL) so a green run can stamp the evidence
+# the pre-push hook verifies. Invoke-Step appends in script scope.
+$localCiStartedUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ')
+$script:localCiStepResults = @()
+
 function Invoke-Step {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
@@ -167,12 +184,14 @@ function Invoke-Step {
         if ($null -ne $NotMeasuredExitCode -and (Test-Path 'variable:global:LASTEXITCODE') -and $global:LASTEXITCODE -eq $NotMeasuredExitCode) {
             Write-Host "NOT MEASURED: $Name"
             $script:notMeasuredSteps.Add($Name)
+            $script:localCiStepResults += [pscustomobject]@{ name = $Name; result = 'SKIP' }
             Set-LocalCiRunState -Status 'running' -StepStatus 'not-measured'
             return
         }
         if ((Test-Path 'variable:global:LASTEXITCODE') -and $global:LASTEXITCODE -ne 0) {
             throw "exit code $global:LASTEXITCODE"
         }
+        $script:localCiStepResults += [pscustomobject]@{ name = $Name; result = 'PASS' }
         Set-LocalCiRunState -Status 'running' -StepStatus 'passed'
         Write-Host "PASS: $Name"
     }
@@ -180,6 +199,7 @@ function Invoke-Step {
         Set-LocalCiRunState -Status 'running' -StepStatus 'failed'
         Write-Host "FAIL: $Name -- $($_.Exception.Message)"
         Write-Host "MSBuild diagnostics: $env:MSBUILDDEBUGPATH"
+        $script:localCiStepResults += [pscustomobject]@{ name = $Name; result = 'FAIL' }
         $script:failures.Add($Name)
     }
 }
@@ -499,8 +519,15 @@ try {
         # checkout. OMP IS the neighbour here, its own HEAD tree is already the
         # first key leg, and a dirty tree never writes a stamp, so this gate's
         # existing key does not have that consumer-side gap.
-        # Gate cache: stamp this green run so the pre-push hook can skip an
-        # identical rerun. Key: (HEAD tree, resolved baseline). Never for
+        # Gate cache: stamp this green run with JSON evidence (schema version,
+        # run id, UTC start/end, tree/baseline SHAs, validator key, per-step
+        # PASS/FAIL/SKIP results, and per .trx file the SHA-256 and counters)
+        # so the pre-push hook can verify the identical rerun instead of
+        # trusting a timestamp. An empty or legacy stamp is rejected, which
+        # is intended. This stops shortcuts and mistakes, not a deliberate
+        # forger with write access to the .git directory and the test results.
+        # (The hook verifies the stamp; see scripts/omp/local-ci-gate-cache.ps1.)
+        # Key: (HEAD tree, resolved baseline). Never for
         # -SkipTests ("never as the gate"), never from a dirty tree, and never
         # for an explicit -BaseCommit override: the hook can only reproduce the
         # auto-resolved baseline leg from the push's stdin, so an explicitly
@@ -518,11 +545,11 @@ try {
                         $gitCommonDir = Join-Path $repoRoot $gitCommonDir
                     }
                     $stampDir = Join-Path $gitCommonDir 'local-ci-pass'
-                    if (-not (Test-Path $stampDir)) { $null = New-Item -ItemType Directory -Path $stampDir }
+                    . (Join-Path $repoRoot 'scripts\omp\local-ci-gate-cache.ps1')
                     $stampName = "$treeSha-$BaseCommit"
-                    Set-Content -Path (Join-Path $stampDir $stampName) -Value (Get-Date -Format o)
-                    Get-ChildItem $stampDir | Sort-Object LastWriteTime -Descending | Select-Object -Skip 20 | Remove-Item -Force -ErrorAction SilentlyContinue
-                    Write-Host "Gate cache: stamped green run ($($stampName.Substring(0, 12))...)." -ForegroundColor DarkGray
+                    $stampPath = Write-LocalCiGateStamp -StampDirectory $stampDir -StampName $stampName -RepositoryRoot $repoRoot -TreeSha $treeSha -BaselineSha $BaseCommit -Steps $script:localCiStepResults -TrxRoot $localCiTrxRoot -RunId $localCiRunId -StartedUtc $localCiStartedUtc
+                    Write-Host "Gate cache: stamped green run ($($stampName.Substring(0, 12))...) with step and TRX evidence: $stampPath" -ForegroundColor DarkGray
+                    # Retention pruning (keep newest 20) lives in Write-LocalCiGateStamp.
                 }
             }
         }

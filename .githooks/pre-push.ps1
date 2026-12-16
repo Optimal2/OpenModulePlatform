@@ -13,6 +13,15 @@ scripts/local-ci.ps1 resolves the baseline the way the workflow does, so the
 version validator compares against what the push will actually be measured
 against.
 
+A green local-ci run stamps JSON evidence (schema version, run id, UTC
+start/end, tree and baseline SHAs, validator key, per-step results, per .trx
+file SHA-256 and counters; see scripts/omp/local-ci-gate-cache.ps1). This hook
+accepts the stamp only when that evidence still matches the push; anything else
+(empty or legacy stamp, changed hash, missing .trx, counter mismatch, FAIL step)
+runs the full gate and prints one line saying why. This stops shortcuts and
+mistakes, not a deliberate forger with write access to the .git directory and
+the test results.
+
 Emergency bypass: git push --no-verify
 #>
 [CmdletBinding()]
@@ -53,9 +62,12 @@ if (-not (Test-Path $localCi)) {
 # this. Anything unexpected -
 # no stdin, several refs, deletes, the OMP_GATE_NOCACHE=1 escape hatch -
 # falls open the same way. Keep the key computation in sync with
-# scripts/local-ci.ps1.
+# scripts/local-ci.ps1. The stamp is verified below; any rejection prints one
+# line saying why and runs the full gate. A rejection here fails OPEN.
+$stampRejection = 'the push carries no single committable ref the gate key can be computed from (no stdin, several refs, deletes, or a failing git command)'
 $cacheHit = $false
 try {
+    if ($env:OMP_GATE_NOCACHE -eq '1') { $stampRejection = 'OMP_GATE_NOCACHE=1 bypasses the gate cache' }
     if ($env:OMP_GATE_NOCACHE -ne '1') {
         $stdinLines = @([Console]::In.ReadToEnd() -split "`n" | Where-Object { $_.Trim() })
         if ($stdinLines.Count -eq 1) {
@@ -73,14 +85,19 @@ try {
                         $gitCommonDir = Join-Path $repoRoot $gitCommonDir
                     }
                     $stamp = Join-Path (Join-Path $gitCommonDir 'local-ci-pass') "$treeSha-$baselineSha"
-                    if (Test-Path $stamp) { $cacheHit = $true }
+                    . (Join-Path $repoRoot 'scripts\omp\local-ci-gate-cache.ps1')
+                    $stampVerdict = Test-LocalCiGateStamp -StampPath $stamp -ExpectedTreeSha $treeSha -ExpectedBaselineSha $baselineSha -RepositoryRoot $repoRoot
+                    if ($stampVerdict.Accepted) { $cacheHit = $true } else { $stampRejection = $stampVerdict.Reason }
                 }
             }
         }
     }
 }
-catch { $cacheHit = $false }
+catch { $cacheHit = $false; $stampRejection = 'gate-cache lookup failed before verification (missing helper or failing git command); failing open to a full gate run' }
 
+if (-not $cacheHit -and -not [string]::IsNullOrWhiteSpace($stampRejection)) {
+    Write-Host "local-ci stamp rejected: $stampRejection; running full gate"
+}
 if ($cacheHit) {
     Write-Host 'GATE CACHE HIT: this exact tree already passed local-ci against the same baseline - skipping the rerun.' -ForegroundColor Green
     Write-Host 'Force a full run with OMP_GATE_NOCACHE=1.' -ForegroundColor DarkGray

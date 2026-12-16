@@ -17,6 +17,39 @@ Before making changes:
 - If a change must be visible in the local IIS/runtime environment, run the matching publish or install script after the code change.
 - When a task produces repository changes, validate them, commit with a focused message, and push unless the user asks not to or the worktree contains unrelated user changes.
 
+## Local CI gate cache - never touch the stamp by hand
+
+- Never create, copy or edit files in `<git-common-dir>/local-ci-pass`. The
+  stamp is JSON evidence (schema version, run id, UTC start/end, tree and
+  baseline SHAs, validator key, per-step PASS/FAIL/SKIP results, per .trx file
+  SHA-256 and counters) that `.githooks/pre-push.ps1` verifies before it skips
+  the identical gate rerun; see `scripts/omp/local-ci-gate-cache.ps1`. A
+  hand-made or edited stamp is rejected and only costs a full gate rerun, and
+  every rejection prints one line saying why (`local-ci stamp rejected: ...`).
+- A gate that runs longer than your command limit is started in the background
+  with its output in a log file that is polled - never as a visible window and
+  never left unwatched. Exact headless command for this repository, run from
+  the repository root:
+
+```powershell
+$scratch = if ($env:AO_JOB_SCRATCH) { $env:AO_JOB_SCRATCH } else { [System.IO.Path]::GetTempPath() }
+$log = Join-Path $scratch 'local-ci-bg.log'
+$err = Join-Path $scratch 'local-ci-bg.err.log'
+$proc = Start-Process -WindowStyle Hidden -PassThru -FilePath 'pwsh' `
+  -ArgumentList '-NoProfile','-NonInteractive','-File',"$PWD\scripts\local-ci.ps1" `
+  -RedirectStandardOutput $log -RedirectStandardError $err -WorkingDirectory $PWD
+```
+
+  Keep the log outside the repository tree: a background log placed under
+  `TestResults\` was observed to disappear during the gate's early phase on
+  2026-12-16 (the gate itself was unaffected and kept running). Poll with
+  `Get-Content -LiteralPath $log -Tail 5` and `$proc.HasExited`;
+  after it exits, `$proc.ExitCode` is the gate verdict (0 is green). Stop an
+  unneeded run with `Stop-Process -Id $proc.Id`. A log outside the tree can
+  never dirty the tree the gate measures.
+- This stops shortcuts and mistakes, not a deliberate forger with write access
+  to the `.git` directory and the test results.
+
 ## Cross-repository builds run in PARALLEL
 
 **Consumer repositories may build at the same time. Do not serialise them.** This section
