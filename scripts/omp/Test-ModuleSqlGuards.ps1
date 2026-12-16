@@ -87,7 +87,7 @@ if (-not $NoBuild) {
         Write-Verbose "Module SQL validator build folder cleanup was skipped: $($_.Exception.Message)"
     }
     $isolationProperty = '-p:OmpIsolatedBuildRoot=' + $buildRoot
-    & dotnet build $project --configuration Release --nologo -v q $isolationProperty
+    & dotnet build $project --configuration Release --nologo -v q -nodeReuse:false -p:UseSharedCompilation=false $isolationProperty
     if ($LASTEXITCODE -ne 0) { throw "Module SQL validator build failed ($LASTEXITCODE)." }
     $validator = $isolatedValidator
 }

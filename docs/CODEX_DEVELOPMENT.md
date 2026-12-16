@@ -153,6 +153,18 @@ What still holds:
 - Publishing and package creation write to a shared runtime root (see below) and are not
   covered by build isolation - keep those sequential.
 
+MSBuild worker nodes and the VBCSCompiler/Razor compiler servers are also machine-wide
+for the same user and toolset, even when build output roots are isolated. In the WP1b
+measurement, a solution build in worktree A reused nodes left by worktree B; killing B's
+nodes made A fail with `MSB4166` (child node exited prematurely), while A succeeded with
+`-nodeReuse:false -p:UseSharedCompilation=false`. `scripts/local-ci.ps1` therefore sets
+`MSBUILDDISABLENODEREUSE=1` and `UseSharedCompilation=false` for every child process and
+also passes both options explicitly to its direct `dotnet build/test` calls. The module
+SQL validator build uses the same options when invoked outside the gate. Per-run MSBuild
+diagnostics and the current-step/final-exit marker are written below
+`TestResults/local-ci-runs/<run-id>`; no build-server shutdown or foreign process kill is
+part of the cleanup. Do not add a retry around `MSB4166`: remove the shared-node cause.
+
 ## Local Runtime Defaults
 
 Default local paths and endpoints:

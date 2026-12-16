@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "repositoryKey": "openmoduleplatform",
-  "repositoryVersion": "0.3.1168",
+  "repositoryVersion": "0.3.1169",
   "moduleDefinitions": [
     {
       "moduleKey": "omp_core",

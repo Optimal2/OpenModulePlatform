@@ -85,6 +85,42 @@ else {
     Write-Warning 'Local-ci telemetry helper not found (scripts\local-ci-telemetry.ps1); this run writes no telemetry.'
 }
 
+# Keep per-run evidence outside $localCiTrxRoot: the Tests step clears that root.
+# A process killed from outside leaves the last complete run.json behind, with
+# the current step and a null exit code; normal exits replace it with the verdict.
+$localCiRunId = [Guid]::NewGuid().ToString('N')
+$localCiRunRoot = Join-Path $repoRoot "TestResults\local-ci-runs\$localCiRunId"
+$null = New-Item -ItemType Directory -Path $localCiRunRoot -Force
+$localCiCurrentStep = 'initialization'
+function Set-LocalCiRunState {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('running', 'passed', 'failed')][string]$Status,
+        [Parameter(Mandatory = $true)][ValidateSet('not-running', 'running', 'passed', 'failed', 'not-measured')][string]$StepStatus,
+        [Nullable[int]]$ExitCode = $null
+    )
+    if (-not (Get-Command Write-LocalCiRunMarker -ErrorAction SilentlyContinue)) { return }
+    try {
+        Write-LocalCiRunMarker -RunDirectory $localCiRunRoot -RunId $localCiRunId -Status $Status -CurrentStep $localCiCurrentStep -StepStatus $StepStatus -ExitCode $ExitCode
+    }
+    catch {
+        Write-Warning "Local-ci run marker could not be written (${Status}): $($_.Exception.Message)"
+    }
+}
+Set-LocalCiRunState -Status 'running' -StepStatus 'running'
+Write-Host "Run diagnostics: $localCiRunRoot"
+
+# Reusable MSBuild nodes and compiler servers are shared by every build for the
+# same user/toolset, including other repositories and AO jobs. A foreign tree
+# kill can otherwise terminate this gate's child with MSB4166. Both the inherited
+# environment and explicit command-line properties below keep this run isolated.
+$previousMSBuildDisableNodeReuse = $env:MSBUILDDISABLENODEREUSE
+$previousUseSharedCompilation = $env:UseSharedCompilation
+$previousMSBuildDebugPath = $env:MSBUILDDEBUGPATH
+$env:MSBUILDDISABLENODEREUSE = '1'
+$env:UseSharedCompilation = 'false'
+$env:MSBUILDDEBUGPATH = Join-Path $localCiRunRoot 'msbuild-debug'
+$null = New-Item -ItemType Directory -Path $env:MSBUILDDEBUGPATH -Force
+
 # Tests that extract zips write under OMP_TEST_TEMP_ROOT when it is set.
 # Under the system %TEMP% antivirus scanning locks freshly extracted files and
 # makes those tests flaky, so point them at a repository-local folder (ignored
@@ -110,6 +146,8 @@ function Invoke-Step {
     )
     Write-Host ""
     Write-Host "--- $Name"
+    $script:localCiCurrentStep = $Name
+    Set-LocalCiRunState -Status 'running' -StepStatus 'running'
     try {
         # A step that never launches an external process leaves $LASTEXITCODE
         # unset, and Set-StrictMode turns reading it into a failure - which
@@ -128,15 +166,19 @@ function Invoke-Step {
         if ($null -ne $NotMeasuredExitCode -and (Test-Path 'variable:global:LASTEXITCODE') -and $global:LASTEXITCODE -eq $NotMeasuredExitCode) {
             Write-Host "NOT MEASURED: $Name"
             $script:notMeasuredSteps.Add($Name)
+            Set-LocalCiRunState -Status 'running' -StepStatus 'not-measured'
             return
         }
         if ((Test-Path 'variable:global:LASTEXITCODE') -and $global:LASTEXITCODE -ne 0) {
             throw "exit code $global:LASTEXITCODE"
         }
+        Set-LocalCiRunState -Status 'running' -StepStatus 'passed'
         Write-Host "PASS: $Name"
     }
     catch {
+        Set-LocalCiRunState -Status 'running' -StepStatus 'failed'
         Write-Host "FAIL: $Name -- $($_.Exception.Message)"
+        Write-Host "MSBuild diagnostics: $env:MSBUILDDEBUGPATH"
         $script:failures.Add($Name)
     }
 }
@@ -233,7 +275,7 @@ try {
         }
         $buildStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
         Invoke-Step 'Build solution' {
-            dotnet build (Join-Path $repoRoot 'OpenModulePlatform.slnx') --configuration Release --nologo -v q
+            dotnet build (Join-Path $repoRoot 'OpenModulePlatform.slnx') --configuration Release --nologo -v q -nodeReuse:false -p:UseSharedCompilation=false
         }
         $buildStopwatch.Stop()
         $buildDurationMs = $buildStopwatch.ElapsedMilliseconds
@@ -277,7 +319,7 @@ try {
                 # machine/user/timestamp name lets two projects finishing in
                 # the same second overwrite each other, and named files make
                 # the gate's per-file output readable.
-                dotnet test $path --configuration Release --nologo -v q --no-build --logger "trx;LogFileName=$project.trx" --results-directory $testResultsDirectory
+                dotnet test $path --configuration Release --nologo -v q --no-build -nodeReuse:false -p:UseSharedCompilation=false --logger "trx;LogFileName=$project.trx" --results-directory $testResultsDirectory
                 if ($LASTEXITCODE -ne 0) { throw "$project failed" }
             }
             # Zero-execution gate: VSTest exits 0 even when nothing ran, so a
@@ -304,7 +346,7 @@ try {
                         Remove-Item -LiteralPath $uiResults -Recurse -Force
                     }
                     $uiFilter = 'FullyQualifiedName~ModuleFragmentAuthorizationTests|FullyQualifiedName~ContentEditorRoundTripTests|FullyQualifiedName~ContextGuardModuleTests'
-                    dotnet test $uiProject --configuration Release --nologo -v q --no-build --filter $uiFilter --logger 'trx;LogFileName=BrowserUi.trx' --results-directory $uiResults
+                    dotnet test $uiProject --configuration Release --nologo -v q --no-build -nodeReuse:false -p:UseSharedCompilation=false --filter $uiFilter --logger 'trx;LogFileName=BrowserUi.trx' --results-directory $uiResults
                     if ($LASTEXITCODE -ne 0) { throw "Browser UI tests failed ($LASTEXITCODE)" }
                     & (Join-Path $repoRoot 'scripts\omp\assert-tests-executed.ps1') -ResultsDirectory $uiResults -SuiteName 'Browser UI' -ShowSkipReasons -RequirePerFile -MinimumTrxFiles 1 -RequireTestClassPrefix 'OpenModulePlatform.UiTests.ContextGuardModuleTests' -MinimumClassExecuted 17
                     if ($LASTEXITCODE -ne 0) { throw "Browser UI zero-execution gate failed ($LASTEXITCODE)" }
@@ -425,14 +467,23 @@ try {
         }
         catch { <# best-effort; a failed stamp only costs a rerun #> }
 
+        Set-LocalCiRunState -Status 'passed' -StepStatus 'not-running' -ExitCode 0
         exit 0
     }
 
     Write-Host "LOCAL CI FAILED"
     foreach ($failure in $failures) { Write-Host "  - $failure" }
+    Set-LocalCiRunState -Status 'failed' -StepStatus 'not-running' -ExitCode 1
     exit 1
 }
+catch {
+    Set-LocalCiRunState -Status 'failed' -StepStatus 'failed' -ExitCode 1
+    throw
+}
 finally {
+    $env:MSBUILDDISABLENODEREUSE = $previousMSBuildDisableNodeReuse
+    $env:UseSharedCompilation = $previousUseSharedCompilation
+    $env:MSBUILDDEBUGPATH = $previousMSBuildDebugPath
     $env:OMP_TEST_TEMP_ROOT = $previousOmpTestTempRoot
     Pop-Location
 }

@@ -29,6 +29,60 @@
 # companion reader relies on the line contract, so the writer enforces it here.
 $MaxTelemetryRecordBytes = 4096
 
+function Write-LocalCiRunMarker {
+    <#
+    .SYNOPSIS
+        Atomically records the current local-ci step and the gate's final exit code.
+    .DESCRIPTION
+        A run that is killed externally leaves status=running, its last current_step
+        and step_status, and a null exit_code. A normally ending gate replaces the
+        marker with pass/fail evidence and its own exit code. Replacement happens in
+        the same directory so a terminated writer leaves the previous complete JSON.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$RunDirectory,
+        [Parameter(Mandatory = $true)][string]$RunId,
+        [Parameter(Mandatory = $true)][ValidateSet('running', 'passed', 'failed')][string]$Status,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$CurrentStep,
+        [Parameter(Mandatory = $true)][ValidateSet('not-running', 'running', 'passed', 'failed', 'not-measured')][string]$StepStatus,
+        [Parameter(Mandatory = $false)][Nullable[int]]$ExitCode = $null
+    )
+
+    $null = [System.IO.Directory]::CreateDirectory($RunDirectory)
+    $markerPath = Join-Path $RunDirectory 'run.json'
+    $temporaryPath = "$markerPath.$([Guid]::NewGuid().ToString('N')).tmp"
+    $backupPath = "$markerPath.$([Guid]::NewGuid().ToString('N')).bak"
+    $record = [ordered]@{
+        schema_version = 1
+        run_id         = $RunId
+        status         = $Status
+        current_step   = $CurrentStep
+        step_status    = $StepStatus
+        exit_code      = $ExitCode
+        updated_utc    = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ')
+    }
+    $json = ConvertTo-Json -InputObject $record -Compress -Depth 3
+    try {
+        [System.IO.File]::WriteAllText($temporaryPath, $json + [Environment]::NewLine, (New-Object System.Text.UTF8Encoding($false)))
+        if ([System.IO.File]::Exists($markerPath)) {
+            # .NET requires a non-null backup path on every supported engine.
+            [System.IO.File]::Replace($temporaryPath, $markerPath, $backupPath)
+        }
+        else {
+            [System.IO.File]::Move($temporaryPath, $markerPath)
+        }
+    }
+    finally {
+        if ([System.IO.File]::Exists($temporaryPath)) {
+            [System.IO.File]::Delete($temporaryPath)
+        }
+        if ([System.IO.File]::Exists($backupPath)) {
+            [System.IO.File]::Delete($backupPath)
+        }
+    }
+}
+
 function Get-LocalCiTrxCounters {
     [CmdletBinding()]
     param(
