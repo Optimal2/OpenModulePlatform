@@ -39,11 +39,8 @@ Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode ValidateConfigu
 # signature is spent.
 $script:ReleaseExpectedSignerSubject = ''
 if ($ReleaseSigning) {
-    $probeOutput = @( & (Join-Path $PSScriptRoot 'sign-artifacts.ps1') -Mode ProbeSignerSubject -ConfigPath $CodeSigningConfigPath )
-    if ($probeOutput.Count -eq 0 -or [string]::IsNullOrWhiteSpace([string]$probeOutput[-1])) {
-        throw 'Could not learn the expected release signer; ProbeSignerSubject returned no subject.'
-    }
-    $script:ReleaseExpectedSignerSubject = ([string]$probeOutput[-1]).Trim()
+    $probeLines = @( & (Join-Path $PSScriptRoot 'sign-artifacts.ps1') -Mode ProbeSignerSubject -ConfigPath $CodeSigningConfigPath )
+    $script:ReleaseExpectedSignerSubject = Resolve-ProbeSignerSubject -ProbeOutput $probeLines
     Write-Host "Release signer: $script:ReleaseExpectedSignerSubject"
 }
 
@@ -81,7 +78,7 @@ function Invoke-ReleaseCodeSigning {
     }
     else {
         $signScript = Join-Path $PSScriptRoot 'sign-artifacts.ps1'
-        & $signScript -Path $resolved -IncludePattern @('OpenModulePlatform.Bootstrapper.exe') -ConfigPath $CodeSigningConfigPath -SkipIfUnconfigured
+        & $signScript -Path $resolved -IncludePattern @('OpenModulePlatform.Bootstrapper.exe') -ConfigPath $CodeSigningConfigPath -SkipIfUnconfigured -IgnoreExternalOverlay
         if ($LASTEXITCODE -ne 0) {
             throw "Code signing failed for '$resolved' with exit code $LASTEXITCODE."
         }

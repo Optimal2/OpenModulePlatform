@@ -3,7 +3,9 @@ namespace OpenModulePlatform.Bootstrapper.Tests;
 /// <summary>
 /// Offline tests for the F6 refusal: a signed release must not ship artifact
 /// packages that no configured source component backs, because the release
-/// version gate never evaluates them.
+/// version gate never evaluates them. Only the latest version per slot is
+/// judged, mirroring the universal package build's latest-only selection:
+/// older library versions are never written.
 /// </summary>
 public sealed class ReleaseUngatedArtifactTests
 {
@@ -53,6 +55,30 @@ public sealed class ReleaseUngatedArtifactTests
             ]);
 
         Assert.Empty(ungated);
+    }
+
+    [Fact]
+    public void OlderVersionsOfPlannedComponent_AreIgnored()
+    {
+        var oldPlanned = "omp-portal__omp-portal__web-app__portal__0.3.422";
+
+        var ungated = Program.FindReleaseUngatedArtifactPackages(
+            [Planned],
+            [$"C:\\library\\{Planned}", $"C:\\library\\{oldPlanned}"]);
+
+        Assert.Empty(ungated);
+    }
+
+    [Fact]
+    public void ForeignItemThatIsLatestInItsSlot_IsUngated()
+    {
+        var oldForeign = "other-module__other-app__service__other-target__0.9.0.zip";
+
+        var ungated = Program.FindReleaseUngatedArtifactPackages(
+            [Planned],
+            [$"C:\\library\\{oldForeign}", $"C:\\payload\\{Other}"]);
+
+        Assert.Equal([Other], ungated);
     }
 
     [Fact]

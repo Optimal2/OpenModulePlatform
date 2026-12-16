@@ -77,7 +77,9 @@ With the switch off, each component build prints one line stating that release
 signing was not requested. The installer runner keeps its existing
 configuration-gated signing, but it signs only the runner executable itself
 (`OpenModulePlatform.Bootstrapper.exe`): the rest of the multi-file
-Bootstrapper publish closure is never signed unless the release switch is on.
+Bootstrapper publish closure is never signed unless the release switch is on,
+and external overlay patterns are disabled for this call so overlay-named
+binaries cannot be signed without the release switch either.
 With the switch on, the whole runner folder is signed and the resulting
 package is verified like a component archive. Reusing an archive preserves its
 existing signatures.
@@ -93,11 +95,14 @@ continues to apply to non-artifact objects.
 with a clear message: the release identity gate and the component signing run
 inside the refresh, so skipping it would stage content the release never
 gated or signed. The GUI has no skip control on its release path. A release
-also refuses artifact packages in the package library that no configured
+also refuses artifact packages selected for the release that no configured
 source component backs: the version gate only evaluates planned
 (source-backed) packages, so such files would be signature-verified at build
-time but never version-gated. Add the owning source repository to the
-developer sources or remove the file, then run the release again.
+time but never version-gated. Only the latest version per
+module/app/package/target slot is judged, mirroring the universal package
+build's latest-only selection; older library versions are never written and
+are ignored. Add the owning source repository to the developer sources or
+remove the file, then run the release again.
 
 ## The expected signer
 
@@ -111,7 +116,10 @@ Subject (exact string) on every sign and verify step:
   a scratch folder at the start of the run (one signature) and takes the
   signer certificate Subject from the fresh signature. Besides learning the
   signer, the probe fails fast on a missing Azure login before anything is
-  built.
+  built. The probe prints the Subject on a single
+  `EXPECTED_SIGNER_SUBJECT=<subject>` marker line; callers take exactly that
+  line (download progress and build output around it are ignored) and fail
+  closed when it is absent or duplicated.
 
 The comparison uses the Subject, not the certificate thumbprint: Trusted
 Signing certificates are short-lived and rotate. A `Valid` binary whose

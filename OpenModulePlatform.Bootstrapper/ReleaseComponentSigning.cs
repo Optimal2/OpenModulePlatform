@@ -46,16 +46,30 @@ internal sealed class ReleaseComponentSigning
 
     internal void VerifyArchive(string archivePath) => Run("VerifyArchive", archivePath);
 
-    private string ProbeExpectedSignerSubject()
+    internal const string ProbeSignerSubjectMarker = "EXPECTED_SIGNER_SUBJECT=";
+
+    internal static string ParseProbeSignerSubjectOutput(string output)
     {
-        var subject = Run("ProbeSignerSubject").Trim();
-        if (string.IsNullOrWhiteSpace(subject))
+        // The probe prints its subject on a single marker line; download
+        // progress and build output around it must not become part of the pin.
+        // Fail closed when the marker is absent, empty, or duplicated.
+        var subjects = output
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(line => line.StartsWith(ProbeSignerSubjectMarker, StringComparison.Ordinal))
+            .Select(line => line[ProbeSignerSubjectMarker.Length..].Trim())
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .ToList();
+
+        if (subjects.Count != 1)
         {
-            throw new InvalidOperationException("Release signing ProbeSignerSubject returned no signer subject.");
+            throw new InvalidOperationException(
+                $"Release signing ProbeSignerSubject must print exactly one '{ProbeSignerSubjectMarker}<subject>' line (found {subjects.Count}).");
         }
 
-        return subject;
+        return subjects[0];
     }
+
+    private string ProbeExpectedSignerSubject() => ParseProbeSignerSubjectOutput(Run("ProbeSignerSubject"));
 
     private string Run(string mode, string? path = null, bool allowInvalidSignature = false)
     {

@@ -3292,7 +3292,7 @@ internal static partial class Program
                 if (ungated.Count > 0)
                 {
                     throw new InvalidOperationException(
-                        "Refusing release sync: these artifact package(s) in the package library are not backed by any configured source component, so the release version gate never evaluated them: "
+                        "Refusing release sync: these artifact package(s) selected for the release are not backed by any configured source component, so the release version gate never evaluated them: "
                         + string.Join(", ", ungated)
                         + ". Add the owning source repository to the developer sources or remove the file(s), then run the release again.");
                 }
@@ -7205,11 +7205,15 @@ ORDER BY ar.ArtifactId DESC;
             : null;
     }
 
-    // Artifact packages in the package library that no configured source
-    // component backs: the release version gate only evaluates planned
-    // (source-backed) packages, so these would be signature-verified at
-    // build time but never version-gated. A signed release refuses them
-    // instead of shipping ungated content.
+    // Artifact packages the release will actually write into the universal
+    // package that no configured source component backs: the release version
+    // gate only evaluates planned (source-backed) packages, so these would be
+    // signature-verified at build time but never version-gated. A signed
+    // release refuses them instead of shipping ungated content. Only the
+    // latest version per module/app/package/target slot is judged, mirroring
+    // the latest-only selection the universal package build applies
+    // (FilterLatestUniversalPackageVersionedObjects): older library versions
+    // are never written and are ignored.
     internal static IReadOnlyList<string> FindReleaseUngatedArtifactPackages(
         IEnumerable<string> plannedPackageNames,
         IEnumerable<string> libraryPackageFiles)
@@ -7218,15 +7222,31 @@ ORDER BY ar.ArtifactId DESC;
         ArgumentNullException.ThrowIfNull(libraryPackageFiles);
 
         var planned = new HashSet<string>(plannedPackageNames, StringComparer.OrdinalIgnoreCase);
-        var ungated = new List<string>();
+        var latestBySlot = new Dictionary<string, (string FileName, string Version)>(StringComparer.OrdinalIgnoreCase);
         foreach (var file in libraryPackageFiles)
         {
             var fileName = Path.GetFileName(file);
-            if (ParseArtifactPackageIdentity(fileName) is null)
+            if (ParseArtifactPackageIdentity(fileName) is not { } identity)
             {
                 continue;
             }
 
+            var slot = string.Join(
+                "__",
+                identity.ModuleKey,
+                identity.AppKey,
+                identity.PackageType,
+                identity.TargetName);
+            if (!latestBySlot.TryGetValue(slot, out var current)
+                || CompareVersionText(identity.Version, current.Version) > 0)
+            {
+                latestBySlot[slot] = (fileName, identity.Version);
+            }
+        }
+
+        var ungated = new List<string>();
+        foreach (var (fileName, _) in latestBySlot.Values)
+        {
             if (!planned.Contains(fileName)
                 && !ungated.Contains(fileName, StringComparer.OrdinalIgnoreCase))
             {

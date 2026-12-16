@@ -50,6 +50,11 @@
     overlay that exists but has no codeSigning.includePatterns entries (missing
     section, misspelled key, empty list) produces a warning.
 
+.PARAMETER IgnoreExternalOverlay
+    Do not merge codeSigning.includePatterns from the external overlay into
+    IncludePattern. Used by the installer-runner-only signing call, which must
+    sign exactly the runner executable(s) and nothing from overlays.
+
 .PARAMETER Strict
     Turn the missing codeSigning.includePatterns warning into an error.
 
@@ -65,7 +70,8 @@
     Sign signs a publish directory or binary. ValidateConfiguration checks
     signing metadata without using Azure. VerifyArchive checks the actual
     payload inside an artifact zip and exits 2 for an invalid signature.
-    ProbeSignerSubject prints the expected signer Subject (the
+    ProbeSignerSubject prints the expected signer Subject on a single
+    EXPECTED_SIGNER_SUBJECT=<subject> marker line (the
     configuration value, or the signer of one freshly signed probe binary)
     and exits 0.
 
@@ -85,6 +91,7 @@ param(
     ),
     [string[]]$AdditionalIncludePattern = @(),
     [string]$ExternalOverlayPath = '',
+    [switch]$IgnoreExternalOverlay,
     [ValidateSet('Sign', 'ValidateConfiguration', 'VerifyArchive', 'ProbeSignerSubject')]
     [string]$Mode = 'Sign',
     [switch]$Strict,
@@ -594,7 +601,7 @@ if ($Mode -in @('Sign', 'ValidateConfiguration')) {
 }
 
 if ($Mode -eq 'ProbeSignerSubject') {
-    Write-Output (Resolve-ExpectedSignerSubject)
+    Write-Output ('EXPECTED_SIGNER_SUBJECT=' + (Resolve-ExpectedSignerSubject))
     exit 0
 }
 
@@ -602,7 +609,8 @@ if ($Path.Count -eq 0) {
     throw "Provide at least one path for signing mode '$Mode'."
 }
 
-$effectivePatterns = @($IncludePattern) + @($AdditionalIncludePattern | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) + @(Get-OverlayIncludePatterns -Explicit $ExternalOverlayPath)
+$overlayPatterns = if ($IgnoreExternalOverlay) { @() } else { @(Get-OverlayIncludePatterns -Explicit $ExternalOverlayPath) }
+$effectivePatterns = @($IncludePattern) + @($AdditionalIncludePattern | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) + $overlayPatterns
 if ($Mode -eq 'VerifyArchive') {
     foreach ($archivePath in $Path) {
         $invalid = @(Get-InvalidArchiveSignatures -ArchivePath $archivePath -Patterns $effectivePatterns -ExpectedSignerSubject $ExpectedSignerSubject)

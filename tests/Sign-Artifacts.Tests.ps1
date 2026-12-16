@@ -205,3 +205,37 @@ Describe 'sign-artifacts: renamed first-party binaries in archives' {
         $LASTEXITCODE | Should -Be 0
     }
 }
+
+Describe 'sign-artifacts: IgnoreExternalOverlay disables the overlay' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'Sign-Artifacts.TestHelpers.ps1')
+    }
+
+    BeforeEach {
+        $script:overlaySandbox = New-SignArtifactsSandbox
+        [System.IO.File]::WriteAllText($script:overlaySandbox.OverlayPath, '{ "sharedProjects": [] }', [System.Text.Encoding]::UTF8)
+    }
+
+    AfterEach {
+        Remove-SignArtifactsSandbox -Sandbox $script:overlaySandbox
+    }
+
+    It 'Warns about the overlay by default but stays silent with -IgnoreExternalOverlay' {
+        $without = & $script:SignArtifactsPath -Path @($script:overlaySandbox.SignRoot) -ConfigPath $script:overlaySandbox.ConfigPath -ExternalOverlayPath $script:overlaySandbox.OverlayPath *>&1 | Out-String -Width 4096
+        $LASTEXITCODE | Should -Be 0
+        $without | Should -Match 'codeSigning\.includePatterns'
+
+        $with = & $script:SignArtifactsPath -Path @($script:overlaySandbox.SignRoot) -ConfigPath $script:overlaySandbox.ConfigPath -ExternalOverlayPath $script:overlaySandbox.OverlayPath -IgnoreExternalOverlay *>&1 | Out-String -Width 4096
+        $LASTEXITCODE | Should -Be 0
+        $with | Should -Not -Match 'codeSigning\.includePatterns'
+        $with | Should -Match 'nothing to sign'
+    }
+
+    It 'Ignores even an unreadable overlay with -IgnoreExternalOverlay' {
+        [System.IO.File]::WriteAllText($script:overlaySandbox.OverlayPath, '{ "codeSigning": { "includePatterns": [ ', [System.Text.Encoding]::UTF8)
+
+        $with = & $script:SignArtifactsPath -Path @($script:overlaySandbox.SignRoot) -ConfigPath $script:overlaySandbox.ConfigPath -ExternalOverlayPath $script:overlaySandbox.OverlayPath -Strict -IgnoreExternalOverlay *>&1 | Out-String -Width 4096
+        $LASTEXITCODE | Should -Be 0
+        $with | Should -Match 'nothing to sign'
+    }
+}

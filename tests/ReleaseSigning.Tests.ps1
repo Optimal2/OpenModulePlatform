@@ -196,3 +196,108 @@ Describe 'bootstrapper runner-only signing without the switch' {
         } | Should -Throw '*Release runner verification failed*'
     }
 }
+
+Describe 'probe signer subject marker parsing' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'Sign-Artifacts.TestHelpers.ps1')
+        . (Join-Path (Split-Path -Parent $script:SignArtifactsPath) 'component-release-signing.ps1')
+    }
+
+    It 'Takes the marker line after leading download lines' {
+        $subject = Resolve-ProbeSignerSubject -ProbeOutput @(
+            'Downloading Microsoft.Trusted.Signing.Client 1.0.60 from nuget.org...',
+            'Downloading Microsoft.Windows.SDK.BuildTools 10.0.26100.4948 from nuget.org...',
+            'EXPECTED_SIGNER_SUBJECT=CN=Test Signer, O=Example'
+        )
+
+        $subject | Should -Be 'CN=Test Signer, O=Example'
+    }
+
+    It 'Fails when the marker is absent' {
+        {
+            Resolve-ProbeSignerSubject -ProbeOutput @(
+                'Downloading Microsoft.Trusted.Signing.Client 1.0.60 from nuget.org...',
+                'CN=Someone Else'
+            )
+        } | Should -Throw '*exactly one*'
+    }
+
+    It 'Fails when the marker is duplicated' {
+        {
+            Resolve-ProbeSignerSubject -ProbeOutput @(
+                'EXPECTED_SIGNER_SUBJECT=CN=Test Signer',
+                'EXPECTED_SIGNER_SUBJECT=CN=Test Signer'
+            )
+        } | Should -Throw '*exactly one*'
+    }
+
+    It 'Fails when the marker value is empty' {
+        { Resolve-ProbeSignerSubject -ProbeOutput @('EXPECTED_SIGNER_SUBJECT=   ') } | Should -Throw '*exactly one*'
+    }
+}
+
+Describe 'bootstrapper runner-only signing ignores the external overlay' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'Sign-Artifacts.TestHelpers.ps1')
+        $deploymentRoot = Split-Path -Parent $script:SignArtifactsPath
+        $parsed = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $deploymentRoot 'package-hostagent-first.ps1'), [ref]$null, [ref]$null)
+        $runnerFunction = $parsed.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq 'Invoke-ReleaseCodeSigning'
+        }, $false)
+        $script:overlayRunnerFunctionText = $runnerFunction.Extent.Text
+    }
+
+    BeforeEach {
+        $script:f2 = New-SignArtifactsSandbox
+        $publish = New-Item -ItemType Directory -Path (Join-Path $script:f2.Root 'publish\OpenModulePlatform.Bootstrapper') -Force
+        foreach ($name in @('OpenModulePlatform.Bootstrapper.exe', 'OpenModulePlatform.Bootstrapper.dll', 'OpenModulePlatform.Artifacts.dll')) {
+            Set-Content -LiteralPath (Join-Path $publish.FullName $name) -Value 'dummy binary content'
+        }
+        $deployment = New-Item -ItemType Directory -Path (Join-Path $script:f2.Root 'deploy') -Force
+        $script:f2Deployment = $deployment.FullName
+        $script:f2Publish = $publish.FullName
+        $script:SignedPublishRoots = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        . ([scriptblock]::Create(($script:overlayRunnerFunctionText -replace '\$PSScriptRoot', "'$($deployment.FullName)'")))
+    }
+
+    AfterEach {
+        Remove-SignArtifactsSandbox $script:f2
+    }
+
+    It 'Passes -IgnoreExternalOverlay when signing only the runner executable' {
+        $ReleaseSigning = $false
+        $CodeSigningConfigPath = $script:f2.ConfigPath
+        $stubLines = @(
+            'param([string[]]$Path, [string]$ConfigPath, [string[]]$IncludePattern, [switch]$SkipIfUnconfigured, [switch]$IgnoreExternalOverlay)',
+            '$records = Join-Path $PSScriptRoot ''switch.txt''',
+            '@($IgnoreExternalOverlay) | Set-Content -LiteralPath $records',
+            'exit 0'
+        )
+        Set-Content -LiteralPath (Join-Path $script:f2Deployment 'sign-artifacts.ps1') -Value ($stubLines -join [Environment]::NewLine)
+        Invoke-ReleaseCodeSigning -PublishFolder $script:f2Publish
+
+        Get-Content -LiteralPath (Join-Path $script:f2Deployment 'switch.txt') | Should -Be 'True'
+    }
+
+    It 'Signs only the runner executable when an overlay names folder binaries' {
+        $ReleaseSigning = $false
+        $CodeSigningConfigPath = $script:f2.ConfigPath
+        Set-Content -LiteralPath (Join-Path $script:f2.Root 'omp-components.external.json') -Value '{ "codeSigning": { "includePatterns": ["OpenModulePlatform.Bootstrapper.*.dll", "OpenModulePlatform.Artifacts.*.dll"] } }'
+        $stubLines = @(
+            'param([string[]]$Path, [string]$ConfigPath, [string[]]$IncludePattern, [switch]$SkipIfUnconfigured, [switch]$IgnoreExternalOverlay)',
+            'if (-not $IgnoreExternalOverlay) { throw "the runner-only call must disable the external overlay" }',
+            '$records = Join-Path $PSScriptRoot ''signed.txt''',
+            '@($Path | ForEach-Object { Get-ChildItem -LiteralPath $_ -File } | Where-Object { $_.Name -like $IncludePattern[0] } | ForEach-Object { $_.FullName }) | Set-Content -LiteralPath $records',
+            'exit 0'
+        )
+        Set-Content -LiteralPath (Join-Path $script:f2Deployment 'sign-artifacts.ps1') -Value ($stubLines -join [Environment]::NewLine)
+        Invoke-ReleaseCodeSigning -PublishFolder $script:f2Publish
+
+        $signed = @(Get-Content -LiteralPath (Join-Path $script:f2Deployment 'signed.txt'))
+        $signed.Count | Should -Be 1
+        $signed[0] | Should -Be (Join-Path $script:f2Publish 'OpenModulePlatform.Bootstrapper.exe')
+    }
+}

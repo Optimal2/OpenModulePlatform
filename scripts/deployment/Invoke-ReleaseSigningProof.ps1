@@ -62,11 +62,8 @@ try {
 
     Write-Host 'A. Release signing requested with configuration'
     Invoke-OmpComponentSigning -ReleaseSigning -Mode ValidateConfiguration -ConfigPath $ConfigPath
-    $probeOutput = @( & (Join-Path $PSScriptRoot 'sign-artifacts.ps1') -Mode ProbeSignerSubject -ConfigPath $ConfigPath )
-    if ($probeOutput.Count -eq 0 -or [string]::IsNullOrWhiteSpace([string]$probeOutput[-1])) {
-        throw 'ProbeSignerSubject returned no subject.'
-    }
-    $expectedSubject = ([string]$probeOutput[-1]).Trim()
+    $probeLines = @( & (Join-Path $PSScriptRoot 'sign-artifacts.ps1') -Mode ProbeSignerSubject -ConfigPath $ConfigPath )
+    $expectedSubject = Resolve-ProbeSignerSubject -ProbeOutput $probeLines
     Write-Host "Learned expected signer: $expectedSubject"
     Invoke-OmpComponentSigning -ReleaseSigning -Mode Sign -Path $release -ConfigPath $ConfigPath -ExpectedSignerSubject $expectedSubject
     $archive = Join-Path $root 'release.zip'

@@ -1,5 +1,32 @@
 #requires -Version 5.1
 
+function Resolve-ProbeSignerSubject {
+    # Takes exactly the EXPECTED_SIGNER_SUBJECT=<subject> marker line from
+    # sign-artifacts.ps1 ProbeSignerSubject output. Download progress and build
+    # output around the marker are ignored; a missing, empty, or duplicated
+    # marker fails closed instead of pinning a bogus subject.
+    param(
+        [string[]]$ProbeOutput = @()
+    )
+
+    $marker = 'EXPECTED_SIGNER_SUBJECT='
+    $subjects = @()
+    foreach ($line in $ProbeOutput) {
+        if ($null -ne $line -and $line.StartsWith($marker, [StringComparison]::Ordinal)) {
+            $value = $line.Substring($marker.Length).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($value)) {
+                $subjects += $value
+            }
+        }
+    }
+
+    if ($subjects.Count -ne 1) {
+        throw "Could not learn the expected release signer: ProbeSignerSubject must print exactly one '$marker<subject>' line (found $($subjects.Count))."
+    }
+
+    return $subjects[0]
+}
+
 function Invoke-OmpComponentSigning {
     param(
         [switch]$ReleaseSigning,
