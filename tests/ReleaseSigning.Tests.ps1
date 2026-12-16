@@ -83,7 +83,14 @@ exit 0
 
         $output = & (Join-Path $deployment.FullName 'sign-artifacts.ps1') -Mode VerifyArchive -Path $archive 6>&1
         $LASTEXITCODE | Should -Be 2
-        ($output | Out-String) | Should -Match 'ExampleModule\.Unsigned\.dll'
+        # Match the information records' message text, not Out-String output:
+        # Out-String wraps at the host console width and can split the file
+        # name mid-word on narrow consoles ("ExampleModul" / "e.Unsigned.dll").
+        $messages = @($output | ForEach-Object {
+            if ($_ -is [System.Management.Automation.InformationRecord]) { $_.MessageData }
+            else { $_ }
+        })
+        ($messages -join [Environment]::NewLine) | Should -Match 'ExampleModule\.Unsigned\.dll'
         $ReleaseSigning = $true
         $outputRoot = New-Item -ItemType Directory -Path (Join-Path $sandbox.Root 'output')
         $copied = @{}
