@@ -1,0 +1,326 @@
+using System.IO.Compression;
+using System.Text;
+
+namespace OpenModulePlatform.Bootstrapper.Tests;
+
+public sealed class RetiredArtifactPackageFilterTests : IDisposable
+{
+    private readonly string _testRoot = Path.Join(
+        Path.GetTempPath(),
+        "omp-retired-filter-tests-" + Guid.NewGuid().ToString("N"));
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_testRoot))
+            {
+                Directory.Delete(_testRoot, recursive: true);
+            }
+        }
+        catch (IOException ex)
+        {
+            System.Diagnostics.Debug.WriteLine(ex);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            System.Diagnostics.Debug.WriteLine(ex);
+        }
+    }
+
+    [Fact]
+    public void RetiredAppIsLeftOutWithDefinitionVersion()
+    {
+        var definition = Definition(
+            "sample_module",
+            "0.2.0",
+            ("sample_web", "web-app", "sample-web", null, null));
+        var retired = Artifact("sample_module__sample_old__web-app__old-app__0.1.50.zip");
+
+        var result = Program.EvaluateRetiredArtifactPackages([retired], [definition]);
+
+        var leftOut = Assert.Single(result.LeftOut);
+        Assert.Equal("0.2.0", leftOut.DefinitionVersion);
+        Assert.Equal(retired, leftOut.Artifact);
+        Assert.Empty(result.Kept);
+    }
+
+    [Fact]
+    public void RetiredTargetNameIsLeftOutWhenAppStays()
+    {
+        var definition = Definition(
+            "sample_module",
+            "0.2.0",
+            ("sample_web", "web-app", "sample-web", null, null));
+        var retired = Artifact("sample_module__sample_web__web-app__renamed-web__0.1.50.zip");
+
+        var result = Program.EvaluateRetiredArtifactPackages([retired], [definition]);
+
+        Assert.Empty(result.Kept);
+        Assert.Single(result.LeftOut);
+    }
+
+    [Fact]
+    public void PackageTypeMismatchIsLeftOut()
+    {
+        var definition = Definition(
+            "sample_module",
+            "0.2.0",
+            ("sample_web", "web-app", "sample-web", null, null));
+        var retired = Artifact("sample_module__sample_web__service-app__sample-web__0.1.50.zip");
+
+        var result = Program.EvaluateRetiredArtifactPackages([retired], [definition]);
+
+        Assert.Empty(result.Kept);
+        Assert.Single(result.LeftOut);
+    }
+
+    [Fact]
+    public void MatchingIdentityIsKeptWithoutReason()
+    {
+        var definition = Definition(
+            "sample_module",
+            "0.2.0",
+            ("sample_web", "web-app", "sample-web", null, null));
+        var normal = Artifact("SAMPLE_MODULE__sample_web__web-app__sample-web__0.1.50.zip");
+
+        var result = Program.EvaluateRetiredArtifactPackages([normal], [definition]);
+
+        Assert.Empty(result.LeftOut);
+        var kept = Assert.Single(result.Kept);
+        Assert.Null(kept.KeptReason);
+    }
+
+    [Fact]
+    public void VersionOutsideRangeIsKeptAndVersionIsIgnored()
+    {
+        // A version outside compatibleArtifacts min/max is a different fault
+        // with its own import-time message. The selection looks at identity
+        // only, so the artifact stays and present behaviour is unchanged.
+        var definition = Definition(
+            "sample_module",
+            "0.2.0",
+            ("sample_web", "web-app", "sample-web", "2.0.0", "2.9.9"));
+        var normal = Artifact("sample_module__sample_web__web-app__sample-web__0.1.50.zip");
+
+        var result = Program.EvaluateRetiredArtifactPackages([normal], [definition]);
+
+        Assert.Empty(result.LeftOut);
+        Assert.Single(result.Kept);
+    }
+
+    [Fact]
+    public void MissingDefinitionKeepsArtifact()
+    {
+        var normal = Artifact("sample_module__sample_web__web-app__sample-web__0.1.50.zip");
+
+        var result = Program.EvaluateRetiredArtifactPackages([normal], []);
+
+        Assert.Empty(result.LeftOut);
+        var kept = Assert.Single(result.Kept);
+        Assert.Contains("not part of the package", kept.KeptReason, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("sample_module", kept.KeptReason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void UnreadableDefinitionKeepsArtifact()
+    {
+        var unreadable = new Program.RetiredArtifactModuleDefinition(
+            "sample_module",
+            DefinitionVersion: string.Empty,
+            CompatibleArtifacts: [],
+            "sample_module.module-definition.json",
+            ReadError: "Unexpected character");
+        var normal = Artifact("sample_module__sample_web__web-app__sample-web__0.1.50.zip");
+
+        var result = Program.EvaluateRetiredArtifactPackages([normal], [unreadable]);
+
+        Assert.Empty(result.LeftOut);
+        var kept = Assert.Single(result.Kept);
+        Assert.Contains("could not be read", kept.KeptReason, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void MatchingEntryInAnyDuplicateDefinitionKeepsArtifact()
+    {
+        var without = Definition(
+            "sample_module",
+            "0.2.0",
+            ("sample_web", "web-app", "other-web", null, null));
+        var with = Definition(
+            "sample_module",
+            "0.1.0",
+            ("sample_web", "web-app", "sample-web", null, null));
+        var normal = Artifact("sample_module__sample_web__web-app__sample-web__0.1.50.zip");
+
+        var result = Program.EvaluateRetiredArtifactPackages([normal], [without, with]);
+
+        Assert.Empty(result.LeftOut);
+        Assert.Single(result.Kept);
+    }
+
+    [Fact]
+    public void NormalPackageStaysIdenticalWithNoLines()
+    {
+        var definition = Definition(
+            "sample_module",
+            "0.2.0",
+            ("sample_web", "web-app", "sample-web", null, null),
+            ("sample_svc", "service-app", "sample-svc", null, null));
+        var first = Artifact("sample_module__sample_web__web-app__sample-web__0.1.50.zip");
+        var second = Artifact("sample_module__sample_svc__service-app__sample-svc__0.1.50.zip");
+
+        var result = Program.EvaluateRetiredArtifactPackages([first, second], [definition]);
+
+        Assert.Equal(2, result.Kept.Count);
+        Assert.Empty(result.LeftOut);
+        Assert.Empty(Program.DescribeRetiredArtifactPackages(result));
+    }
+
+    [Fact]
+    public void DescribeLinesNameFileModuleAppTypeTargetVersionAndCount()
+    {
+        var definition = Definition(
+            "sample_module",
+            "0.2.0",
+            ("sample_web", "web-app", "sample-web", null, null));
+        var retired = Artifact("sample_module__sample_old__web-app__old-app__0.1.50.zip");
+
+        var result = Program.EvaluateRetiredArtifactPackages([retired], [definition]);
+        var lines = Program.DescribeRetiredArtifactPackages(result);
+
+        Assert.Equal(2, lines.Count);
+        Assert.Contains("sample_module__sample_old__web-app__old-app__0.1.50.zip", lines[0], StringComparison.Ordinal);
+        Assert.Contains("sample_module", lines[0], StringComparison.Ordinal);
+        Assert.Contains("sample_old", lines[0], StringComparison.Ordinal);
+        Assert.Contains("web-app", lines[0], StringComparison.Ordinal);
+        Assert.Contains("old-app", lines[0], StringComparison.Ordinal);
+        Assert.Contains("0.2.0", lines[0], StringComparison.Ordinal);
+        Assert.Contains("Left out 1 retired artifact package(s)", lines[1], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task StageExcludesRetiredArtifactThroughRealSelectionAndCopy()
+    {
+        var payloadRoot = Path.Join(_testRoot, "payload");
+        var definitionsRoot = Path.Join(payloadRoot, "data", "global", "module-definitions");
+        var artifactsRoot = Path.Join(payloadRoot, "data", "global", "artifacts");
+        Directory.CreateDirectory(definitionsRoot);
+        Directory.CreateDirectory(artifactsRoot);
+
+        await File.WriteAllTextAsync(
+            Path.Join(definitionsRoot, "sample_module.module-definition.json"),
+            """
+            {
+              "formatVersion": 1,
+              "moduleKey": "sample_module",
+              "definitionVersion": "0.2.0",
+              "compatibleArtifacts": [
+                {
+                  "appKey": "sample_web",
+                  "packageType": "web-app",
+                  "targetName": "sample-web",
+                  "minVersion": "0.1.0",
+                  "maxVersion": "0.9.9"
+                },
+                {
+                  "appKey": "sample_svc",
+                  "packageType": "service-app",
+                  "targetName": "sample-svc",
+                  "minVersion": "2.0.0"
+                }
+              ]
+            }
+            """,
+            Encoding.UTF8);
+
+        const string normalWeb = "sample_module__sample_web__web-app__sample-web__0.1.50.zip";
+        const string normalSvcOutOfRange = "sample_module__sample_svc__service-app__sample-svc__0.1.50.zip";
+        const string retiredApp = "sample_module__sample_old__web-app__old-app__0.1.50.zip";
+        const string retiredTarget = "sample_module__sample_web__web-app__renamed-web__0.1.50.zip";
+        CreateArtifactZip(Path.Join(artifactsRoot, normalWeb));
+        CreateArtifactZip(Path.Join(artifactsRoot, normalSvcOutOfRange));
+        CreateArtifactZip(Path.Join(artifactsRoot, retiredApp));
+        CreateArtifactZip(Path.Join(artifactsRoot, retiredTarget));
+
+        var lines = new List<string>();
+        var candidates = await Program.CollectGlobalPackageCandidatesAsync(payloadRoot, lines.Add);
+
+        var keptPaths = candidates.Select(static item => item.PackagePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("artifacts/" + normalWeb, keptPaths);
+        // Identity matches, version range is ignored: the version fault keeps
+        // its present behaviour and stays in the package.
+        Assert.Contains("artifacts/" + normalSvcOutOfRange, keptPaths);
+        Assert.Contains("module-definitions/sample_module.module-definition.json", keptPaths);
+        Assert.DoesNotContain("artifacts/" + retiredApp, keptPaths);
+        Assert.DoesNotContain("artifacts/" + retiredTarget, keptPaths);
+
+        Assert.Equal(3, lines.Count);
+        Assert.Contains(lines, line => line.Contains(retiredApp, StringComparison.Ordinal));
+        Assert.Contains(lines, line => line.Contains(retiredTarget, StringComparison.Ordinal));
+        Assert.Contains(lines, line => line.Contains(
+            "Left out 2 retired artifact package(s)",
+            StringComparison.Ordinal));
+
+        var outputPath = Path.Join(_testRoot, "exports", "test-package.zip");
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+        var result = Program.CreateUniversalPackageZip(new Program.UniversalPackageBuildRequest(
+            "omp-universal",
+            "20990101-0000",
+            "Test package",
+            string.Empty,
+            null,
+            "No target host",
+            outputPath,
+            candidates));
+
+        Assert.True(File.Exists(result.PackagePath));
+        using var exported = ZipFile.OpenRead(result.PackagePath);
+        var entryNames = exported.Entries.Select(static entry => entry.FullName).ToArray();
+        Assert.Contains("artifacts/" + normalWeb, entryNames);
+        Assert.Contains("artifacts/" + normalSvcOutOfRange, entryNames);
+        Assert.Contains("module-definitions/sample_module.module-definition.json", entryNames);
+        Assert.DoesNotContain("artifacts/" + retiredApp, entryNames);
+        Assert.DoesNotContain("artifacts/" + retiredTarget, entryNames);
+    }
+
+    private static Program.RetiredArtifactFilterInput Artifact(string fileName)
+    {
+        var identity = Assert.IsType<Program.ArtifactPackageIdentity>(
+            Program.ParseArtifactPackageIdentity(fileName));
+        return new Program.RetiredArtifactFilterInput(
+            new Program.UniversalPackageCandidate(
+                "artifact-package",
+                Path.Join("artifacts", fileName),
+                "artifacts/" + fileName,
+                identity.Version),
+            identity);
+    }
+
+    private static Program.RetiredArtifactModuleDefinition Definition(
+        string moduleKey,
+        string version,
+        params (string App, string Type, string? Target, string? Min, string? Max)[] entries)
+        => new(
+            moduleKey,
+            version,
+            entries
+                .Select(entry => new ModuleDefinitionCompatibilityEntry(
+                    entry.App,
+                    entry.Type,
+                    entry.Target,
+                    RelativePathTemplate: null,
+                    MinArtifactVersion: entry.Min,
+                    MaxArtifactVersion: entry.Max))
+                .ToArray(),
+            moduleKey + ".module-definition.json",
+            ReadError: null);
+
+    private static void CreateArtifactZip(string path)
+    {
+        using var archive = ZipFile.Open(path, ZipArchiveMode.Create);
+        var entry = archive.CreateEntry("content/readme.txt");
+        using var writer = new StreamWriter(entry.Open(), Encoding.UTF8);
+        writer.Write("test");
+    }
+}

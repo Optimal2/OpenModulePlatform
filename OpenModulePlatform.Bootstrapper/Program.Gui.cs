@@ -1739,12 +1739,13 @@ internal static partial class Program
 
             // ---- Step 2: build the global universal package (latest versions only) ----
             Report("> Step 2/3 build: creating the global universal package from the installer data folder.");
-            var candidates = FilterLatestUniversalPackageVersionedObjects(
-                CollectUniversalPackageCandidates(
-                    _payloadRoot,
-                    hostChoice: null,
-                    includeGlobal: true,
-                    includeHostSpecific: false));
+            // Retired artifacts (no matching entry in the module definition that
+            // ships in the same package) are left out here, inside the one
+            // core every refresh-and-stage surface shares, so full and fast,
+            // GUI and command line all build the same package.
+            var candidates = await CollectGlobalPackageCandidatesAsync(
+                _payloadRoot,
+                message => Report("> " + message));
             if (candidates.Count == 0)
             {
                 Report("> No global package objects were found in the object archive; nothing to package.");
