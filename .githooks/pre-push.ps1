@@ -30,6 +30,44 @@ param()
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# Read the pushed refs from standard input exactly once, before anything else
+# can consume it, and regardless of OMP_GATE_NOCACHE. Git runs the hook with
+# one "<local ref> <local sha> <remote ref> <remote sha>" line per ref on
+# stdin; the same captured lines feed both the deletion skip below and the
+# gate-cache key further down, which must no longer read stdin itself.
+$pushRefLines = @()
+$pushStdinReadable = $true
+try {
+    $pushRefLines = @([Console]::In.ReadToEnd() -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+catch {
+    $pushStdinReadable = $false
+    $pushRefLines = @()
+}
+
+# A push that only deletes remote refs carries no new content, so there is
+# nothing for the gate to measure. Skip the gate, printing one line, only
+# when there is at least one ref line and EVERY line is a deletion: four
+# whitespace-separated fields whose local sha (field 2) is all zeros (40 for
+# SHA-1, 64 for SHA-256). Empty or unreadable input, a line that cannot be
+# parsed, or any line with a non-zero local sha (a commit or tag push) runs
+# the whole gate as today.
+$pushDeletesOnly = $false
+if ($pushStdinReadable -and $pushRefLines.Count -gt 0) {
+    $pushDeletesOnly = $true
+    foreach ($line in $pushRefLines) {
+        $fields = $line -split '\s+'
+        if ($fields.Count -ne 4) { $pushDeletesOnly = $false; break }
+        $localPushSha = $fields[1]
+        $isZeroSha = (($localPushSha.Length -eq 40 -or $localPushSha.Length -eq 64) -and ($localPushSha -match '^0+$'))
+        if (-not $isZeroSha) { $pushDeletesOnly = $false; break }
+    }
+}
+if ($pushDeletesOnly) {
+    Write-Host 'pre-push: push deletes remote refs only; skipping the local CI gate.'
+    exit 0
+}
+
 # Resolve the work tree being pushed, not the directory holding the hook file:
 # with git worktrees the hook always loads from the main checkout's .githooks
 # (core.hooksPath is the relative .githooks, resolved against the main
@@ -60,8 +98,9 @@ if (-not (Test-Path $localCi)) {
 # upstream, any failing git command - deliberately fails OPEN to a miss and
 # runs the full gate; a wrong hit is worse than a rerun, so do not "tighten"
 # this. Anything unexpected -
-# no stdin, several refs, deletes, the OMP_GATE_NOCACHE=1 escape hatch -
-# falls open the same way. Keep the key computation in sync with
+# no stdin, several refs, the OMP_GATE_NOCACHE=1 escape hatch -
+# falls open the same way (pure deletions never reach this block; they skip
+# above). Keep the key computation in sync with
 # scripts/local-ci.ps1. The stamp is verified below; any rejection prints one
 # line saying why and runs the full gate. A rejection here fails OPEN.
 $stampRejection = 'the push carries no single committable ref the gate key can be computed from (no stdin, several refs, deletes, or a failing git command)'
@@ -69,7 +108,7 @@ $cacheHit = $false
 try {
     if ($env:OMP_GATE_NOCACHE -eq '1') { $stampRejection = 'OMP_GATE_NOCACHE=1 bypasses the gate cache' }
     if ($env:OMP_GATE_NOCACHE -ne '1') {
-        $stdinLines = @([Console]::In.ReadToEnd() -split "`n" | Where-Object { $_.Trim() })
+        $stdinLines = $pushRefLines
         if ($stdinLines.Count -eq 1) {
             $parts = $stdinLines[0].Trim() -split '\s+'
             if ($parts.Count -eq 4 -and $parts[1] -notmatch '^0+$') {
