@@ -170,29 +170,106 @@ public sealed class WebAppHealthMonitorRuntimeIntegrityTests : IDisposable
         Assert.Equal(MissingReason, result!.RuntimeIntegrityReason);
     }
 
+    [Fact]
+    public async Task GenericAutoRecycle_RecyclesWithoutConsultingFrameworkInventory()
+    {
+        // A non-integrity readiness failure (database error, not a 503
+        // runtime-integrity reason) must recycle through the generic path
+        // exactly as before the runtime-integrity work, even when no
+        // complete .NET 10 framework exists on disk.
+        var clock = new ManualTimeProvider(new DateTimeOffset(2026, 12, 16, 12, 0, 0, TimeSpan.Zero));
+        var body = """{ "isHealthy": false, "machineName": "web1", "databaseOk": false, "error": "Database probe returned an unexpected value." }""";
+        var handler = new StubHandler(HttpStatusCode.ServiceUnavailable, body);
+        var repository = new FakeOmpHostArtifactRepository { UtcNow = () => clock.GetUtcNow().UtcDateTime };
+        var inspector = new FakeFrameworkInspector
+        {
+            Availability = DotNetSharedFrameworkAvailability.None
+        };
+        var recycler = new FakeAppPoolRecycler();
+        var monitor = CreateMonitor(
+            handler,
+            repository,
+            inspector,
+            recycler,
+            clock,
+            new ListLogger<WebAppHealthMonitor>(),
+            healthCheck =>
+            {
+                healthCheck.AutoRecycleAppPool = true;
+                healthCheck.FailureThreshold = 1;
+            });
+
+        var result = await monitor.ProbePortalAsync(HostId, recycleIfUnhealthy: false, CancellationToken.None);
+
+        Assert.False(result!.HasRuntimeIntegrityFailure);
+        Assert.Single(recycler.Recycled);
+        Assert.Equal(0, inspector.Calls);
+        Assert.DoesNotContain(
+            repository.RecordedWebAppHealthActions,
+            action => action.Message.Contains(
+                WebAppHealthMonitor.RecycleRefusedNoCompleteFrameworkMessage,
+                StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task ManualRecycle_RecyclesWithoutConsultingFrameworkInventory()
+    {
+        // An operator-initiated recycle never applies the complete-.NET-10
+        // precondition, even when no complete framework exists on disk.
+        var clock = new ManualTimeProvider(new DateTimeOffset(2026, 12, 16, 12, 0, 0, TimeSpan.Zero));
+        var handler = new StubHandler(HttpStatusCode.OK, ReadinessBody(isHealthy: true, reason: null));
+        var repository = new FakeOmpHostArtifactRepository { UtcNow = () => clock.GetUtcNow().UtcDateTime };
+        var inspector = new FakeFrameworkInspector
+        {
+            Availability = DotNetSharedFrameworkAvailability.None
+        };
+        var recycler = new FakeAppPoolRecycler();
+        var monitor = CreateMonitor(
+            handler,
+            repository,
+            inspector,
+            recycler,
+            clock,
+            new ListLogger<WebAppHealthMonitor>());
+
+        var result = await monitor.RecyclePortalAppPoolAsync(HostId, healthKey: null, appPoolName: null, CancellationToken.None);
+
+        Assert.StartsWith("Recycled IIS application pool", result.Message, StringComparison.Ordinal);
+        Assert.Single(recycler.Recycled);
+        Assert.Equal(0, inspector.Calls);
+        Assert.DoesNotContain(
+            repository.RecordedWebAppHealthActions,
+            action => action.Message.Contains(
+                WebAppHealthMonitor.RecycleRefusedNoCompleteFrameworkMessage,
+                StringComparison.Ordinal));
+    }
+
     private WebAppHealthMonitor CreateMonitor(
         StubHandler handler,
         FakeOmpHostArtifactRepository repository,
         FakeFrameworkInspector inspector,
         FakeAppPoolRecycler recycler,
         TimeProvider clock,
-        ListLogger<WebAppHealthMonitor> logger)
+        ListLogger<WebAppHealthMonitor> logger,
+        Action<HostAgentPortalHealthCheckSettings>? configureHealthCheck = null)
     {
+        var healthCheck = new HostAgentPortalHealthCheckSettings
+        {
+            Enabled = true,
+            HealthKey = "portal",
+            DisplayName = "OMP Portal",
+            Path = "/health/ready",
+            TimeoutSeconds = 5,
+            AutoRecycleCooldownMinutes = 15
+        };
+        configureHealthCheck?.Invoke(healthCheck);
         var settings = new HostAgentSettings
         {
             DeployWebApps = true,
             HostKey = "test-host",
             IisBindingProtocol = "http",
             IisBindingPort = 8088,
-            PortalHealthCheck = new HostAgentPortalHealthCheckSettings
-            {
-                Enabled = true,
-                HealthKey = "portal",
-                DisplayName = "OMP Portal",
-                Path = "/health/ready",
-                TimeoutSeconds = 5,
-                AutoRecycleCooldownMinutes = 15
-            }
+            PortalHealthCheck = healthCheck
         };
         var options = new FakeOptionsMonitor<HostAgentSettings> { CurrentValue = settings };
         return new WebAppHealthMonitor(

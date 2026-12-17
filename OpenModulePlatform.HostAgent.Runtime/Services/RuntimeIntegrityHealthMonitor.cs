@@ -115,6 +115,12 @@ public sealed class RuntimeIntegrityHealthMonitor
             LogStateChange(state);
         }
 
+        // A process that no longer exists (stopped service, removed worker)
+        // must not keep its last Unhealthy row forever: drop this host's
+        // runtime:* rows that no target produced this round. Rows with any
+        // other health key are never touched by the repository method.
+        await _repository.DeleteStaleRuntimeHealthStatesAsync(hostId, seenHealthKeys, cancellationToken);
+
         return results;
     }
 
@@ -236,7 +242,8 @@ public sealed class RuntimeIntegrityHealthMonitor
                 state.FrameworkVersion ?? "<unknown>",
                 state.Reason ?? "<unknown>");
         }
-        else if (previousState == RuntimeIntegrityState.Unhealthy)
+        else if (previousState == RuntimeIntegrityState.Unhealthy
+            && state.State == RuntimeIntegrityState.Healthy)
         {
             _logger.LogInformation(
                 "Runtime integrity recovered. Process={Process}, Kind={Kind}, ProcessId={ProcessId}, State={State}, FrameworkDirectory={FrameworkDirectory}, FrameworkVersion={FrameworkVersion}",
@@ -246,6 +253,23 @@ public sealed class RuntimeIntegrityHealthMonitor
                 state.State,
                 state.RuntimeDirectory ?? "<unknown>",
                 state.FrameworkVersion ?? "<unknown>");
+        }
+        else if (previousState == RuntimeIntegrityState.Unhealthy
+            && state.State == RuntimeIntegrityState.Unknown)
+        {
+            // The process did not come back healthy; it can no longer be
+            // inspected at all (exited, access denied). That is a different
+            // transition than a recovery and is logged as such, still once
+            // per state change.
+            _logger.LogInformation(
+                "Runtime integrity no longer inspectable. Process={Process}, Kind={Kind}, ProcessId={ProcessId}, State={State}, FrameworkDirectory={FrameworkDirectory}, FrameworkVersion={FrameworkVersion}, Reason={Reason}",
+                state.Target.Name,
+                state.Target.Kind,
+                state.Target.ProcessId,
+                state.State,
+                state.RuntimeDirectory ?? "<unknown>",
+                state.FrameworkVersion ?? "<unknown>",
+                state.Reason ?? "<unknown>");
         }
     }
 

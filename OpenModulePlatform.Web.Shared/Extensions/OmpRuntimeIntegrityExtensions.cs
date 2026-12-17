@@ -29,10 +29,11 @@ public static class OmpRuntimeIntegrityExtensions
     }
 
     /// <summary>
-    /// Maps the shared health endpoints. The readiness endpoint returns 200
-    /// only when the runtime-integrity check is healthy; otherwise it
-    /// returns 503 with the integrity reason in the same response shape
-    /// Portal already uses.
+    /// Maps the shared health endpoints. The liveness endpoint always returns
+    /// 200 with a constant body and never runs the integrity check; the
+    /// readiness endpoint returns 200 only when the runtime-integrity check
+    /// is healthy, otherwise 503 with the integrity reason in the same
+    /// response shape Portal already uses.
     /// </summary>
     /// <param name="endpoints">The route builder to map the endpoints on.</param>
     /// <param name="livenessFactory">
@@ -41,21 +42,22 @@ public static class OmpRuntimeIntegrityExtensions
     /// health endpoints can pass <c>null</c> to use the minimal default
     /// (only <c>isHealthy</c> and <c>checkedUtc</c>). The factory must
     /// return an anonymous object or a record that ASP.NET Core can serialize.
+    /// It receives no integrity report because liveness never runs the check.
     /// </param>
     public static IEndpointRouteBuilder MapOmpHealthEndpoints(
         this IEndpointRouteBuilder endpoints,
-        Func<OmpRuntimeIntegrityReport, object>? livenessFactory = null)
+        Func<object>? livenessFactory = null)
     {
         var liveFactory = livenessFactory ?? DefaultLivenessFactory;
 
-        endpoints.MapGet("/health/live", (OmpRuntimeIntegrityChecker checker) =>
+        endpoints.MapGet("/health/live", () =>
         {
-            // Liveness: the process can answer a request. The integrity check
-            // is for readiness only -- liveness is supposed to stay exactly
-            // the same as it was before this work.
-            var report = checker.Check();
+            // Liveness only proves the process can answer a request. It never
+            // runs the runtime-integrity check: a process whose loaded shared
+            // framework is missing or incomplete still answers here with a
+            // constant healthy body, and only /health/ready reports unhealthy.
             return Results.Json(
-                liveFactory(report),
+                liveFactory(),
                 statusCode: StatusCodes.Status200OK);
         }).AllowAnonymous();
 
@@ -77,10 +79,10 @@ public static class OmpRuntimeIntegrityExtensions
         return endpoints;
     }
 
-    private static object DefaultLivenessFactory(OmpRuntimeIntegrityReport report) => new
+    private static object DefaultLivenessFactory() => new
     {
-        isHealthy = report.IsHealthy,
+        isHealthy = true,
         machineName = Environment.MachineName,
-        checkedUtc = report.CheckedUtc
+        checkedUtc = DateTime.UtcNow
     };
 }

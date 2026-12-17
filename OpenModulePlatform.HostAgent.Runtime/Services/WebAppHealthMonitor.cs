@@ -123,6 +123,11 @@ public sealed class WebAppHealthMonitor
             || ShouldAutoRecycle(settings, result);
         if (shouldRecycle && !result.IsHealthy)
         {
+            // The generic auto-recycle behaves exactly as before the
+            // runtime-integrity work: only HandleRuntimeIntegrityFailureAsync
+            // above applies the complete-.NET-10 precondition. A database,
+            // schema or other non-integrity failure recycles without
+            // consulting the shared-framework inventory.
             var lockStatus = GetActivePortalDeploymentLock(settings);
             if (lockStatus is not null)
             {
@@ -132,13 +137,6 @@ public sealed class WebAppHealthMonitor
                     result.AppPoolName,
                     lockStatus.Path,
                     lockStatus.Document?.LockId);
-                return result;
-            }
-
-            var availability = _frameworkInspector.Inspect();
-            if (!availability.HasCompleteDotNet10Framework)
-            {
-                await RecordRecycleRefusedAsync(hostId, result, cancellationToken);
                 return result;
             }
 
@@ -334,27 +332,10 @@ public sealed class WebAppHealthMonitor
             };
         }
 
-        var availability = _frameworkInspector.Inspect();
-        if (!availability.HasCompleteDotNet10Framework)
-        {
-            await _repository.RecordWebAppHealthActionAsync(
-                hostId,
-                resolvedHealthKey,
-                RecycleRefusedNoCompleteFrameworkMessage,
-                cancellationToken);
-            _logger.LogWarning(
-                "Refused to recycle web app application pool because {Message}. HealthKey={HealthKey}, AppPoolName={AppPoolName}",
-                RecycleRefusedNoCompleteFrameworkMessage,
-                resolvedHealthKey,
-                resolvedAppPoolName);
-            return new RecycleWebAppAppPoolJobResult
-            {
-                HealthKey = resolvedHealthKey,
-                AppPoolName = resolvedAppPoolName,
-                Message = RecycleRefusedNoCompleteFrameworkMessage
-            };
-        }
-
+        // An operator-initiated recycle behaves exactly as before the
+        // runtime-integrity work: it never consults the shared-framework
+        // inventory. Only the automatic runtime-integrity recovery above
+        // applies the complete-.NET-10 precondition.
         var message = _appPoolRecycler.Recycle(resolvedAppPoolName);
 
         await _repository.RecordWebAppHealthActionAsync(

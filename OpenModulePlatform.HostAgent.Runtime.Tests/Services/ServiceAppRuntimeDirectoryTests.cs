@@ -93,8 +93,12 @@ public sealed class ServiceAppRuntimeDirectoryTests : IDisposable
     }
 
     [Fact]
-    public async Task ManagedServiceWithIncompleteRuntimeDirectory_IsRestartedAndReportsReason()
+    public async Task ManagedServiceWithIncompleteRuntimeDirectory_IsReportedButNotRestarted()
     {
+        // An incomplete runtime directory must not trigger the automatic
+        // service restart (that path stays specific to a missing runtime
+        // directory). It is reported through the log event and a diagnostic
+        // warning instead; the runtime health row carries the Unhealthy state.
         const int processId = 4243;
         const string runtimeDirectory = @"C:\Program Files\dotnet\shared\Microsoft.NETCore.App\10.0.1";
         const string reason = "Microsoft.NETCore.App directory 'C:\\Program Files\\dotnet\\shared\\Microsoft.NETCore.App\\10.0.1' is incomplete: 1 of 2 runtime files are missing (first: System.IO.dll).";
@@ -111,16 +115,24 @@ public sealed class ServiceAppRuntimeDirectoryTests : IDisposable
 
         await service.DeployDesiredServiceAppsAsync(deployment.HostKey, CancellationToken.None);
 
-        Assert.Single(control.StopAttempts, deployment.DeployedRuntimeName!);
-        Assert.Single(control.StartAttempts, deployment.DeployedRuntimeName!);
+        Assert.Equal(processId, Assert.Single(probe.ProcessIds));
+        Assert.Empty(control.StopAttempts);
+        Assert.Empty(control.StartAttempts);
         Assert.True(control.IsServiceRunning(deployment.DeployedRuntimeName!));
         var warning = Assert.Single(logger.Entries, entry =>
             entry.Level == LogLevel.Warning
-            && entry.Message.Contains("incomplete .NET runtime directory", StringComparison.OrdinalIgnoreCase));
+            && entry.Message.Contains("incomplete .NET runtime directory", StringComparison.OrdinalIgnoreCase)
+            && entry.Message.Contains("will not restart", StringComparison.OrdinalIgnoreCase));
+        Assert.Null(warning.Exception);
         Assert.Contains(reason, warning.Message, StringComparison.Ordinal);
+        var published = Assert.Single(repository.PublishedServiceAppResults);
         Assert.Contains(
             "incomplete .NET runtime directory",
-            repository.PublishedServiceAppResults[0].Result.DiagnosticWarningMessage,
+            published.Result.DiagnosticWarningMessage,
+            StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(
+            "not attempted",
+            published.Result.DiagnosticWarningMessage,
             StringComparison.OrdinalIgnoreCase);
     }
 

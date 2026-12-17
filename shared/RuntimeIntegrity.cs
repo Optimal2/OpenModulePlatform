@@ -97,9 +97,11 @@ public sealed class RuntimeIntegrityCheck
     }
 
     /// <summary>
-    /// Returns the cached result when the cached input matches
-    /// <paramref name="input"/> and the cache is still fresh; otherwise re-scans
-    /// and caches the new result.
+    /// Returns the cached result when the cached input equals
+    /// <paramref name="input"/> by value (the input is a record, so two
+    /// separately constructed inputs with the same directories share the
+    /// cache) and the cache is still fresh; otherwise re-scans and caches
+    /// the new result.
     /// </summary>
     public RuntimeIntegrityCheckResult Check(RuntimeIntegrityCheckInput input)
     {
@@ -109,7 +111,7 @@ public sealed class RuntimeIntegrityCheck
         {
             if (_hasCachedResult
                 && now - _cachedAt < _cacheDuration
-                && ReferenceEquals(_cachedInput, input))
+                && Equals(_cachedInput, input))
             {
                 return _cachedResult!;
             }

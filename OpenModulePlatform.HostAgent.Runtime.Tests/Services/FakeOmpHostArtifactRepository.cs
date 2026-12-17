@@ -374,6 +374,34 @@ public sealed class FakeOmpHostArtifactRepository : IOmpHostArtifactRepository
         return Task.FromResult(probe);
     }
 
+    public List<(Guid HostId, string HealthKey)> DeletedStaleRuntimeHealthKeys { get; } = [];
+
+    public Task<int> DeleteStaleRuntimeHealthStatesAsync(
+        Guid hostId,
+        IReadOnlyCollection<string> observedHealthKeys,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var observed = new HashSet<string>(observedHealthKeys, StringComparer.OrdinalIgnoreCase);
+        var removed = 0;
+        for (var i = UpsertedWebAppHealthStates.Count - 1; i >= 0; i--)
+        {
+            var entry = UpsertedWebAppHealthStates[i];
+            if (!entry.HostId.Equals(hostId)
+                || !entry.Probe.HealthKey.StartsWith("runtime:", StringComparison.OrdinalIgnoreCase)
+                || observed.Contains(entry.Probe.HealthKey))
+            {
+                continue;
+            }
+
+            UpsertedWebAppHealthStates.RemoveAt(i);
+            DeletedStaleRuntimeHealthKeys.Add((entry.HostId, entry.Probe.HealthKey));
+            removed++;
+        }
+
+        return Task.FromResult(removed);
+    }
+
     public Task RecordWebAppHealthActionAsync(
         Guid hostId,
         string healthKey,

@@ -1,4 +1,5 @@
 using System.Data;
+using System.Globalization;
 using Microsoft.Data.SqlClient;
 using OpenModulePlatform.HostAgent.Runtime.Models;
 
@@ -120,6 +121,45 @@ WHERE HostId = @HostId
         }
 
         return probe;
+    }
+
+    public async Task<int> DeleteStaleRuntimeHealthStatesAsync(
+        Guid hostId,
+        IReadOnlyCollection<string> observedHealthKeys,
+        CancellationToken ct)
+    {
+        // Keys travel as one unit-separator-joined value through the existing
+        // STRING_SPLIT pattern (a service or worker name may itself contain a
+        // comma). Only this host's runtime:* rows are candidates; every other
+        // health key, including the Portal health row, is left alone.
+        const string sql = @"
+IF OBJECT_ID(N'omp.WebAppHealthStates', N'U') IS NULL
+BEGIN
+    SELECT CAST(0 AS int);
+    RETURN;
+END;
+
+DELETE s
+FROM omp.WebAppHealthStates s
+WHERE s.HostId = @HostId
+  AND s.HealthKey LIKE N'runtime:%'
+  AND NOT EXISTS
+  (
+      SELECT 1
+      FROM STRING_SPLIT(@HealthKeys, NCHAR(31))
+      WHERE value = s.HealthKey
+  );
+
+SELECT CAST(@@ROWCOUNT AS int);";
+
+        await using var conn = _db.Create();
+        await conn.OpenAsync(ct);
+        await using var cmd = new SqlCommand(sql, conn);
+        Add(cmd, "@HostId", SqlDbType.UniqueIdentifier, hostId);
+        Add(cmd, "@HealthKeys", SqlDbType.NVarChar, -1,
+            string.Join('\x1f', observedHealthKeys.Select(key => Truncate(key, 200))));
+        var removed = await cmd.ExecuteScalarAsync(ct);
+        return Convert.ToInt32(removed, CultureInfo.InvariantCulture);
     }
 
     public async Task RecordWebAppHealthActionAsync(

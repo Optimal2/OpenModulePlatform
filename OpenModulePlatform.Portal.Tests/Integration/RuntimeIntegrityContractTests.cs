@@ -26,7 +26,7 @@ public sealed class RuntimeIntegrityContractTests : IDisposable
     public async Task CompleteLoadedFrameworks_ReadinessReturns200()
     {
         var input = CreateCompleteFrameworkPair();
-        var host = await StartReadinessAppAsync(input);
+        var host = await StartReadinessAppAsync(new StaticFrameworkProbe(input));
         await using var app = host.App;
         using var client = host.Client;
 
@@ -48,7 +48,7 @@ public sealed class RuntimeIntegrityContractTests : IDisposable
             ? input.NetCoreAppDirectory!
             : input.AspNetCoreAppDirectory!;
         Directory.Delete(directory, recursive: true);
-        var host = await StartReadinessAppAsync(input);
+        var host = await StartReadinessAppAsync(new StaticFrameworkProbe(input));
         await using var app = host.App;
         using var client = host.Client;
 
@@ -60,7 +60,7 @@ public sealed class RuntimeIntegrityContractTests : IDisposable
     {
         var input = CreateCompleteFrameworkPair();
         File.Delete(Path.Combine(input.NetCoreAppDirectory!, "System.Runtime.dll"));
-        var host = await StartReadinessAppAsync(input);
+        var host = await StartReadinessAppAsync(new StaticFrameworkProbe(input));
         await using var app = host.App;
         using var client = host.Client;
 
@@ -79,7 +79,7 @@ public sealed class RuntimeIntegrityContractTests : IDisposable
         File.Delete(Path.Combine(
             input.AspNetCoreAppDirectory!,
             RuntimeIntegrityScanner.AspNetCoreDepsFileName));
-        var host = await StartReadinessAppAsync(input);
+        var host = await StartReadinessAppAsync(new StaticFrameworkProbe(input));
         await using var app = host.App;
         using var client = host.Client;
 
@@ -118,13 +118,39 @@ public sealed class RuntimeIntegrityContractTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task LivenessAnswersHealthyWithoutRunningIntegrityCheck()
+    {
+        // The loaded framework directory is missing, so readiness must be
+        // unhealthy. Liveness still answers 200 with a constant healthy body
+        // without running the integrity check at all: the probe counts its
+        // resolutions and must see none from the liveness request.
+        var input = CreateCompleteFrameworkPair();
+        Directory.Delete(input.NetCoreAppDirectory!, recursive: true);
+        var probe = new StaticFrameworkProbe(input);
+        var host = await StartReadinessAppAsync(probe);
+        await using var app = host.App;
+        using var client = host.Client;
+
+        using var live = await client.GetAsync("/health/live");
+        var livePayload = await live.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(HttpStatusCode.OK, live.StatusCode);
+        Assert.True(livePayload.GetProperty("isHealthy").GetBoolean());
+        Assert.Equal(0, probe.Calls);
+
+        using var ready = await client.GetAsync("/health/ready");
+        var readyPayload = await ready.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, ready.StatusCode);
+        Assert.False(readyPayload.GetProperty("isHealthy").GetBoolean());
+    }
+
     private async Task<(WebApplication App, HttpClient Client)> StartReadinessAppAsync(
-        RuntimeIntegrityCheckInput input)
+        IOmpRuntimeIntegrityProbe probe)
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
         builder.Services.AddSingleton<TimeProvider>(_clock);
-        builder.Services.AddSingleton<IOmpRuntimeIntegrityProbe>(new StaticFrameworkProbe(input));
+        builder.Services.AddSingleton(probe);
         builder.Services.AddOmpRuntimeIntegrityCheck();
 
         var app = builder.Build();
@@ -191,7 +217,13 @@ public sealed class RuntimeIntegrityContractTests : IDisposable
 
     private sealed class StaticFrameworkProbe(RuntimeIntegrityCheckInput input) : IOmpRuntimeIntegrityProbe
     {
-        public RuntimeIntegrityCheckInput Resolve() => input;
+        public int Calls { get; private set; }
+
+        public RuntimeIntegrityCheckInput Resolve()
+        {
+            Calls++;
+            return input;
+        }
     }
 
     private sealed class ContractClock(DateTimeOffset start) : TimeProvider

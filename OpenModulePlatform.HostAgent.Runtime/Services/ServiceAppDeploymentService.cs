@@ -1215,7 +1215,29 @@ public sealed class ServiceAppDeploymentService
             }
 
             runtimeProbeResult = _processRuntimeProbe.Probe(serviceProcessId.Value);
-            if (!runtimeProbeResult.IsUnhealthy)
+            if (runtimeProbeResult.Status == ServiceProcessRuntimeStatus.Incomplete)
+            {
+                // An incomplete runtime directory is reported through the
+                // runtime health row and a diagnostic warning, but it never
+                // triggers an automatic service restart: the existing
+                // reconcile restart stays specific to a missing runtime
+                // directory, and an incomplete framework remains a reported
+                // action for the operator.
+                _consecutiveStartAttemptsByServiceName.TryRemove(serviceName, out _);
+                var incompleteWarning = $"Service '{serviceName}' is running from an incomplete .NET runtime directory '{runtimeProbeResult.RuntimeDirectory ?? "<unknown>"}'; automatic restart is not attempted. Repair the shared framework and restart the service manually if needed.";
+                _logger.LogWarning(
+                    "Service app reconcile detected an incomplete .NET runtime directory and will not restart the managed service. AppInstanceId={AppInstanceId}, ServiceName={ServiceName}, ProcessId={ProcessId}, RuntimeDirectory={RuntimeDirectory}, Reason={Reason}",
+                    deployment.AppInstanceId,
+                    serviceName,
+                    serviceProcessId,
+                    runtimeProbeResult.RuntimeDirectory,
+                    runtimeProbeResult.Reason);
+                return AppDeploymentResult
+                    .Succeeded(targetPath, serviceName, applied: false)
+                    .WithDiagnosticWarning(incompleteWarning);
+            }
+
+            if (runtimeProbeResult.Status != ServiceProcessRuntimeStatus.Missing)
             {
                 // Healthy and inconclusive (Unknown) probes both leave the service alone:
                 // an inspection that could not be completed never proves a runtime fault.

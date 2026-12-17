@@ -140,6 +140,46 @@ public sealed class RuntimeIntegrityHealthMonitorTests : IDisposable
     }
 
     [Fact]
+    public async Task UnhealthyToUnknown_LogsNoLongerInspectableInsteadOfRecovered()
+    {
+        // A process that goes from Unhealthy to Unknown did not recover; it
+        // can no longer be inspected at all. The transition must be logged as
+        // "no longer inspectable", still exactly once, and never as recovered.
+        var netCore = RuntimeIntegrityTestSupport.CreateFrameworkDirectory(_root, "Microsoft.NETCore.App", "10.0.1");
+        var missingDirectory = Path.Combine(
+            _root, "shared", "Microsoft.NETCore.App", "10.0.0");
+        var serviceProbe = ServiceProcessRuntimeProbeResult.Missing(missingDirectory);
+        var targets = new FakeTargetProvider
+        {
+            Targets =
+            [
+                new RuntimeIntegrityProcessTarget(RuntimeIntegrityHealthMonitor.HostAgentKind, "OMP.HostAgent", RuntimeIntegrityHealthMonitor.SelfHealthKey, 10),
+                new RuntimeIntegrityProcessTarget(RuntimeIntegrityHealthMonitor.ServiceKind, "Service OMP.WorkerManager", "runtime:service:OMP.WorkerManager", 20)
+            ]
+        };
+        var logger = new ListLogger<RuntimeIntegrityHealthMonitor>();
+        var monitor = CreateMonitor(
+            new FakeOmpHostArtifactRepository(),
+            new FakeServiceProcessRuntimeProbe(_ => serviceProbe),
+            new FakeSelfProbe(netCore),
+            targets,
+            logger);
+
+        await monitor.RunAsync(Guid.NewGuid(), CancellationToken.None);
+        Assert.Equal(1, logger.Entries.Count(entry => entry.Level == LogLevel.Error));
+
+        serviceProbe = ServiceProcessRuntimeProbeResult.Unknown();
+        await monitor.RunAsync(Guid.NewGuid(), CancellationToken.None);
+        await monitor.RunAsync(Guid.NewGuid(), CancellationToken.None);
+
+        var information = Assert.Single(logger.Entries, entry => entry.Level == LogLevel.Information);
+        Assert.Contains("Service OMP.WorkerManager", information.Message, StringComparison.Ordinal);
+        Assert.Contains("no longer inspectable", information.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("recovered", information.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(1, logger.Entries.Count(entry => entry.Level == LogLevel.Error));
+    }
+
+    [Fact]
     public async Task InconclusiveProcessInspection_StaysUnknownAndNeverLogsUnhealthy()
     {
         var netCore = RuntimeIntegrityTestSupport.CreateFrameworkDirectory(_root, "Microsoft.NETCore.App", "10.0.1");
@@ -169,6 +209,68 @@ public sealed class RuntimeIntegrityHealthMonitorTests : IDisposable
         Assert.Equal(
             WebAppHealthStatuses.Unknown,
             repository.UpsertedWebAppHealthStates.Last().Probe.Status);
+    }
+
+    [Fact]
+    public async Task VanishedProcess_StaleRuntimeRowIsRemovedWhileOtherRowsAreKept()
+    {
+        // A runtime row whose process no longer exists must not stay Unhealthy
+        // forever: at the end of each round the monitor removes this host's
+        // runtime:* rows that no target produced, while non-runtime rows and
+        // other hosts' rows are never touched.
+        var netCore = RuntimeIntegrityTestSupport.CreateFrameworkDirectory(_root, "Microsoft.NETCore.App", "10.0.1");
+        var hostId = Guid.NewGuid();
+        var otherHostId = Guid.NewGuid();
+        var repository = new FakeOmpHostArtifactRepository();
+        repository.UpsertedWebAppHealthStates.Add((hostId, new WebAppHealthProbeResult
+        {
+            HealthKey = "runtime:service:Retired",
+            Status = WebAppHealthStatuses.Unhealthy
+        }));
+        repository.UpsertedWebAppHealthStates.Add((hostId, new WebAppHealthProbeResult
+        {
+            HealthKey = "portal",
+            Status = WebAppHealthStatuses.Healthy
+        }));
+        repository.UpsertedWebAppHealthStates.Add((otherHostId, new WebAppHealthProbeResult
+        {
+            HealthKey = "runtime:service:Retired",
+            Status = WebAppHealthStatuses.Unhealthy
+        }));
+
+        var targets = new FakeTargetProvider
+        {
+            Targets =
+            [
+                new RuntimeIntegrityProcessTarget(RuntimeIntegrityHealthMonitor.HostAgentKind, "OMP.HostAgent", RuntimeIntegrityHealthMonitor.SelfHealthKey, 10),
+                new RuntimeIntegrityProcessTarget(RuntimeIntegrityHealthMonitor.ServiceKind, "Service OMP.WorkerManager", "runtime:service:OMP.WorkerManager", 20)
+            ]
+        };
+        var monitor = CreateMonitor(
+            repository,
+            new FakeServiceProcessRuntimeProbe(_ => ServiceProcessRuntimeProbeResult.Unknown()),
+            new FakeSelfProbe(netCore),
+            targets,
+            new ListLogger<RuntimeIntegrityHealthMonitor>());
+
+        var states = await monitor.RunAsync(hostId, CancellationToken.None);
+
+        Assert.Equal(2, states.Count);
+        var deleted = Assert.Single(repository.DeletedStaleRuntimeHealthKeys);
+        Assert.Equal(hostId, deleted.HostId);
+        Assert.Equal("runtime:service:Retired", deleted.HealthKey);
+        Assert.DoesNotContain(
+            repository.UpsertedWebAppHealthStates,
+            entry => entry.HostId == hostId && entry.Probe.HealthKey == "runtime:service:Retired");
+        Assert.Contains(
+            repository.UpsertedWebAppHealthStates,
+            entry => entry.HostId == hostId && entry.Probe.HealthKey == "portal");
+        Assert.Contains(
+            repository.UpsertedWebAppHealthStates,
+            entry => entry.HostId == otherHostId && entry.Probe.HealthKey == "runtime:service:Retired");
+        Assert.Contains(
+            repository.UpsertedWebAppHealthStates,
+            entry => entry.HostId == hostId && entry.Probe.HealthKey == "runtime:service:OMP.WorkerManager");
     }
 
     [Fact]

@@ -183,6 +183,18 @@ public interface IOmpHostArtifactRepository
         WebAppHealthProbeResult probe,
         CancellationToken ct);
 
+    /// <summary>
+    /// Removes this host's <c>runtime:*</c> health rows whose health key was
+    /// not observed by the latest integrity round (for example a service or
+    /// worker process that no longer exists), so a vanished process does not
+    /// stay Unhealthy forever. Rows with any other health key are never
+    /// touched. Returns the number of removed rows.
+    /// </summary>
+    Task<int> DeleteStaleRuntimeHealthStatesAsync(
+        Guid hostId,
+        IReadOnlyCollection<string> observedHealthKeys,
+        CancellationToken ct);
+
     Task RecordWebAppHealthActionAsync(
         Guid hostId,
         string healthKey,

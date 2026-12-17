@@ -1,4 +1,5 @@
 using OpenModulePlatform.Shared.RuntimeIntegrity;
+using OpenModulePlatform.Web.Shared.Runtime;
 
 namespace OpenModulePlatform.Portal.Tests.Services;
 
@@ -269,19 +270,59 @@ public sealed class RuntimeIntegrityCheckTests : IDisposable
     }
 
     [Fact]
-    public void Cache_busts_when_the_input_reference_changes()
+    public void Cache_hits_for_equal_valued_inputs_within_the_window()
     {
         var netCore = CreateFrameworkDirectory("netcore", NetCoreFileNames, RuntimeIntegrityScanner.NetCoreDepsFileName);
         var aspNetCore = CreateFrameworkDirectory("aspnetcore", AspNetCoreFileNames, RuntimeIntegrityScanner.AspNetCoreDepsFileName);
+        var check = new RuntimeIntegrityCheck(_clock, TimeSpan.FromSeconds(30));
+
+        var first = check.Check(new RuntimeIntegrityCheckInput(netCore, aspNetCore));
+        Assert.True(first.IsHealthy);
+
+        // A different input object with equal values must hit the cache while
+        // it is fresh: the directories are deleted in between, so a re-scan
+        // would report unhealthy.
+        Directory.Delete(netCore, recursive: true);
+        _clock.Advance(TimeSpan.FromSeconds(10));
+        var cached = check.Check(new RuntimeIntegrityCheckInput(netCore, aspNetCore));
+        Assert.True(cached.IsHealthy);
+        Assert.Same(first, cached);
+    }
+
+    [Fact]
+    public void Cache_busts_when_the_input_directories_differ()
+    {
+        var netCore = CreateFrameworkDirectory("netcore", NetCoreFileNames, RuntimeIntegrityScanner.NetCoreDepsFileName);
+        var aspNetCore = CreateFrameworkDirectory("aspnetcore", AspNetCoreFileNames, RuntimeIntegrityScanner.AspNetCoreDepsFileName);
+        var missing = Path.Combine(_root, "does-not-exist");
         var check = new RuntimeIntegrityCheck(_clock, TimeSpan.FromMinutes(5));
 
         var first = check.Check(new RuntimeIntegrityCheckInput(netCore, aspNetCore));
         Assert.True(first.IsHealthy);
 
-        // Different input reference => re-scan even within the cache window.
-        var second = check.Check(new RuntimeIntegrityCheckInput(netCore, aspNetCore));
-        Assert.True(second.IsHealthy);
+        // A different directory value busts the cache even within the window:
+        // the new input is scanned immediately and reports unhealthy.
+        var second = check.Check(new RuntimeIntegrityCheckInput(netCore, missing));
+        Assert.False(second.IsHealthy);
         Assert.NotSame(first, second);
+        Assert.Contains(missing, second.Reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Cache_expires_for_equal_valued_inputs_after_the_window()
+    {
+        var netCore = CreateFrameworkDirectory("netcore", NetCoreFileNames, RuntimeIntegrityScanner.NetCoreDepsFileName);
+        var aspNetCore = CreateFrameworkDirectory("aspnetcore", AspNetCoreFileNames, RuntimeIntegrityScanner.AspNetCoreDepsFileName);
+        var check = new RuntimeIntegrityCheck(_clock, TimeSpan.FromSeconds(30));
+
+        var first = check.Check(new RuntimeIntegrityCheckInput(netCore, aspNetCore));
+        Assert.True(first.IsHealthy);
+
+        Directory.Delete(netCore, recursive: true);
+        _clock.Advance(TimeSpan.FromSeconds(31));
+        var fresh = check.Check(new RuntimeIntegrityCheckInput(netCore, aspNetCore));
+        Assert.False(fresh.IsHealthy);
+        Assert.NotSame(first, fresh);
     }
 
     [Fact]
@@ -367,6 +408,29 @@ public sealed class RuntimeIntegrityCheckTests : IDisposable
         Assert.Empty(loadedByScan);
     }
 
+    [Fact]
+    public void Checker_scans_once_for_equal_valued_inputs_within_the_window()
+    {
+        // The production probe builds a new input instance on every call.
+        // Two checker calls within the 30-second window must share one scan:
+        // the framework directory is deleted in between, so a second scan
+        // would report unhealthy.
+        var netCore = CreateFrameworkDirectory("netcore", NetCoreFileNames, RuntimeIntegrityScanner.NetCoreDepsFileName);
+        var aspNetCore = CreateFrameworkDirectory("aspnetcore", AspNetCoreFileNames, RuntimeIntegrityScanner.AspNetCoreDepsFileName);
+        var probe = new CountingProbe(netCore, aspNetCore);
+        var checker = new OmpRuntimeIntegrityChecker(probe, _clock);
+
+        var first = checker.Check();
+        Assert.True(first.IsHealthy);
+
+        Directory.Delete(netCore, recursive: true);
+        _clock.Advance(TimeSpan.FromSeconds(10));
+        var second = checker.Check();
+
+        Assert.Equal(2, probe.Calls);
+        Assert.True(second.IsHealthy);
+    }
+
     private static string? ResolveAspNetCoreDirectory()
     {
         var httpContextAssembly = AppDomain.CurrentDomain.GetAssemblies()
@@ -441,6 +505,17 @@ public sealed class RuntimeIntegrityCheckTests : IDisposable
         "Microsoft.AspNetCore.Routing.dll",
         "aspnetcorev2_inprocess.dll"
     };
+
+    private sealed class CountingProbe(string netCore, string? aspNetCore) : IOmpRuntimeIntegrityProbe
+    {
+        public int Calls { get; private set; }
+
+        public RuntimeIntegrityCheckInput Resolve()
+        {
+            Calls++;
+            return new RuntimeIntegrityCheckInput(netCore, aspNetCore);
+        }
+    }
 
     private sealed class FakeClock : TimeProvider
     {
