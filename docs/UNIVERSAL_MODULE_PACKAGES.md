@@ -487,6 +487,44 @@ The result should report imported, skipped, and failed item counts. Failed items
 belong to the package item, not to the whole package, unless the zip or manifest
 itself is unreadable.
 
+## Retired artifacts
+
+A retired artifact is an artifact in the object archive whose module key, app
+key, package type, and target name match no entry in that module's definition
+shipped in the same package: the definition has since dropped that app or
+target slot, but the built artifact file is still present in the archive.
+
+The global package build leaves every such artifact out of the package and
+logs one log line per left-out artifact naming the file and its identity. The
+object archive itself is never modified: no files are deleted from
+`data/global`, the available library, or any source folder.
+
+The rule is narrow:
+
+- The definition that goes into the same package decides. An artifact is left
+  out only when that definition is present and readable and has no matching
+  entry.
+- A missing or unreadable definition keeps the artifact: present behaviour is
+  unchanged.
+- An artifact whose version is outside the range the definition allows is a
+  different fault and is NOT covered by this rule. It keeps its present
+  behaviour and still fails import with its present message.
+
+Writer coverage:
+
+- Covered: the installer global package build
+  (`RefreshAndStageGlobalPackageCoreAsync`, the single implementation behind
+  the installer GUI button, the CLI verb, and scripted builds).
+- Not yet covered: the installer GUI "Create universal package" for
+  operator-selected items, Portal export (`ExportUniversalPackageAsync` and
+  the single-module `ExportModulePackageAsync`), the repository exporter
+  (`scripts/omp/export-universal-package.ps1`), the object-root exporter
+  (`scripts/omp/export-universal-object-root.ps1`), and the standalone browser
+  builder (`tools/universal-package-builder/index.html`). These still pack
+  whatever archive, database, or user-selected files they are given without a
+  definition-entry check. HostAgent and the Installation/Installer projects
+  only import packages and do not write them, so the rule does not apply there.
+
 ## Common developer workflow
 
 1. Build the repository universal package:
