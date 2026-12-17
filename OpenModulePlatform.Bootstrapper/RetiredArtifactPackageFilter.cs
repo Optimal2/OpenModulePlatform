@@ -258,7 +258,7 @@ internal static partial class Program
     // (ArtifactZipImportService.TryParseFilenameMetadata, MetadataTokenPattern).
     // The filter must not judge names the host itself would reject as malformed:
     // a part with a space, an empty part, or a non-.zip file would otherwise be
-    // silently dropped as "retired", hiding its real filename fault. Such an
+    // dropped and logged as retired, hiding their real filename fault. Such an
     // artifact passes through unfiltered (kept, no left-out line). The shared
     // TryParseUniversalPackageArtifactIdentity parser is deliberately untouched:
     // its other callers keep the looser package-build behaviour.

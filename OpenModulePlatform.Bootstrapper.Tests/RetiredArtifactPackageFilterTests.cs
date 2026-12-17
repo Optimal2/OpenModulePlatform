@@ -552,7 +552,9 @@ public sealed class RetiredArtifactPackageFilterTests : IDisposable
     {
         // Valid JSON but no definitionVersion: the parse throws, so the reader
         // records the file as unreadable (ReadError set) and the artifact is
-        // kept with no left-out line.
+        // kept with no left-out line. The artifact uses a retired identity
+        // (no entry would list it), so the keep proves the definition was
+        // judged unreadable rather than read and matched.
         const string definitionJson = """
             {
               "formatVersion": 1,
@@ -574,7 +576,7 @@ public sealed class RetiredArtifactPackageFilterTests : IDisposable
         var warnings = BuildOperatorPackage(
             "selection-missing-version",
             "missing-version.zip",
-            "sample_module__sample_web__web-app__sample-web__0.1.50.zip");
+            "sample_module__sample_old__web-app__old-app__0.1.50.zip");
 
         Assert.Empty(warnings);
     }
@@ -584,7 +586,9 @@ public sealed class RetiredArtifactPackageFilterTests : IDisposable
     {
         // Valid JSON but a compatibleArtifacts entry without appKey: the entry
         // read throws, so the reader records the file as unreadable (ReadError
-        // set) and the artifact is kept with no left-out line.
+        // set) and the artifact is kept with no left-out line. The artifact
+        // uses a retired identity (no entry would list it), so the keep proves
+        // the definition was judged unreadable rather than read and matched.
         const string definitionJson = """
             {
               "formatVersion": 1,
@@ -606,7 +610,7 @@ public sealed class RetiredArtifactPackageFilterTests : IDisposable
         var warnings = BuildOperatorPackage(
             "selection-malformed-entry",
             "malformed-entry.zip",
-            "sample_module__sample_web__web-app__sample-web__0.1.50.zip");
+            "sample_module__sample_old__web-app__old-app__0.1.50.zip");
 
         Assert.Empty(warnings);
     }
@@ -711,6 +715,202 @@ public sealed class RetiredArtifactPackageFilterTests : IDisposable
             line => line.Contains("bad target", StringComparison.Ordinal)
                 || line.Contains("____", StringComparison.Ordinal)
                 || line.Contains(".nupkg", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task MissingDefinitionVersionKeepsArtifactThroughGlobalPath()
+    {
+        // Global-path twin of MissingDefinitionVersionKeepsArtifactAsUnreadable:
+        // the same unreadable definition through CollectGlobalPackageCandidatesAsync
+        // (the async reader) and then the build. The artifact uses a retired
+        // identity (no entry would list it), so the keep proves the definition
+        // was judged unreadable rather than read and matched.
+        const string definitionJson = """
+            {
+              "formatVersion": 1,
+              "moduleKey": "sample_module",
+              "compatibleArtifacts": [
+                {
+                  "appKey": "sample_web",
+                  "packageType": "web-app",
+                  "targetName": "sample-web"
+                }
+              ]
+            }
+            """;
+        const string retired = "sample_module__sample_old__web-app__old-app__0.1.50.zip";
+
+        var payloadRoot = await WriteGlobalPayloadAsync(
+            "payload-missing-version",
+            "sample_module.module-definition.json",
+            definitionJson,
+            retired);
+
+        var log = new List<string>();
+        var candidates = await Program.CollectGlobalPackageCandidatesAsync(payloadRoot, log.Add);
+
+        Assert.Contains(
+            candidates,
+            item => item.PackagePath == "artifacts/" + retired);
+        Assert.DoesNotContain(
+            log,
+            line => line.Contains("Left out", StringComparison.Ordinal));
+
+        var warnings = new List<string>();
+        var outputPath = Path.Join(_testRoot, "exports", "missing-version-global.zip");
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+        var result = Program.CreateUniversalPackageZip(
+            new Program.UniversalPackageBuildRequest(
+                "omp-universal",
+                "20990101-0000",
+                "Test package",
+                string.Empty,
+                null,
+                "No target host",
+                outputPath,
+                candidates),
+            warnings.Add);
+
+        Assert.True(File.Exists(result.PackagePath));
+        using var exported = ZipFile.OpenRead(result.PackagePath);
+        Assert.Contains(
+            exported.Entries,
+            entry => entry.FullName == "artifacts/" + retired);
+        Assert.Empty(warnings);
+    }
+
+    [Fact]
+    public async Task MalformedCompatibleArtifactsEntryKeepsArtifactThroughGlobalPath()
+    {
+        // Global-path twin of MalformedCompatibleArtifactsEntryKeepsArtifactAsUnreadable:
+        // the same unreadable definition through CollectGlobalPackageCandidatesAsync
+        // (the async reader) and then the build. The artifact uses a retired
+        // identity (no entry would list it), so the keep proves the definition
+        // was judged unreadable rather than read and matched.
+        const string definitionJson = """
+            {
+              "formatVersion": 1,
+              "moduleKey": "sample_module",
+              "definitionVersion": "0.2.0",
+              "compatibleArtifacts": [
+                {
+                  "packageType": "web-app",
+                  "targetName": "sample-web"
+                }
+              ]
+            }
+            """;
+        const string retired = "sample_module__sample_old__web-app__old-app__0.1.50.zip";
+
+        var payloadRoot = await WriteGlobalPayloadAsync(
+            "payload-malformed-entry",
+            "sample_module.module-definition.json",
+            definitionJson,
+            retired);
+
+        var log = new List<string>();
+        var candidates = await Program.CollectGlobalPackageCandidatesAsync(payloadRoot, log.Add);
+
+        Assert.Contains(
+            candidates,
+            item => item.PackagePath == "artifacts/" + retired);
+        Assert.DoesNotContain(
+            log,
+            line => line.Contains("Left out", StringComparison.Ordinal));
+
+        var warnings = new List<string>();
+        var outputPath = Path.Join(_testRoot, "exports", "malformed-entry-global.zip");
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+        var result = Program.CreateUniversalPackageZip(
+            new Program.UniversalPackageBuildRequest(
+                "omp-universal",
+                "20990101-0000",
+                "Test package",
+                string.Empty,
+                null,
+                "No target host",
+                outputPath,
+                candidates),
+            warnings.Add);
+
+        Assert.True(File.Exists(result.PackagePath));
+        using var exported = ZipFile.OpenRead(result.PackagePath);
+        Assert.Contains(
+            exported.Entries,
+            entry => entry.FullName == "artifacts/" + retired);
+        Assert.Empty(warnings);
+    }
+
+    [Fact]
+    public async Task MalformedArtifactFileNamesKeptThroughGlobalPath()
+    {
+        // Global-path twin of MalformedArtifactFileNamesAreKeptWhileWellFormedRetiredIsLeftOut:
+        // the same file-name rule through CollectGlobalPackageCandidatesAsync.
+        // The global collection only takes "*.zip" (AddUniversalPackageCandidates
+        // in Program.Gui.cs), so the non-.zip variant is not exercised here;
+        // the operator-selected test above covers it.
+        const string definitionJson = """
+            {
+              "formatVersion": 1,
+              "moduleKey": "sample_module",
+              "definitionVersion": "0.2.0",
+              "compatibleArtifacts": [
+                {
+                  "appKey": "sample_web",
+                  "packageType": "web-app",
+                  "targetName": "sample-web"
+                }
+              ]
+            }
+            """;
+        const string retired = "sample_module__sample_old__web-app__old-app__0.1.50.zip";
+        const string spaceTarget = "sample_module__sample_old__web-app__bad target__0.1.50.zip";
+        const string emptyTarget = "sample_module__sample_old__web-app____0.1.50.zip";
+
+        var payloadRoot = await WriteGlobalPayloadAsync(
+            "payload-malformed-names",
+            "sample_module.module-definition.json",
+            definitionJson,
+            retired,
+            spaceTarget,
+            emptyTarget);
+
+        // The full staging sequence shares one log, so the well-formed retired
+        // artifact is proven to be logged exactly once across collect + build.
+        var log = new List<string>();
+        var candidates = await Program.CollectGlobalPackageCandidatesAsync(payloadRoot, log.Add);
+
+        var keptPaths = candidates.Select(static item => item.PackagePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Assert.Contains("artifacts/" + spaceTarget, keptPaths);
+        Assert.Contains("artifacts/" + emptyTarget, keptPaths);
+        Assert.DoesNotContain("artifacts/" + retired, keptPaths);
+
+        var outputPath = Path.Join(_testRoot, "exports", "malformed-names-global.zip");
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+        var result = Program.CreateUniversalPackageZip(
+            new Program.UniversalPackageBuildRequest(
+                "omp-universal",
+                "20990101-0000",
+                "Test package",
+                string.Empty,
+                null,
+                "No target host",
+                outputPath,
+                candidates),
+            message => log.Add("> Warning: " + message));
+
+        Assert.True(File.Exists(result.PackagePath));
+        using var exported = ZipFile.OpenRead(result.PackagePath);
+        var entryNames = exported.Entries.Select(static entry => entry.FullName).ToArray();
+        Assert.Contains("artifacts/" + spaceTarget, entryNames);
+        Assert.Contains("artifacts/" + emptyTarget, entryNames);
+        Assert.DoesNotContain("artifacts/" + retired, entryNames);
+
+        Assert.Equal(1, log.Count(line => line.Contains(retired, StringComparison.Ordinal)));
+        Assert.DoesNotContain(
+            log,
+            line => line.Contains("bad target", StringComparison.Ordinal)
+                || line.Contains("____", StringComparison.Ordinal));
     }
 
     private static Program.RetiredArtifactFilterInput Artifact(string fileName)
