@@ -2286,7 +2286,7 @@ internal static partial class Program
                     Console.WriteLine($"> Package version: {request.PackageVersion}");
                     Console.WriteLine($"> Host profile: {request.HostDisplayName}");
                     Console.WriteLine($"> Items: {result.ItemCount}");
-                    foreach (var item in request.Items)
+                    foreach (var item in result.Items)
                     {
                         Console.WriteLine($"  {item.Kind,-18} {item.PackagePath}");
                     }
@@ -6533,7 +6533,8 @@ ORDER BY ar.ArtifactId DESC;
 
     internal sealed record UniversalPackageBuildResult(
         string PackagePath,
-        int ItemCount);
+        int ItemCount,
+        IReadOnlyList<UniversalPackageCandidate> Items);
 
     internal sealed record UniversalPackageCandidate(
         string Kind,
@@ -7291,9 +7292,20 @@ ORDER BY ar.ArtifactId DESC;
         Action<string>? reportWarning = null,
         ReleaseComponentSigning? signing = null)
     {
+        // Leave out retired artifacts first, with the same selection the global
+        // staging path applies: an artifact whose identity matches no entry in
+        // the module definition shipped in the same package is left out and
+        // reported here, so the operator-selected builder and the global build
+        // pack the same set. A global staging run reaches this builder with an
+        // already-filtered set, so this second evaluation leaves out nothing
+        // and logs nothing: no double logging, an unchanged result.
+        // Filtering only reads definition files; the output path is untouched
+        // until the runtime-configuration validation below passes.
+        var items = FilterRetiredArtifactPackages(request.Items, reportWarning);
+
         // Validate artifact payloads before touching the output path so a failed
         // export never leaves a truncated package behind.
-        foreach (var item in request.Items)
+        foreach (var item in items)
         {
             AssertUniversalPackageItemHasNoRuntimeConfiguration(item);
         }
@@ -7305,8 +7317,9 @@ ORDER BY ar.ArtifactId DESC;
         // name fails instead of winning silently (OutputFileExistsException) and
         // no reader sees a partial zip.
         var outputPath = Path.GetFullPath(request.OutputPath);
-        NoOverwriteFile.Write(outputPath, stream => WriteUniversalPackageZip(stream, request, signing), reportWarning);
-        return new UniversalPackageBuildResult(outputPath, request.Items.Count);
+        var packedRequest = request with { Items = items };
+        NoOverwriteFile.Write(outputPath, stream => WriteUniversalPackageZip(stream, packedRequest, signing), reportWarning);
+        return new UniversalPackageBuildResult(outputPath, items.Count, items);
     }
 
     private static void WriteUniversalPackageZip(

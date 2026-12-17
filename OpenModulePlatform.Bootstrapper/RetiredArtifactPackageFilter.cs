@@ -195,6 +195,66 @@ internal static partial class Program
         ArgumentNullException.ThrowIfNull(candidates);
         readDefinition ??= ReadRetiredArtifactModuleDefinitionAsync;
 
+        var inputs = CollectRetiredArtifactInputs(candidates);
+        if (inputs.Count == 0)
+        {
+            return candidates;
+        }
+
+        var definitions = new List<RetiredArtifactModuleDefinition>();
+        foreach (var candidate in OrderedModuleDefinitionCandidates(candidates))
+        {
+            definitions.Add(await readDefinition(candidate.SourcePath));
+        }
+
+        return ApplyRetiredArtifactFilterResult(
+            candidates,
+            EvaluateRetiredArtifactPackages(inputs, definitions),
+            report);
+    }
+
+    /// <summary>
+    /// Synchronous twin of <see cref="FilterRetiredArtifactPackagesAsync"/>
+    /// for the synchronous universal package builder
+    /// (<see cref="CreateUniversalPackageZip"/>): the same inputs, the same
+    /// <see cref="EvaluateRetiredArtifactPackages"/> selection, the same
+    /// <see cref="DescribeRetiredArtifactPackages"/> lines, and the same kept
+    /// order. Only the definition file reads are synchronous.
+    /// </summary>
+    internal static IReadOnlyList<UniversalPackageCandidate> FilterRetiredArtifactPackages(
+        IReadOnlyList<UniversalPackageCandidate> candidates,
+        Action<string>? report,
+        Func<string, RetiredArtifactModuleDefinition>? readDefinition = null)
+    {
+        ArgumentNullException.ThrowIfNull(candidates);
+        readDefinition ??= ReadRetiredArtifactModuleDefinition;
+
+        var inputs = CollectRetiredArtifactInputs(candidates);
+        if (inputs.Count == 0)
+        {
+            return candidates;
+        }
+
+        var definitions = new List<RetiredArtifactModuleDefinition>();
+        foreach (var candidate in OrderedModuleDefinitionCandidates(candidates))
+        {
+            definitions.Add(readDefinition(candidate.SourcePath));
+        }
+
+        return ApplyRetiredArtifactFilterResult(
+            candidates,
+            EvaluateRetiredArtifactPackages(inputs, definitions),
+            report);
+    }
+
+    /// <summary>
+    /// One filename parser for both filter entry points: an artifact
+    /// candidate is judged only when its file name carries a parseable
+    /// identity, exactly as the package build parses it.
+    /// </summary>
+    private static List<RetiredArtifactFilterInput> CollectRetiredArtifactInputs(
+        IReadOnlyList<UniversalPackageCandidate> candidates)
+    {
         var inputs = new List<RetiredArtifactFilterInput>();
         foreach (var candidate in candidates)
         {
@@ -204,20 +264,26 @@ internal static partial class Program
             }
         }
 
-        if (inputs.Count == 0)
-        {
-            return candidates;
-        }
+        return inputs;
+    }
 
-        var definitions = new List<RetiredArtifactModuleDefinition>();
-        foreach (var candidate in candidates
-                     .Where(static item => item.Kind.Equals("module-definition", StringComparison.OrdinalIgnoreCase))
-                     .OrderBy(static item => item.PackagePath, StringComparer.OrdinalIgnoreCase))
-        {
-            definitions.Add(await readDefinition(candidate.SourcePath));
-        }
+    private static IEnumerable<UniversalPackageCandidate> OrderedModuleDefinitionCandidates(
+        IReadOnlyList<UniversalPackageCandidate> candidates)
+        => candidates
+            .Where(static item => item.Kind.Equals("module-definition", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(static item => item.PackagePath, StringComparer.OrdinalIgnoreCase);
 
-        var result = EvaluateRetiredArtifactPackages(inputs, definitions);
+    /// <summary>
+    /// One reporting and removal step for both filter entry points: every
+    /// left-out artifact is reported through
+    /// <see cref="DescribeRetiredArtifactPackages"/>, and only those package
+    /// paths are removed, in the candidates' original order.
+    /// </summary>
+    private static IReadOnlyList<UniversalPackageCandidate> ApplyRetiredArtifactFilterResult(
+        IReadOnlyList<UniversalPackageCandidate> candidates,
+        RetiredArtifactPackageFilterResult result,
+        Action<string>? report)
+    {
         foreach (var line in DescribeRetiredArtifactPackages(result))
         {
             report?.Invoke(line);
@@ -248,13 +314,8 @@ internal static partial class Program
         var fileName = Path.GetFileName(sourcePath);
         try
         {
-            var document = await ReadModuleDefinitionAsync(sourcePath);
-            return new RetiredArtifactModuleDefinition(
-                document.ModuleKey,
-                document.DefinitionVersion,
-                document.CompatibleArtifacts,
-                fileName,
-                ReadError: null);
+            var jsonText = await File.ReadAllTextAsync(sourcePath, System.Text.Encoding.UTF8);
+            return ParseRetiredArtifactModuleDefinition(sourcePath, fileName, jsonText);
         }
         catch (Exception ex) when (ex is IOException
             or UnauthorizedAccessException
@@ -270,6 +331,68 @@ internal static partial class Program
                 fileName,
                 ex.Message);
         }
+    }
+
+    /// <summary>
+    /// Synchronous twin of <see cref="ReadRetiredArtifactModuleDefinitionAsync"/>
+    /// for the synchronous universal package builder: the same parse and the
+    /// same keep-on-unreadable rule. Only the file read is synchronous.
+    /// </summary>
+    internal static RetiredArtifactModuleDefinition ReadRetiredArtifactModuleDefinition(
+        string sourcePath)
+    {
+        var fileName = Path.GetFileName(sourcePath);
+        try
+        {
+            return ParseRetiredArtifactModuleDefinition(
+                sourcePath,
+                fileName,
+                File.ReadAllText(sourcePath, System.Text.Encoding.UTF8));
+        }
+        catch (Exception ex) when (ex is IOException
+            or UnauthorizedAccessException
+            or JsonException
+            or InvalidOperationException
+            or ArgumentException
+            or NotSupportedException)
+        {
+            return new RetiredArtifactModuleDefinition(
+                TryReadModuleKeyLeniently(sourcePath),
+                DefinitionVersion: string.Empty,
+                CompatibleArtifacts: [],
+                fileName,
+                ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// The one module-definition parse both readers share: the same required
+    /// fields and the same <see cref="ReadCompatibleArtifacts"/> entries as
+    /// the module import, minus the normalized JSON and hash the filter never
+    /// needs.
+    /// </summary>
+    private static RetiredArtifactModuleDefinition ParseRetiredArtifactModuleDefinition(
+        string sourcePath,
+        string fileName,
+        string jsonText)
+    {
+        var root = JsonNode.Parse(jsonText)
+            ?? throw new InvalidOperationException($"Module definition file '{sourcePath}' is empty.");
+
+        var moduleKey = GetJsonStringProperty(root, "moduleKey");
+        var definitionVersion = GetJsonStringProperty(root, "definitionVersion");
+        if (string.IsNullOrWhiteSpace(moduleKey) || string.IsNullOrWhiteSpace(definitionVersion))
+        {
+            throw new InvalidOperationException(
+                $"Module definition file '{sourcePath}' must contain moduleKey and definitionVersion.");
+        }
+
+        return new RetiredArtifactModuleDefinition(
+            moduleKey,
+            definitionVersion,
+            ReadCompatibleArtifacts(root),
+            fileName,
+            ReadError: null);
     }
 
     private static string? TryReadModuleKeyLeniently(string sourcePath)

@@ -514,9 +514,13 @@ Writer coverage:
 
 - Covered: the installer global package build
   (`RefreshAndStageGlobalPackageCoreAsync`, the single implementation behind
-  the installer GUI button, the CLI verb, and scripted builds).
-- Not yet covered: the installer GUI "Create universal package" for
-  operator-selected items, Portal export (`ExportUniversalPackageAsync` and
+  the installer GUI button, the CLI verb, and scripted builds), and the
+  installer GUI "Create universal package" for operator-selected items. Both
+  reach the same filter inside `CreateUniversalPackageZip`, so both leave out
+  retired artifacts and log them through their own report channel (the global
+  build logs `Left out retired artifact ...`, the operator-selected builder
+  logs the same line as a warning).
+- Not yet covered: Portal export (`ExportUniversalPackageAsync` and
   the single-module `ExportModulePackageAsync`), the repository exporter
   (`scripts/omp/export-universal-package.ps1`), the object-root exporter
   (`scripts/omp/export-universal-object-root.ps1`), and the standalone browser

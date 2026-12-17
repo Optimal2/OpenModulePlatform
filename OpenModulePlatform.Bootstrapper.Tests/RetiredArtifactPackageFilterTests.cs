@@ -284,6 +284,224 @@ public sealed class RetiredArtifactPackageFilterTests : IDisposable
         Assert.DoesNotContain("artifacts/" + retiredTarget, entryNames);
     }
 
+    [Fact]
+    public void OperatorSelectedPackageLeavesOutRetiredArtifactAndLogsIt()
+    {
+        var selectionRoot = Path.Join(_testRoot, "selection");
+        var definitionsRoot = Path.Join(selectionRoot, "module-definitions");
+        var artifactsRoot = Path.Join(selectionRoot, "artifacts");
+        Directory.CreateDirectory(definitionsRoot);
+        Directory.CreateDirectory(artifactsRoot);
+
+        const string definitionFile = "sample_module.module-definition.json";
+        var definitionPath = Path.Join(definitionsRoot, definitionFile);
+        File.WriteAllText(
+            definitionPath,
+            """
+            {
+              "formatVersion": 1,
+              "moduleKey": "sample_module",
+              "definitionVersion": "0.2.0",
+              "compatibleArtifacts": [
+                {
+                  "appKey": "sample_web",
+                  "packageType": "web-app",
+                  "targetName": "sample-web",
+                  "minVersion": "0.1.0",
+                  "maxVersion": "0.9.9"
+                },
+                {
+                  "appKey": "sample_svc",
+                  "packageType": "service-app",
+                  "targetName": "sample-svc",
+                  "minVersion": "2.0.0"
+                }
+              ]
+            }
+            """,
+            Encoding.UTF8);
+
+        const string normalWeb = "sample_module__sample_web__web-app__sample-web__0.1.50.zip";
+        const string normalSvcOutOfRange = "sample_module__sample_svc__service-app__sample-svc__0.1.50.zip";
+        const string retiredApp = "sample_module__sample_old__web-app__old-app__0.1.50.zip";
+        CreateArtifactZip(Path.Join(artifactsRoot, normalWeb));
+        CreateArtifactZip(Path.Join(artifactsRoot, normalSvcOutOfRange));
+        CreateArtifactZip(Path.Join(artifactsRoot, retiredApp));
+
+        var items = new List<Program.UniversalPackageCandidate>
+        {
+            new(
+                "module-definition",
+                definitionPath,
+                "module-definitions/" + definitionFile,
+                "0.2.0"),
+            new(
+                "artifact-package",
+                Path.Join(artifactsRoot, normalWeb),
+                "artifacts/" + normalWeb,
+                "0.1.50"),
+            new(
+                "artifact-package",
+                Path.Join(artifactsRoot, normalSvcOutOfRange),
+                "artifacts/" + normalSvcOutOfRange,
+                "0.1.50"),
+            new(
+                "artifact-package",
+                Path.Join(artifactsRoot, retiredApp),
+                "artifacts/" + retiredApp,
+                "0.1.50")
+        };
+
+        var warnings = new List<string>();
+        var outputPath = Path.Join(_testRoot, "exports", "operator-selected.zip");
+        var result = Program.CreateUniversalPackageZip(
+            new Program.UniversalPackageBuildRequest(
+                "sample-operator",
+                "20990101-0000",
+                "Test package",
+                string.Empty,
+                null,
+                "No target host",
+                outputPath,
+                items),
+            warnings.Add);
+
+        // The retired artifact is left out; everything else is packed, with
+        // the same count the package manifest carries.
+        Assert.Equal(3, result.ItemCount);
+        Assert.Equal(3, result.Items.Count);
+        Assert.DoesNotContain(result.Items, item => item.PackagePath.Contains(retiredApp, StringComparison.Ordinal));
+        Assert.True(File.Exists(result.PackagePath));
+        using var exported = ZipFile.OpenRead(result.PackagePath);
+        var entryNames = exported.Entries.Select(static entry => entry.FullName).ToArray();
+        Assert.Contains("module-definitions/" + definitionFile, entryNames);
+        Assert.Contains("artifacts/" + normalWeb, entryNames);
+        // Identity matches, version range is ignored: the version fault keeps
+        // its present behaviour and stays in the package.
+        Assert.Contains("artifacts/" + normalSvcOutOfRange, entryNames);
+        Assert.DoesNotContain("artifacts/" + retiredApp, entryNames);
+
+        // The same line format WP1 logs, through the builder warning channel.
+        Assert.Equal(2, warnings.Count);
+        Assert.Contains(retiredApp, warnings[0], StringComparison.Ordinal);
+        Assert.Contains("sample_module", warnings[0], StringComparison.Ordinal);
+        Assert.Contains("sample_old", warnings[0], StringComparison.Ordinal);
+        Assert.Contains("web-app", warnings[0], StringComparison.Ordinal);
+        Assert.Contains("old-app", warnings[0], StringComparison.Ordinal);
+        Assert.Contains("0.2.0", warnings[0], StringComparison.Ordinal);
+        Assert.Contains("Left out 1 retired artifact package(s)", warnings[1], StringComparison.Ordinal);
+
+        // The source selection is never modified: no files are deleted.
+        Assert.True(File.Exists(definitionPath));
+        Assert.True(File.Exists(Path.Join(artifactsRoot, normalWeb)));
+        Assert.True(File.Exists(Path.Join(artifactsRoot, normalSvcOutOfRange)));
+        Assert.True(File.Exists(Path.Join(artifactsRoot, retiredApp)));
+    }
+
+    [Fact]
+    public void OperatorSelectedPackageKeepsArtifactWhenDefinitionIsMissing()
+    {
+        var selectionRoot = Path.Join(_testRoot, "selection-nodef");
+        Directory.CreateDirectory(selectionRoot);
+
+        const string orphan = "sample_module__sample_web__web-app__sample-web__0.1.50.zip";
+        CreateArtifactZip(Path.Join(selectionRoot, orphan));
+
+        var warnings = new List<string>();
+        var outputPath = Path.Join(_testRoot, "exports", "operator-selected-nodef.zip");
+        var result = Program.CreateUniversalPackageZip(
+            new Program.UniversalPackageBuildRequest(
+                "sample-operator",
+                "20990101-0000",
+                "Test package",
+                string.Empty,
+                null,
+                "No target host",
+                outputPath,
+                [
+                    new Program.UniversalPackageCandidate(
+                        "artifact-package",
+                        Path.Join(selectionRoot, orphan),
+                        "artifacts/" + orphan,
+                        "0.1.50")
+                ]),
+            warnings.Add);
+
+        Assert.True(File.Exists(result.PackagePath));
+        using var exported = ZipFile.OpenRead(result.PackagePath);
+        Assert.Contains(
+            exported.Entries,
+            entry => entry.FullName == "artifacts/" + orphan);
+        Assert.Empty(warnings);
+    }
+
+    [Fact]
+    public async Task GlobalStagingRunLogsLeftOutArtifactExactlyOnce()
+    {
+        var payloadRoot = Path.Join(_testRoot, "payload-staging");
+        var definitionsRoot = Path.Join(payloadRoot, "data", "global", "module-definitions");
+        var artifactsRoot = Path.Join(payloadRoot, "data", "global", "artifacts");
+        Directory.CreateDirectory(definitionsRoot);
+        Directory.CreateDirectory(artifactsRoot);
+
+        await File.WriteAllTextAsync(
+            Path.Join(definitionsRoot, "sample_module.module-definition.json"),
+            """
+            {
+              "formatVersion": 1,
+              "moduleKey": "sample_module",
+              "definitionVersion": "0.2.0",
+              "compatibleArtifacts": [
+                {
+                  "appKey": "sample_web",
+                  "packageType": "web-app",
+                  "targetName": "sample-web",
+                  "minVersion": "0.1.0",
+                  "maxVersion": "0.9.9"
+                }
+              ]
+            }
+            """,
+            Encoding.UTF8);
+
+        const string normalWeb = "sample_module__sample_web__web-app__sample-web__0.1.50.zip";
+        const string retiredApp = "sample_module__sample_old__web-app__old-app__0.1.50.zip";
+        CreateArtifactZip(Path.Join(artifactsRoot, normalWeb));
+        CreateArtifactZip(Path.Join(artifactsRoot, retiredApp));
+
+        // The global staging sequence: collect (already filtered, one log
+        // line) then build through the operator-selected builder, which
+        // re-evaluates the already-filtered set and must log nothing more.
+        var log = new List<string>();
+        var candidates = await Program.CollectGlobalPackageCandidatesAsync(
+            payloadRoot,
+            message => log.Add("> " + message));
+
+        var outputPath = Path.Join(_testRoot, "exports", "staging.zip");
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+        var result = Program.CreateUniversalPackageZip(
+            new Program.UniversalPackageBuildRequest(
+                "omp-universal",
+                "20990101-0000",
+                "Test package",
+                string.Empty,
+                null,
+                "No target host",
+                outputPath,
+                candidates),
+            message => log.Add("> Warning: " + message));
+
+        Assert.True(File.Exists(result.PackagePath));
+        using var exported = ZipFile.OpenRead(result.PackagePath);
+        var entryNames = exported.Entries.Select(static entry => entry.FullName).ToArray();
+        Assert.Contains("artifacts/" + normalWeb, entryNames);
+        Assert.DoesNotContain("artifacts/" + retiredApp, entryNames);
+
+        Assert.Equal(
+            1,
+            log.Count(line => line.Contains(retiredApp, StringComparison.Ordinal)));
+    }
+
     private static Program.RetiredArtifactFilterInput Artifact(string fileName)
     {
         var identity = Assert.IsType<Program.ArtifactPackageIdentity>(
