@@ -17,13 +17,13 @@ public sealed class RuntimeProcessTargetProvider : IRuntimeProcessTargetProvider
     public const string RuntimeWorkerHealthKeyPrefix = "runtime:worker:";
 
     private readonly IOptionsMonitor<HostAgentSettings> _settings;
-    private readonly OmpHostArtifactRepository _repository;
+    private readonly IOmpHostArtifactRepository _repository;
     private readonly IWindowsServiceControl _serviceControl;
     private readonly ILogger<RuntimeProcessTargetProvider> _logger;
 
     public RuntimeProcessTargetProvider(
         IOptionsMonitor<HostAgentSettings> settings,
-        OmpHostArtifactRepository repository,
+        IOmpHostArtifactRepository repository,
         IWindowsServiceControl serviceControl,
         ILogger<RuntimeProcessTargetProvider> logger)
     {
@@ -33,10 +33,11 @@ public sealed class RuntimeProcessTargetProvider : IRuntimeProcessTargetProvider
         _logger = logger;
     }
 
-    public async Task<IReadOnlyList<RuntimeIntegrityProcessTarget>> GetTargetsAsync(CancellationToken cancellationToken)
+    public async Task<RuntimeIntegrityTargetSnapshot> GetTargetsAsync(CancellationToken cancellationToken)
     {
         var settings = _settings.CurrentValue;
         var targets = new List<RuntimeIntegrityProcessTarget>();
+        var retainedHealthKeys = new List<string>();
         var seenHealthKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         targets.Add(new RuntimeIntegrityProcessTarget(
@@ -46,34 +47,47 @@ public sealed class RuntimeProcessTargetProvider : IRuntimeProcessTargetProvider
             Environment.ProcessId));
         seenHealthKeys.Add(RuntimeIntegrityHealthMonitor.SelfHealthKey);
 
-        await AddManagedServiceTargetsAsync(settings, targets, seenHealthKeys, cancellationToken);
-        AddRunningWorkerManagerServiceTargets(targets, seenHealthKeys);
-        await AddWorkerProcessTargetsAsync(targets, seenHealthKeys, cancellationToken);
+        var managedServicesComplete = await AddManagedServiceTargetsAsync(
+            settings, targets, retainedHealthKeys, seenHealthKeys, cancellationToken);
+        var workerManagerServicesComplete = AddRunningWorkerManagerServiceTargets(targets, seenHealthKeys);
+        var workerProcessesComplete = await AddWorkerProcessTargetsAsync(targets, seenHealthKeys, cancellationToken);
 
-        return targets;
+        return new RuntimeIntegrityTargetSnapshot(
+            targets,
+            retainedHealthKeys,
+            managedServicesComplete,
+            workerManagerServicesComplete,
+            workerProcessesComplete);
     }
 
-    private async Task AddManagedServiceTargetsAsync(
+    private async Task<bool> AddManagedServiceTargetsAsync(
         HostAgentSettings settings,
         List<RuntimeIntegrityProcessTarget> targets,
+        List<string> retainedHealthKeys,
         HashSet<string> seenHealthKeys,
         CancellationToken cancellationToken)
     {
         IReadOnlyList<ServiceAppDeploymentDescriptor> deployments;
+        var effectiveCap = Math.Max(1, settings.MaxArtifactsPerCycle);
         try
         {
+            // Ask for one row more than the cap: a full page proves the
+            // enumeration was truncated, in which case no service row may be
+            // cleaned up as stale.
+            var pageSize = effectiveCap == int.MaxValue ? effectiveCap : effectiveCap + 1;
             deployments = await _repository.GetDesiredServiceAppDeploymentsAsync(
                 settings.ResolveHostKey(),
-                Math.Max(1, settings.MaxArtifactsPerCycle),
+                pageSize,
                 cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogDebug(ex, "Could not enumerate managed service apps for runtime integrity checks.");
-            return;
+            return false;
         }
 
-        foreach (var deployment in deployments)
+        var complete = deployments.Count <= effectiveCap;
+        foreach (var deployment in deployments.Take(effectiveCap))
         {
             var serviceName = deployment.DeployedRuntimeName;
             if (string.IsNullOrWhiteSpace(serviceName))
@@ -87,28 +101,40 @@ public sealed class RuntimeProcessTargetProvider : IRuntimeProcessTargetProvider
                 continue;
             }
 
-            if (!TryGetRunningServiceProcessId(serviceName, out var processId))
+            switch (ResolveServiceTarget(serviceName))
             {
-                continue;
+                case (ServiceTargetResolution.Running, var processId):
+                    targets.Add(new RuntimeIntegrityProcessTarget(
+                        RuntimeIntegrityHealthMonitor.ServiceKind,
+                        $"Service {serviceName}",
+                        healthKey,
+                        processId));
+                    break;
+                case (ServiceTargetResolution.Unknown, _):
+                    // A transient service-control failure must not look like a
+                    // vanished service: keep the row, but there is no process
+                    // id to probe this round.
+                    retainedHealthKeys.Add(healthKey);
+                    break;
+                case (ServiceTargetResolution.NotRunning, _):
+                    break;
             }
-
-            targets.Add(new RuntimeIntegrityProcessTarget(
-                RuntimeIntegrityHealthMonitor.ServiceKind,
-                $"Service {serviceName}",
-                healthKey,
-                processId));
         }
+
+        return complete;
     }
 
-    private void AddRunningWorkerManagerServiceTargets(
+    private bool AddRunningWorkerManagerServiceTargets(
         List<RuntimeIntegrityProcessTarget> targets,
         HashSet<string> seenHealthKeys)
     {
         if (!OperatingSystem.IsWindows())
         {
-            return;
+            // WorkerManager services only exist on Windows; nothing to miss.
+            return true;
         }
 
+        var complete = true;
         try
         {
             using var searcher = new ManagementObjectSearcher(
@@ -146,6 +172,17 @@ public sealed class RuntimeProcessTargetProvider : IRuntimeProcessTargetProvider
                         healthKey,
                         processId));
                 }
+                catch (Exception ex) when (ex is ManagementException
+                    or UnauthorizedAccessException
+                    or System.ComponentModel.Win32Exception
+                    or InvalidOperationException
+                    or FormatException)
+                {
+                    // One unreadable service row must not discard the rest of
+                    // the enumeration; the category is incomplete instead.
+                    complete = false;
+                    _logger.LogDebug(ex, "Could not read a WorkerManager service for runtime integrity checks.");
+                }
                 finally
                 {
                     service.Dispose();
@@ -155,10 +192,13 @@ public sealed class RuntimeProcessTargetProvider : IRuntimeProcessTargetProvider
         catch (Exception ex) when (ex is ManagementException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
             _logger.LogDebug(ex, "Could not enumerate WorkerManager services for runtime integrity checks.");
+            return false;
         }
+
+        return complete;
     }
 
-    private async Task AddWorkerProcessTargetsAsync(
+    private async Task<bool> AddWorkerProcessTargetsAsync(
         List<RuntimeIntegrityProcessTarget> targets,
         HashSet<string> seenHealthKeys,
         CancellationToken cancellationToken)
@@ -171,7 +211,7 @@ public sealed class RuntimeProcessTargetProvider : IRuntimeProcessTargetProvider
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogDebug(ex, "Could not enumerate worker processes for runtime integrity checks.");
-            return;
+            return false;
         }
 
         foreach (var (workerInstanceKey, processId) in workers)
@@ -193,32 +233,54 @@ public sealed class RuntimeProcessTargetProvider : IRuntimeProcessTargetProvider
                 healthKey,
                 processId));
         }
+
+        return true;
     }
 
-    private bool TryGetRunningServiceProcessId(string serviceName, out int processId)
+    private enum ServiceTargetResolution
     {
-        processId = 0;
+        NotRunning,
+        Running,
+        Unknown
+    }
+
+    private (ServiceTargetResolution Resolution, int ProcessId) ResolveServiceTarget(string serviceName)
+    {
+        bool running;
         try
         {
-            if (!_serviceControl.IsServiceRunning(serviceName))
-            {
-                return false;
-            }
+            running = _serviceControl.IsServiceRunning(serviceName);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            _logger.LogDebug(ex, "Could not read state of managed service {ServiceName}.", serviceName);
+            return (ServiceTargetResolution.Unknown, 0);
+        }
 
-            var pid = _serviceControl.GetServiceProcessId(serviceName);
-            if (pid is not int value || value <= 0)
-            {
-                return false;
-            }
+        if (!running)
+        {
+            return (ServiceTargetResolution.NotRunning, 0);
+        }
 
-            processId = value;
-            return true;
+        int? pid;
+        try
+        {
+            pid = _serviceControl.GetServiceProcessId(serviceName);
         }
         catch (Exception ex) when (ex is InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
             _logger.LogDebug(ex, "Could not read process id of managed service {ServiceName}.", serviceName);
-            return false;
+            return (ServiceTargetResolution.Unknown, 0);
         }
+
+        // A null or non-positive process id is inconclusive by contract, never
+        // proof that the service is gone.
+        if (pid is not int processId || processId <= 0)
+        {
+            return (ServiceTargetResolution.Unknown, 0);
+        }
+
+        return (ServiceTargetResolution.Running, processId);
     }
 
     private static string NormalizeKey(string value)

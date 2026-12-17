@@ -33,8 +33,23 @@ public sealed record RuntimeIntegrityProcessState(
 /// <summary>Supplies the processes to verify on each health round.</summary>
 public interface IRuntimeProcessTargetProvider
 {
-    Task<IReadOnlyList<RuntimeIntegrityProcessTarget>> GetTargetsAsync(CancellationToken cancellationToken);
+    Task<RuntimeIntegrityTargetSnapshot> GetTargetsAsync(CancellationToken cancellationToken);
 }
+
+/// <summary>
+/// The targets observed on one health round together with per-category
+/// completeness. A category whose enumeration failed, threw, or hit its cap is
+/// incomplete, and stale rows under that category must be kept, never deleted.
+/// <see cref="RetainedHealthKeys"/> holds keys that could not be resolved this
+/// round (for example a transient service-control failure) and must be treated
+/// as observed (kept) without being probed.
+/// </summary>
+public sealed record RuntimeIntegrityTargetSnapshot(
+    IReadOnlyList<RuntimeIntegrityProcessTarget> Targets,
+    IReadOnlyList<string> RetainedHealthKeys,
+    bool ManagedServicesComplete,
+    bool WorkerManagerServicesComplete,
+    bool WorkerProcessesComplete);
 
 /// <summary>Resolves the shared framework directory loaded by this process.</summary>
 public interface IRuntimeSelfIntegrityProbe
@@ -77,6 +92,7 @@ public sealed class RuntimeIntegrityHealthMonitor
     private readonly TimeProvider _clock;
     private readonly object _stateLock = new();
     private readonly Dictionary<string, RuntimeIntegrityState> _lastStates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _unrecoveredKeys = new(StringComparer.OrdinalIgnoreCase);
 
     public RuntimeIntegrityHealthMonitor(
         IOmpHostArtifactRepository repository,
@@ -96,12 +112,12 @@ public sealed class RuntimeIntegrityHealthMonitor
 
     public async Task<IReadOnlyList<RuntimeIntegrityProcessState>> RunAsync(Guid hostId, CancellationToken cancellationToken)
     {
-        var targets = await _targetProvider.GetTargetsAsync(cancellationToken);
+        var snapshot = await _targetProvider.GetTargetsAsync(cancellationToken);
         var now = _clock.GetUtcNow();
-        var results = new List<RuntimeIntegrityProcessState>(targets.Count);
+        var results = new List<RuntimeIntegrityProcessState>(snapshot.Targets.Count);
         var seenHealthKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var target in targets)
+        foreach (var target in snapshot.Targets)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (string.IsNullOrWhiteSpace(target.HealthKey) || !seenHealthKeys.Add(target.HealthKey))
@@ -115,13 +131,47 @@ public sealed class RuntimeIntegrityHealthMonitor
             LogStateChange(state);
         }
 
+        foreach (var retainedHealthKey in snapshot.RetainedHealthKeys)
+        {
+            if (!string.IsNullOrWhiteSpace(retainedHealthKey))
+            {
+                seenHealthKeys.Add(retainedHealthKey);
+            }
+        }
+
         // A process that no longer exists (stopped service, removed worker)
         // must not keep its last Unhealthy row forever: drop this host's
-        // runtime:* rows that no target produced this round. Rows with any
-        // other health key are never touched by the repository method.
-        await _repository.DeleteStaleRuntimeHealthStatesAsync(hostId, seenHealthKeys, cancellationToken);
+        // runtime:* rows that no target produced this round, but only within
+        // categories whose enumeration was complete. A failed or capped
+        // enumeration keeps every row of that category, and a key the
+        // provider could not resolve this round counts as observed above.
+        // Rows with any other health key are never touched by the repository
+        // method.
+        await _repository.DeleteStaleRuntimeHealthStatesAsync(
+            hostId,
+            seenHealthKeys,
+            CompleteCleanupPrefixes(snapshot),
+            cancellationToken);
 
         return results;
+    }
+
+    private static IReadOnlyCollection<string> CompleteCleanupPrefixes(RuntimeIntegrityTargetSnapshot snapshot)
+    {
+        // Both managed-service sources share the runtime:service: prefix, so a
+        // stale service row may only go when both were fully enumerated.
+        var prefixes = new List<string>(capacity: 2);
+        if (snapshot.ManagedServicesComplete && snapshot.WorkerManagerServicesComplete)
+        {
+            prefixes.Add(RuntimeProcessTargetProvider.RuntimeServiceHealthKeyPrefix);
+        }
+
+        if (snapshot.WorkerProcessesComplete)
+        {
+            prefixes.Add(RuntimeProcessTargetProvider.RuntimeWorkerHealthKeyPrefix);
+        }
+
+        return prefixes;
     }
 
     private RuntimeIntegrityProcessState Evaluate(RuntimeIntegrityProcessTarget target, DateTimeOffset now)
@@ -216,6 +266,7 @@ public sealed class RuntimeIntegrityHealthMonitor
     {
         var key = $"{state.Target.HealthKey}|{state.Target.ProcessId}";
         RuntimeIntegrityState previousState;
+        bool wasUnrecovered;
         lock (_stateLock)
         {
             if (!_lastStates.TryGetValue(key, out previousState))
@@ -226,6 +277,18 @@ public sealed class RuntimeIntegrityHealthMonitor
             if (previousState == state.State)
             {
                 return;
+            }
+
+            // A process that was unhealthy has not recovered until it is seen
+            // healthy again, even when it passes through Unknown first.
+            wasUnrecovered = _unrecoveredKeys.Contains(key);
+            if (state.State == RuntimeIntegrityState.Unhealthy)
+            {
+                _unrecoveredKeys.Add(key);
+            }
+            else if (state.State == RuntimeIntegrityState.Healthy)
+            {
+                _unrecoveredKeys.Remove(key);
             }
 
             _lastStates[key] = state.State;
@@ -242,8 +305,7 @@ public sealed class RuntimeIntegrityHealthMonitor
                 state.FrameworkVersion ?? "<unknown>",
                 state.Reason ?? "<unknown>");
         }
-        else if (previousState == RuntimeIntegrityState.Unhealthy
-            && state.State == RuntimeIntegrityState.Healthy)
+        else if (state.State == RuntimeIntegrityState.Healthy && wasUnrecovered)
         {
             _logger.LogInformation(
                 "Runtime integrity recovered. Process={Process}, Kind={Kind}, ProcessId={ProcessId}, State={State}, FrameworkDirectory={FrameworkDirectory}, FrameworkVersion={FrameworkVersion}",

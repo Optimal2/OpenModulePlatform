@@ -688,8 +688,15 @@ Each process state is stored in the existing `omp.WebAppHealthStates` table
 `runtime:service:<service-name>` and `runtime:worker:<worker-instance-key>`.
 The Host deployments page lists these rows next to the Portal health row, so
 their status, probe directory and message are visible with the existing
-columns. HostAgent logs exactly one error event per process when its state
-enters unhealthy, and one information event when it recovers; repeated rounds
+columns. Rows for processes that no longer exist are removed only within a
+fully enumerated category: a failed, interrupted or capped service
+enumeration keeps every `runtime:service:*` row, and the same holds for
+workers. A process whose state cannot be read this round (for example a
+transient service-control failure) counts as observed, so its row is kept.
+HostAgent logs exactly one error event per process when its state enters
+unhealthy, one information event when it recovers - including a recovery that
+passes through unknown first - and one information event when an unhealthy
+process becomes no longer inspectable instead of recovering; repeated rounds
 in the same state do not log again. Each event names the process, the
 framework directory and version, and the reason.
 

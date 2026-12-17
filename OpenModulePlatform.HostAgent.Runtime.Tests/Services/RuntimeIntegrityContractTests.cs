@@ -298,15 +298,20 @@ public sealed class RuntimeIntegrityContractTests : IDisposable
 
     private sealed class SingleSelfTargetProvider : IRuntimeProcessTargetProvider
     {
-        public Task<IReadOnlyList<RuntimeIntegrityProcessTarget>> GetTargetsAsync(CancellationToken cancellationToken)
-            => Task.FromResult<IReadOnlyList<RuntimeIntegrityProcessTarget>>(
-            [
-                new RuntimeIntegrityProcessTarget(
-                    RuntimeIntegrityHealthMonitor.HostAgentKind,
-                    "OMP.HostAgent",
-                    RuntimeIntegrityHealthMonitor.SelfHealthKey,
-                    ProcessId: 10)
-            ]);
+        public Task<RuntimeIntegrityTargetSnapshot> GetTargetsAsync(CancellationToken cancellationToken)
+            => Task.FromResult(
+            new RuntimeIntegrityTargetSnapshot(
+                [
+                    new RuntimeIntegrityProcessTarget(
+                        RuntimeIntegrityHealthMonitor.HostAgentKind,
+                        "OMP.HostAgent",
+                        RuntimeIntegrityHealthMonitor.SelfHealthKey,
+                        ProcessId: 10)
+                ],
+                RetainedHealthKeys: [],
+                ManagedServicesComplete: true,
+                WorkerManagerServicesComplete: true,
+                WorkerProcessesComplete: true));
     }
 
     private sealed class RecordingAppPoolRecycler : IWebAppAppPoolRecycler

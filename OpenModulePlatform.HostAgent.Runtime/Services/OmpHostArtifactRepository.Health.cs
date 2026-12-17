@@ -126,12 +126,25 @@ WHERE HostId = @HostId
     public async Task<int> DeleteStaleRuntimeHealthStatesAsync(
         Guid hostId,
         IReadOnlyCollection<string> observedHealthKeys,
+        IReadOnlyCollection<string> keyPrefixes,
         CancellationToken ct)
     {
         // Keys travel as one unit-separator-joined value through the existing
         // STRING_SPLIT pattern (a service or worker name may itself contain a
-        // comma). Only this host's runtime:* rows are candidates; every other
-        // health key, including the Portal health row, is left alone.
+        // comma). Only this host's rows under one of the given key prefixes
+        // are candidates; every other health key, including the Portal health
+        // row, is left alone. With no prefixes there is nothing safe to
+        // delete: return 0 without touching the database. An empty observed
+        // set is only meaningful together with prefixes, which bound the
+        // delete; without prefixes it would mean "delete everything".
+        var prefixes = keyPrefixes
+            .Where(prefix => !string.IsNullOrWhiteSpace(prefix))
+            .ToArray();
+        if (prefixes.Length == 0)
+        {
+            return 0;
+        }
+
         const string sql = @"
 IF OBJECT_ID(N'omp.WebAppHealthStates', N'U') IS NULL
 BEGIN
@@ -142,7 +155,13 @@ END;
 DELETE s
 FROM omp.WebAppHealthStates s
 WHERE s.HostId = @HostId
-  AND s.HealthKey LIKE N'runtime:%'
+  AND EXISTS
+  (
+      SELECT 1
+      FROM STRING_SPLIT(@KeyPrefixes, NCHAR(31))
+      WHERE LEN(value) > 0
+        AND LEFT(s.HealthKey, LEN(value)) = value
+  )
   AND NOT EXISTS
   (
       SELECT 1
@@ -158,6 +177,8 @@ SELECT CAST(@@ROWCOUNT AS int);";
         Add(cmd, "@HostId", SqlDbType.UniqueIdentifier, hostId);
         Add(cmd, "@HealthKeys", SqlDbType.NVarChar, -1,
             string.Join('\x1f', observedHealthKeys.Select(key => Truncate(key, 200))));
+        Add(cmd, "@KeyPrefixes", SqlDbType.NVarChar, -1,
+            string.Join('\x1f', prefixes.Select(prefix => Truncate(prefix, 200))));
         var removed = await cmd.ExecuteScalarAsync(ct);
         return Convert.ToInt32(removed, CultureInfo.InvariantCulture);
     }

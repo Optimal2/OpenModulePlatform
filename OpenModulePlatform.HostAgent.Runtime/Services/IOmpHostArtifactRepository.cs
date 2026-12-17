@@ -119,6 +119,12 @@ public interface IOmpHostArtifactRepository
         string hostKey,
         CancellationToken ct);
 
+    /// <summary>
+    /// Returns the running worker processes on this host, as (worker instance key, process id).
+    /// </summary>
+    Task<IReadOnlyList<(string WorkerInstanceKey, int ProcessId)>> GetLocalWorkerProcessTargetsAsync(
+        CancellationToken ct);
+
     Task<IReadOnlyList<ArtifactConfigurationFileDescriptor>> GetArtifactConfigurationFilesAsync(
         int artifactId,
         string hostKey,
@@ -187,12 +193,17 @@ public interface IOmpHostArtifactRepository
     /// Removes this host's <c>runtime:*</c> health rows whose health key was
     /// not observed by the latest integrity round (for example a service or
     /// worker process that no longer exists), so a vanished process does not
-    /// stay Unhealthy forever. Rows with any other health key are never
-    /// touched. Returns the number of removed rows.
+    /// stay Unhealthy forever. Only rows whose health key starts with one of
+    /// <paramref name="keyPrefixes"/> are candidates -- a category whose
+    /// enumeration was incomplete must be left out by the caller, so its rows
+    /// are kept. Rows under any other prefix are never touched. An empty
+    /// prefix set deletes nothing and returns 0 without touching the
+    /// database. Returns the number of removed rows.
     /// </summary>
     Task<int> DeleteStaleRuntimeHealthStatesAsync(
         Guid hostId,
         IReadOnlyCollection<string> observedHealthKeys,
+        IReadOnlyCollection<string> keyPrefixes,
         CancellationToken ct);
 
     Task RecordWebAppHealthActionAsync(

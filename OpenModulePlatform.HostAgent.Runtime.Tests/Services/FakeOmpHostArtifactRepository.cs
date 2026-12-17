@@ -225,11 +225,40 @@ public sealed class FakeOmpHostArtifactRepository : IOmpHostArtifactRepository
         CancellationToken ct)
         => Task.FromResult<IReadOnlyList<WebAppDeploymentDescriptor>>(DesiredWebAppDeployments);
 
+    public Exception? DesiredServiceAppDeploymentsException { get; set; }
+
+    public List<int> DesiredServiceAppMaxDeploymentsRequests { get; } = [];
+
     public Task<IReadOnlyList<ServiceAppDeploymentDescriptor>> GetDesiredServiceAppDeploymentsAsync(
         string hostKey,
         int maxDeployments,
         CancellationToken ct)
-        => Task.FromResult<IReadOnlyList<ServiceAppDeploymentDescriptor>>(DesiredServiceAppDeployments);
+    {
+        ct.ThrowIfCancellationRequested();
+        if (DesiredServiceAppDeploymentsException is not null)
+        {
+            throw DesiredServiceAppDeploymentsException;
+        }
+
+        DesiredServiceAppMaxDeploymentsRequests.Add(maxDeployments);
+        return Task.FromResult<IReadOnlyList<ServiceAppDeploymentDescriptor>>(DesiredServiceAppDeployments);
+    }
+
+    public List<(string WorkerInstanceKey, int ProcessId)> LocalWorkerProcessTargets { get; set; } = [];
+
+    public Exception? LocalWorkerProcessTargetsException { get; set; }
+
+    public Task<IReadOnlyList<(string WorkerInstanceKey, int ProcessId)>> GetLocalWorkerProcessTargetsAsync(
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (LocalWorkerProcessTargetsException is not null)
+        {
+            throw LocalWorkerProcessTargetsException;
+        }
+
+        return Task.FromResult<IReadOnlyList<(string WorkerInstanceKey, int ProcessId)>>(LocalWorkerProcessTargets);
+    }
 
     public Task<IReadOnlyList<DisabledServiceAppServiceDescriptor>> GetDisabledServiceAppServicesAsync(
         string hostKey,
@@ -379,16 +408,25 @@ public sealed class FakeOmpHostArtifactRepository : IOmpHostArtifactRepository
     public Task<int> DeleteStaleRuntimeHealthStatesAsync(
         Guid hostId,
         IReadOnlyCollection<string> observedHealthKeys,
+        IReadOnlyCollection<string> keyPrefixes,
         CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        var prefixes = keyPrefixes
+            .Where(prefix => !string.IsNullOrWhiteSpace(prefix))
+            .ToArray();
+        if (prefixes.Length == 0)
+        {
+            return Task.FromResult(0);
+        }
+
         var observed = new HashSet<string>(observedHealthKeys, StringComparer.OrdinalIgnoreCase);
         var removed = 0;
         for (var i = UpsertedWebAppHealthStates.Count - 1; i >= 0; i--)
         {
             var entry = UpsertedWebAppHealthStates[i];
             if (!entry.HostId.Equals(hostId)
-                || !entry.Probe.HealthKey.StartsWith("runtime:", StringComparison.OrdinalIgnoreCase)
+                || !prefixes.Any(prefix => entry.Probe.HealthKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 || observed.Contains(entry.Probe.HealthKey))
             {
                 continue;

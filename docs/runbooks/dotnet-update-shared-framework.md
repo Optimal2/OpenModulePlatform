@@ -85,7 +85,14 @@ completed safely, such as an exited process or denied module enumeration, is
 
 HostAgent writes one `Runtime integrity unhealthy` error when a process enters
 the unhealthy state and one `Runtime integrity recovered` information event when
-it recovers. Repeated rounds in the same state do not create duplicate events.
+it recovers. A process that passes through `Unknown` on its way back to
+`Healthy` still logs one recovery, and a process that goes from unhealthy to
+no longer inspectable logs a separate `no longer inspectable` event instead of
+a recovery. Repeated rounds in the same state do not create duplicate events.
+Stale rows are cleaned up only within a fully enumerated category: a failed,
+interrupted or capped service enumeration keeps every `runtime:service:*` row
+(and likewise for workers), and a service whose process id cannot be read this
+round keeps its row.
 Normal HostAgent file logging is under the HostAgent installation directory:
 
 ```text
