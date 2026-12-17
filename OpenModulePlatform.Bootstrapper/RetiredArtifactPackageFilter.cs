@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using OpenModulePlatform.Installation;
 using static OpenModulePlatform.Installation.InstallationEngine;
 
@@ -102,6 +103,10 @@ internal static partial class Program
                 continue;
             }
 
+            // Conservative any-match: the artifact is kept when ANY readable
+            // definition has a matching entry, so the filter never drops what
+            // the host would accept. When one definition of a module is
+            // readable and another is unreadable, the readable one decides.
             if (readable.Any(definition => definition.CompatibleArtifacts.Any(
                     entry => HasMatchingDefinitionEntry(artifact.Identity, entry))))
             {
@@ -109,6 +114,8 @@ internal static partial class Program
                 continue;
             }
 
+            // The logged version is the newest readable definition version that
+            // was actually compared.
             leftOut.Add(new LeftOutRetiredArtifactPackage(
                 artifact,
                 NewestDefinitionVersion(readable)));
@@ -247,10 +254,23 @@ internal static partial class Program
             report);
     }
 
+    // Private copy of the host import file-name rule
+    // (ArtifactZipImportService.TryParseFilenameMetadata, MetadataTokenPattern).
+    // The filter must not judge names the host itself would reject as malformed:
+    // a part with a space, an empty part, or a non-.zip file would otherwise be
+    // silently dropped as "retired", hiding its real filename fault. Such an
+    // artifact passes through unfiltered (kept, no left-out line). The shared
+    // TryParseUniversalPackageArtifactIdentity parser is deliberately untouched:
+    // its other callers keep the looser package-build behaviour.
+    private static readonly Regex RetiredArtifactIdentityTokenPattern = new(
+        "^[A-Za-z0-9][A-Za-z0-9._+-]*$",
+        RegexOptions.Compiled);
+
     /// <summary>
     /// One filename parser for both filter entry points: an artifact
     /// candidate is judged only when its file name carries a parseable
-    /// identity, exactly as the package build parses it.
+    /// identity, exactly as the package build parses it, and that identity
+    /// also satisfies the host import file-name rule.
     /// </summary>
     private static List<RetiredArtifactFilterInput> CollectRetiredArtifactInputs(
         IReadOnlyList<UniversalPackageCandidate> candidates)
@@ -258,13 +278,40 @@ internal static partial class Program
         var inputs = new List<RetiredArtifactFilterInput>();
         foreach (var candidate in candidates)
         {
-            if (TryParseUniversalPackageArtifactIdentity(candidate, out var identity))
+            if (TryParseUniversalPackageArtifactIdentity(candidate, out var identity)
+                && IsHostImportableArtifactFileName(candidate.PackagePath, identity))
             {
                 inputs.Add(new RetiredArtifactFilterInput(candidate, identity));
             }
         }
 
         return inputs;
+    }
+
+    /// <summary>
+    /// The host import file-name rule applied to one parsed identity: a .zip
+    /// extension, no empty part, and every part matching the host token
+    /// pattern. An artifact that fails it is not judged retired; it passes
+    /// through unfiltered so its filename fault keeps its own behaviour.
+    /// </summary>
+    private static bool IsHostImportableArtifactFileName(
+        string packagePath,
+        ArtifactPackageIdentity identity)
+    {
+        if (!Path.GetExtension(packagePath).Equals(".zip", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return new[]
+            {
+                identity.ModuleKey,
+                identity.AppKey,
+                identity.PackageType,
+                identity.TargetName,
+                identity.Version
+            }.All(static part =>
+                part.Length != 0 && RetiredArtifactIdentityTokenPattern.IsMatch(part));
     }
 
     private static IEnumerable<UniversalPackageCandidate> OrderedModuleDefinitionCandidates(

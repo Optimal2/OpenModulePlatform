@@ -509,17 +509,33 @@ The rule is narrow:
 - An artifact whose version is outside the range the definition allows is a
   different fault and is NOT covered by this rule. It keeps its present
   behaviour and still fails import with its present message.
+- When several definitions for one module key ship in the same package, an
+  artifact is kept if ANY readable definition has a matching entry. The rule
+  is deliberately conservative: it never drops what the host would accept.
+  When one definition of a module is readable and another is unreadable, the
+  readable one decides.
+- The left-out line names the newest readable definition version that was
+  actually compared.
+- An artifact whose file name the host import itself would reject as
+  malformed (not a `.zip` name, an empty part, or a part outside the host
+  file-name token rule) is not judged retired: it is kept and no left-out
+  line is logged, so its filename fault keeps its own behaviour.
 
 Writer coverage:
 
 - Covered: the installer global package build
   (`RefreshAndStageGlobalPackageCoreAsync`, the single implementation behind
   the installer GUI button, the CLI verb, and scripted builds), and the
-  installer GUI "Create universal package" for operator-selected items. Both
-  reach the same filter inside `CreateUniversalPackageZip`, so both leave out
-  retired artifacts and log them through their own report channel (the global
-  build logs `Left out retired artifact ...`, the operator-selected builder
-  logs the same line as a warning).
+  installer GUI "Create universal package" for operator-selected items. The
+  global path filters when collecting candidates
+  (`CollectGlobalPackageCandidatesAsync`); `CreateUniversalPackageZip`
+  applies the same rule again for operator-selected packages. A global
+  staging run therefore reaches the builder with an already-filtered set, so
+  the second evaluation leaves out nothing and logs nothing: no double
+  logging. Both paths leave out retired artifacts and log them through their
+  own report channel (the global build logs
+  `Left out retired artifact ...`, the operator-selected builder logs the
+  same line as a warning).
 - Not yet covered: Portal export (`ExportUniversalPackageAsync` and
   the single-module `ExportModulePackageAsync`), the repository exporter
   (`scripts/omp/export-universal-package.ps1`), the object-root exporter

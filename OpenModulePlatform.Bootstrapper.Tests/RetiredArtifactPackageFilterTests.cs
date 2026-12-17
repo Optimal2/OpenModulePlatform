@@ -502,6 +502,217 @@ public sealed class RetiredArtifactPackageFilterTests : IDisposable
             log.Count(line => line.Contains(retiredApp, StringComparison.Ordinal)));
     }
 
+    [Fact]
+    public async Task MalformedDefinitionFileKeepsArtifactThroughBothPaths()
+    {
+        // Invalid JSON: the reader treats the file as unreadable (ReadError
+        // set, module key unknown), so the artifact is kept and nothing is
+        // logged as retired on either builder path.
+        var payloadRoot = await WriteGlobalPayloadAsync(
+            "payload-malformed-definition",
+            "sample_module.module-definition.json",
+            "{ not valid json",
+            "sample_module__sample_web__web-app__sample-web__0.1.50.zip");
+
+        var log = new List<string>();
+        var candidates = await Program.CollectGlobalPackageCandidatesAsync(payloadRoot, log.Add);
+
+        Assert.Contains(
+            candidates,
+            item => item.PackagePath == "artifacts/sample_module__sample_web__web-app__sample-web__0.1.50.zip");
+        Assert.DoesNotContain(
+            log,
+            line => line.Contains("Left out", StringComparison.Ordinal));
+
+        var warnings = new List<string>();
+        var outputPath = Path.Join(_testRoot, "exports", "malformed-definition.zip");
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+        var result = Program.CreateUniversalPackageZip(
+            new Program.UniversalPackageBuildRequest(
+                "sample-operator",
+                "20990101-0000",
+                "Test package",
+                string.Empty,
+                null,
+                "No target host",
+                outputPath,
+                candidates),
+            warnings.Add);
+
+        Assert.True(File.Exists(result.PackagePath));
+        using var exported = ZipFile.OpenRead(result.PackagePath);
+        Assert.Contains(
+            exported.Entries,
+            entry => entry.FullName == "artifacts/sample_module__sample_web__web-app__sample-web__0.1.50.zip");
+        Assert.Empty(warnings);
+    }
+
+    [Fact]
+    public void MissingDefinitionVersionKeepsArtifactAsUnreadable()
+    {
+        // Valid JSON but no definitionVersion: the parse throws, so the reader
+        // records the file as unreadable (ReadError set) and the artifact is
+        // kept with no left-out line.
+        const string definitionJson = """
+            {
+              "formatVersion": 1,
+              "moduleKey": "sample_module",
+              "compatibleArtifacts": [
+                {
+                  "appKey": "sample_web",
+                  "packageType": "web-app",
+                  "targetName": "sample-web"
+                }
+              ]
+            }
+            """;
+
+        var read = WriteDefinitionFile("selection-missing-version", definitionJson);
+        Assert.NotNull(read.ReadError);
+        Assert.Equal("sample_module", read.ModuleKey);
+
+        var warnings = BuildOperatorPackage(
+            "selection-missing-version",
+            "missing-version.zip",
+            "sample_module__sample_web__web-app__sample-web__0.1.50.zip");
+
+        Assert.Empty(warnings);
+    }
+
+    [Fact]
+    public void MalformedCompatibleArtifactsEntryKeepsArtifactAsUnreadable()
+    {
+        // Valid JSON but a compatibleArtifacts entry without appKey: the entry
+        // read throws, so the reader records the file as unreadable (ReadError
+        // set) and the artifact is kept with no left-out line.
+        const string definitionJson = """
+            {
+              "formatVersion": 1,
+              "moduleKey": "sample_module",
+              "definitionVersion": "0.2.0",
+              "compatibleArtifacts": [
+                {
+                  "packageType": "web-app",
+                  "targetName": "sample-web"
+                }
+              ]
+            }
+            """;
+
+        var read = WriteDefinitionFile("selection-malformed-entry", definitionJson);
+        Assert.NotNull(read.ReadError);
+        Assert.Equal("sample_module", read.ModuleKey);
+
+        var warnings = BuildOperatorPackage(
+            "selection-malformed-entry",
+            "malformed-entry.zip",
+            "sample_module__sample_web__web-app__sample-web__0.1.50.zip");
+
+        Assert.Empty(warnings);
+    }
+
+    [Fact]
+    public void MalformedArtifactFileNamesAreKeptWhileWellFormedRetiredIsLeftOut()
+    {
+        // File names the host import would reject as malformed (space in a
+        // part, empty target part, non-.zip extension) pass through the filter
+        // unjudged: kept, packed, and never logged as retired. A well-formed
+        // retired artifact in the same package is still left out and logged.
+        var selectionRoot = Path.Join(_testRoot, "selection-malformed-names");
+        var definitionsRoot = Path.Join(selectionRoot, "module-definitions");
+        var artifactsRoot = Path.Join(selectionRoot, "artifacts");
+        Directory.CreateDirectory(definitionsRoot);
+        Directory.CreateDirectory(artifactsRoot);
+
+        const string definitionFile = "sample_module.module-definition.json";
+        File.WriteAllText(
+            Path.Join(definitionsRoot, definitionFile),
+            """
+            {
+              "formatVersion": 1,
+              "moduleKey": "sample_module",
+              "definitionVersion": "0.2.0",
+              "compatibleArtifacts": [
+                {
+                  "appKey": "sample_web",
+                  "packageType": "web-app",
+                  "targetName": "sample-web"
+                }
+              ]
+            }
+            """,
+            Encoding.UTF8);
+
+        const string retired = "sample_module__sample_old__web-app__old-app__0.1.50.zip";
+        const string spaceTarget = "sample_module__sample_old__web-app__bad target__0.1.50.zip";
+        const string emptyTarget = "sample_module__sample_old__web-app____0.1.50.zip";
+        const string nonZip = "sample_module__sample_old__web-app__old-app__0.1.50.nupkg";
+        CreateArtifactZip(Path.Join(artifactsRoot, retired));
+        CreateArtifactZip(Path.Join(artifactsRoot, spaceTarget));
+        CreateArtifactZip(Path.Join(artifactsRoot, emptyTarget));
+        CreateArtifactZip(Path.Join(artifactsRoot, nonZip));
+
+        var items = new List<Program.UniversalPackageCandidate>
+        {
+            new(
+                "module-definition",
+                Path.Join(definitionsRoot, definitionFile),
+                "module-definitions/" + definitionFile,
+                "0.2.0"),
+            new(
+                "artifact-package",
+                Path.Join(artifactsRoot, retired),
+                "artifacts/" + retired,
+                "0.1.50"),
+            new(
+                "artifact-package",
+                Path.Join(artifactsRoot, spaceTarget),
+                "artifacts/" + spaceTarget,
+                "0.1.50"),
+            new(
+                "artifact-package",
+                Path.Join(artifactsRoot, emptyTarget),
+                "artifacts/" + emptyTarget,
+                "0.1.50"),
+            new(
+                "artifact-package",
+                Path.Join(artifactsRoot, nonZip),
+                "artifacts/" + nonZip,
+                "0.1.50")
+        };
+
+        var warnings = new List<string>();
+        var outputPath = Path.Join(_testRoot, "exports", "malformed-names.zip");
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+        var result = Program.CreateUniversalPackageZip(
+            new Program.UniversalPackageBuildRequest(
+                "sample-operator",
+                "20990101-0000",
+                "Test package",
+                string.Empty,
+                null,
+                "No target host",
+                outputPath,
+                items),
+            warnings.Add);
+
+        Assert.True(File.Exists(result.PackagePath));
+        using var exported = ZipFile.OpenRead(result.PackagePath);
+        var entryNames = exported.Entries.Select(static entry => entry.FullName).ToArray();
+        Assert.Contains("artifacts/" + spaceTarget, entryNames);
+        Assert.Contains("artifacts/" + emptyTarget, entryNames);
+        Assert.Contains("artifacts/" + nonZip, entryNames);
+        Assert.DoesNotContain("artifacts/" + retired, entryNames);
+
+        Assert.Equal(2, warnings.Count);
+        Assert.Contains(retired, warnings[0], StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            warnings,
+            line => line.Contains("bad target", StringComparison.Ordinal)
+                || line.Contains("____", StringComparison.Ordinal)
+                || line.Contains(".nupkg", StringComparison.Ordinal));
+    }
+
     private static Program.RetiredArtifactFilterInput Artifact(string fileName)
     {
         var identity = Assert.IsType<Program.ArtifactPackageIdentity>(
@@ -533,6 +744,85 @@ public sealed class RetiredArtifactPackageFilterTests : IDisposable
                 .ToArray(),
             moduleKey + ".module-definition.json",
             ReadError: null);
+
+    private async Task<string> WriteGlobalPayloadAsync(
+        string payloadName,
+        string definitionFileName,
+        string definitionJson,
+        params string[] artifactFileNames)
+    {
+        var payloadRoot = Path.Join(_testRoot, payloadName);
+        var definitionsRoot = Path.Join(payloadRoot, "data", "global", "module-definitions");
+        var artifactsRoot = Path.Join(payloadRoot, "data", "global", "artifacts");
+        Directory.CreateDirectory(definitionsRoot);
+        Directory.CreateDirectory(artifactsRoot);
+
+        await File.WriteAllTextAsync(
+            Path.Join(definitionsRoot, definitionFileName),
+            definitionJson,
+            Encoding.UTF8);
+        foreach (var artifactFileName in artifactFileNames)
+        {
+            CreateArtifactZip(Path.Join(artifactsRoot, artifactFileName));
+        }
+
+        return payloadRoot;
+    }
+
+    private Program.RetiredArtifactModuleDefinition WriteDefinitionFile(
+        string selectionName,
+        string definitionJson)
+    {
+        var selectionRoot = Path.Join(_testRoot, selectionName);
+        Directory.CreateDirectory(selectionRoot);
+        var definitionPath = Path.Join(selectionRoot, "sample_module.module-definition.json");
+        File.WriteAllText(definitionPath, definitionJson, Encoding.UTF8);
+        return Program.ReadRetiredArtifactModuleDefinition(definitionPath);
+    }
+
+    private List<string> BuildOperatorPackage(
+        string selectionName,
+        string outputFileName,
+        string artifactFileName)
+    {
+        var selectionRoot = Path.Join(_testRoot, selectionName);
+        var definitionPath = Path.Join(selectionRoot, "sample_module.module-definition.json");
+        var artifactPath = Path.Join(selectionRoot, artifactFileName);
+        CreateArtifactZip(artifactPath);
+
+        var warnings = new List<string>();
+        var outputPath = Path.Join(_testRoot, "exports", outputFileName);
+        Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+        var result = Program.CreateUniversalPackageZip(
+            new Program.UniversalPackageBuildRequest(
+                "sample-operator",
+                "20990101-0000",
+                "Test package",
+                string.Empty,
+                null,
+                "No target host",
+                outputPath,
+                [
+                    new Program.UniversalPackageCandidate(
+                        "module-definition",
+                        definitionPath,
+                        "module-definitions/sample_module.module-definition.json",
+                        "0.2.0"),
+                    new Program.UniversalPackageCandidate(
+                        "artifact-package",
+                        artifactPath,
+                        "artifacts/" + artifactFileName,
+                        "0.1.50")
+                ]),
+            warnings.Add);
+
+        Assert.True(File.Exists(result.PackagePath));
+        using var exported = ZipFile.OpenRead(result.PackagePath);
+        Assert.Contains(
+            exported.Entries,
+            entry => entry.FullName == "artifacts/" + artifactFileName);
+        return warnings;
+    }
 
     private static void CreateArtifactZip(string path)
     {
