@@ -153,6 +153,11 @@ Portal exposes these anonymous health endpoints:
   parser only uses types from `System.Private.CoreLib`. The OMP Auth web
   app exposes the same endpoints via `MapOmpHealthEndpoints()`.
 
+After a runtime or hosting-bundle update, follow
+[After a .NET or ASP.NET Core Hosting Bundle update](runbooks/dotnet-update-shared-framework.md)
+for the failure symptoms, HostAgent's bounded recycle/refusal behavior, manual
+service recovery boundaries, and step-by-step recovery checks.
+
 Use `/health/ready` for Portal-specific routing decisions. If a deployment
 fronts several applications through the same DNS name, use equivalent
 application-specific checks for those applications instead of a single

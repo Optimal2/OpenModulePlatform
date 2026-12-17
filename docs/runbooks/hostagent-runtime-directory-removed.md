@@ -5,6 +5,10 @@ Windows service keeps running after a .NET hosting bundle update has removed
 the `shared\Microsoft.NETCore.App\<version>` directory from which its process
 started.
 
+For the complete post-update workflow, including web readiness, Host deployments
+health rows, the bounded app-pool recycle, and recovery verification, see
+[After a .NET or ASP.NET Core Hosting Bundle update](dotnet-update-shared-framework.md).
+
 ## Fault and symptoms
 
 Already loaded assemblies can keep the process alive after their runtime
