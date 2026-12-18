@@ -117,7 +117,10 @@ log, alert on events 100–103 from source `OMP.HostAgent.Sentinel` and use even
 HostAgent start attempts and recovery. Event 11 (Warning) means Sentinel could
 not read the Windows boot time, so it skips automatic HostAgent start recovery
 and events 110/111 will not appear while it is present; monitoring itself
-continues. When 11 appears, check that the WMI service `Winmgmt` is running,
+continues. Event 11 is written only on the start-recovery path (enabled
+`StartHostAgentAfterFailedStart`, exactly one HostAgent service, and that
+HostAgent stopped), so its absence does not prove WMI is healthy. When 11
+appears, check that the WMI service `Winmgmt` is running,
 that LocalSystem can query `Win32_OperatingSystem`, and that the WMI repository
 and its permissions are healthy.
 
@@ -131,7 +134,7 @@ and its permissions are healthy.
 | 111 | Information | HostAgent recovered after a Sentinel start attempt. |
 | 1 | Information | Recovered from a fault to healthy; emitted once per recovery, including after Sentinel restarts. |
 | 10 | Information | Immediate healthy startup/recovery, then periodic OK; includes HostAgent name and process start time in UTC. |
-| 11 | Warning | Sentinel could not read the Windows boot time (`ManagementException`, `COMException`, `UnauthorizedAccessException` or `ArgumentException` from the `Win32_OperatingSystem` query), written once per service run: "Automatic HostAgent start recovery requires a confirmed boot time." Without a confirmed boot time Sentinel skips automatic HostAgent start recovery, so events 110/111 will not appear. Monitoring itself continues. Check that the WMI service `Winmgmt` is running, that LocalSystem can query `Win32_OperatingSystem`, and that the WMI repository and its permissions are healthy. |
+| 11 | Warning | Sentinel could not read the Windows boot time (`ManagementException`, `COMException`, `UnauthorizedAccessException` or `ArgumentException` from the `Win32_OperatingSystem` query), written once per service run: "Sentinel could not read the Windows boot time (<exception type>). Automatic HostAgent start recovery requires a confirmed boot time." Without a confirmed boot time Sentinel skips automatic HostAgent start recovery, so events 110/111 will not appear. Written only on the start-recovery path (enabled `StartHostAgentAfterFailedStart`, exactly one HostAgent service, and that HostAgent stopped). Monitoring itself continues. Check that the WMI service `Winmgmt` is running, that LocalSystem can query `Win32_OperatingSystem`, and that the WMI repository and its permissions are healthy. |
 | 200 | Error | Invalid configuration or inability to monitor (for example WMI/state-directory failure). Sentinel stops with code 200. |
 
 `OpenModulePlatform.HostAgent.Sentinel.exe.config` accepts:
