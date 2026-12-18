@@ -35,7 +35,9 @@ The supported deployment flow is the HostAgent-first installer:
 The standard installer and HostAgent expose
 `UseDelayedAutoStartForCustomAccounts` for the same policy. The standalone
 Sentinel installer exposes `StartHostAgentAfterFailedStart` and `StartAttempts`.
-Sentinel logs attempts as Application event 110 and recovery as 111. For
+Sentinel logs attempts as Application event 110 and recovery as 111. When it
+cannot read the Windows boot time it logs Warning event 11 instead and skips
+start recovery, so 110/111 will not appear. For
 Sentinel SCM event 7023, exit code 100 identifies the intentional alarm after
 HostAgent remains down, even when Windows displays unrelated Win32 message
 text. [HostAgent startup and Sentinel configuration](../../docs/HOST_AGENT_FIRST_INSTALL.md#windows-service-startup)

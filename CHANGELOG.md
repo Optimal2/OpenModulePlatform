@@ -459,6 +459,11 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Fixed
 
+- **Sentinel boot-time warning documented.** The operator guide and the
+  architecture overview now document Application event 11 (Warning) from
+  `OMP.HostAgent.Sentinel`: when Sentinel cannot read the Windows boot time it
+  skips automatic HostAgent start recovery, so events 110/111 will not appear.
+  The evidence query in the guide includes event 11.
 - **Config setting picker items line up.** On Admin > Configuration, a setting
   whose key, category and description were all short was drawn indented
   compared with its neighbours. The Portal's global button rule centers

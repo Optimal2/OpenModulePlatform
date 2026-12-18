@@ -697,7 +697,8 @@ Runbooks: `FRESH_INSTALL.md`, `HOST_AGENT_FIRST_INSTALL.md`,
 - Warnings and errors go to `omp.SystemLog`, except from WorkerProcessHost.
   HostAgent prunes the table after `SystemLogRetentionDays` (90).
 - The Sentinel writes the Windows Application event log: 1 recovered, 10 OK,
-  100 HostAgent down, 101 more than one HostAgent, 102 no HostAgent,
+  11 boot-time warning (automatic start recovery skipped), 100 HostAgent down,
+  101 more than one HostAgent, 102 no HostAgent,
   103 stale database heartbeat, 110 start attempt and outcome, 111 recovered
   after a start attempt, and 200 Sentinel monitoring failure. System log event
   7023 for Sentinel exit code 100 can show unrelated Win32 error text. The

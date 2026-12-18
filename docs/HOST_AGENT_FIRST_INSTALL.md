@@ -114,7 +114,12 @@ source and retains payload, configuration and state for inspection.
 Alert when `OMP.HostAgent.Sentinel` is no longer Running. In the Application
 log, alert on events 100–103 from source `OMP.HostAgent.Sentinel` and use event
 200 to detect Sentinel monitoring failures. Use events 110 and 111 to trace
-HostAgent start attempts and recovery.
+HostAgent start attempts and recovery. Event 11 (Warning) means Sentinel could
+not read the Windows boot time, so it skips automatic HostAgent start recovery
+and events 110/111 will not appear while it is present; monitoring itself
+continues. When 11 appears, check that the WMI service `Winmgmt` is running,
+that LocalSystem can query `Win32_OperatingSystem`, and that the WMI repository
+and its permissions are healthy.
 
 | ID | Level | Meaning and action |
 | --- | --- | --- |
@@ -126,6 +131,7 @@ HostAgent start attempts and recovery.
 | 111 | Information | HostAgent recovered after a Sentinel start attempt. |
 | 1 | Information | Recovered from a fault to healthy; emitted once per recovery, including after Sentinel restarts. |
 | 10 | Information | Immediate healthy startup/recovery, then periodic OK; includes HostAgent name and process start time in UTC. |
+| 11 | Warning | Sentinel could not read the Windows boot time (`ManagementException`, `COMException`, `UnauthorizedAccessException` or `ArgumentException` from the `Win32_OperatingSystem` query), written once per service run: "Automatic HostAgent start recovery requires a confirmed boot time." Without a confirmed boot time Sentinel skips automatic HostAgent start recovery, so events 110/111 will not appear. Monitoring itself continues. Check that the WMI service `Winmgmt` is running, that LocalSystem can query `Win32_OperatingSystem`, and that the WMI repository and its permissions are healthy. |
 | 200 | Error | Invalid configuration or inability to monitor (for example WMI/state-directory failure). Sentinel stops with code 200. |
 
 `OpenModulePlatform.HostAgent.Sentinel.exe.config` accepts:
@@ -209,7 +215,7 @@ settings after the test.
 4. Start HostAgent, restore Sentinel's configuration and start Sentinel.
    Verify recovery and a fresh event 10 with both services Running.
 5. Read evidence with `Get-WinEvent -FilterHashtable @{LogName='Application';
-   ProviderName='OMP.HostAgent.Sentinel'; Id=1,10,100,101,102,103,110,111,200}`.
+   ProviderName='OMP.HostAgent.Sentinel'; Id=1,10,11,100,101,102,103,110,111,200}`.
 
 If endpoint protection blocks the new executable/service, stop and have the
 operator resolve the block. Do not silently change the fixed name/path.
