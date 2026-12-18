@@ -1,5 +1,45 @@
 # Diagnostics Scripts
 
+## Deployment drift
+
+`Get-OmpDeploymentDrift.ps1` reads the same deployment-drift picture as the
+Portal's Host deployments page (HostDrift summary/details) plus artifact
+provisioning and worker runtime state, directly from the database. After the
+version picture has been read, it requests each desired web app instance's
+base path once with a single GET and classifies the HTTP status:
+
+- `200`, `301`, `302`, `401`, `403` -> `Started`
+- `500`-`599` -> `NotHealthy` (the status code is recorded)
+- no response (connection refused, DNS failure, timeout, TLS failure) or no
+  resolvable URL -> `Unmeasured`
+- any other status -> reported explicitly and, conservatively, classed
+  `NotHealthy`
+
+`NotHealthy` and `Unmeasured` both count against convergence: the run exits
+non-zero, following the script's UNVERIFIABLE philosophy (a gate that cannot
+reach an app must not certify it). The probe follows no redirects, sends no
+credentials, keeps no cookies, and never prints setting values or URLs --
+the snapshot carries only host key, app instance key, status class, HTTP
+code, and a fixed-sentence reason.
+
+The URL comes from the OMP data model the HostAgent deploys from:
+`omp.AppInstances.PublicUrl` wins when set, otherwise `omp.Hosts.BaseUrl`
+plus the instance route (`RoutePath`, falling back to `InstallationName`
+unless it is the site-root `portal`). `-ProbeBaseUrl` overrides the host
+base address for every probe so tests can point at a stub server; production
+never sets it. `-ProbeTimeoutSeconds` (default 10) bounds each request. In
+`-Wait` mode the version picture is polled, but the web probe runs only once
+the picture has converged, not on every poll.
+
+```powershell
+.\Get-OmpDeploymentDrift.ps1
+.\Get-OmpDeploymentDrift.ps1 -Json
+.\Get-OmpDeploymentDrift.ps1 -Wait -TimeoutSeconds 300
+```
+
+Both the human-readable and the `-Json` output carry per-app health
+(`WebHealth`: host key, app instance key, status class, HTTP code).
+
 This folder contains operational diagnostics that are safe to run on an OMP host
 without changing IIS, Windows service state, or SQL data.
 

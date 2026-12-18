@@ -34,6 +34,33 @@
 # treated as healthy: a gate that cannot see a version must not certify one. The
 # older ordering heuristic (a process that started before its desired artifact
 # existed cannot be running it) is kept as the fallback for exactly those rows.
+# Web health probe. After the version picture above has been read, the script
+# requests each desired WEB app instance's base path once with a single GET and
+# classifies the HTTP status:
+#   200, 301, 302, 401, 403 -> Started. A 3xx here is the login redirect or a
+#     canonical-path redirect, and 401/403 means the pipeline is alive and
+#     demanding authentication: the app started.
+#   500-599                 -> NotHealthy (the status code is recorded).
+#   no response (connection refused, DNS failure, timeout, TLS failure) or no
+#     resolvable URL -> Unmeasured. Unknown is not healthy: like every other
+#     UNVERIFIABLE row in this script it counts against convergence, and the
+#     run exits non-zero. A gate that cannot reach an app must not certify it.
+#   any other status        -> reported explicitly and, conservatively, classed
+#     NotHealthy. An app answering 404 or 418 on its own base path is not
+#     evidence of a running deployment.
+# The probe follows NO redirects and sends no credentials and keeps no cookies,
+# so a 302 to a URL that would return 500 stays Started and the target is never
+# requested. The URL is derived from the OMP data model the HostAgent itself
+# deploys from: omp.AppInstances.PublicUrl wins when set, otherwise
+# omp.Hosts.BaseUrl plus the instance route (RoutePath, falling back to
+# InstallationName unless it is the site-root 'portal', mirroring
+# WebAppDeploymentService.ResolveRelativeIisAppPath). -ProbeBaseUrl overrides
+# the host base address for every probe (and PublicUrl with it) so tests can
+# point at a stub server; production never sets it.
+# In -Wait mode the version picture is polled, but the web probe runs only once
+# the picture has converged -- not on every poll -- and its verdict governs the
+# exit code. When the picture never converges the run reports without web
+# health and says so.
 [CmdletBinding()]
 param(
     [string]$Server = 'localhost',
@@ -50,7 +77,14 @@ param(
     # one knob a site may genuinely need to move (a host polling on a long
     # interval), and it lives here only -- both the HostAgent check and the worker
     # check read this same value.
-    [int]$MaxStateAgeSeconds = 300
+    [int]$MaxStateAgeSeconds = 300,
+    # Per-request web-probe timeout in seconds. Local IIS answers in
+    # milliseconds; the default only needs to cover a loaded host, never to
+    # wait out an outage (a hanging app reports Unmeasured after this long).
+    [int]$ProbeTimeoutSeconds = 10,
+    # Overrides the host base address for every web probe. Test seam: points
+    # the probes at a stub server. Never set in production.
+    [string]$ProbeBaseUrl = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -104,6 +138,242 @@ function Format-AgeSeconds {
     return "$age s ago"
 }
 
+# A SQL NULL arrives as [DBNull]::Value, which stringifies to 'System.DBNull';
+# probe inputs must read it as "not set".
+function Get-ProbeString {
+    param($Value)
+    if ($null -eq $Value -or $Value -is [System.DBNull]) {
+        return ''
+    }
+    return ([string]$Value).Trim()
+}
+
+# Derives the probe URL for one desired web app instance from the OMP data
+# model the HostAgent deploys from (omp.AppInstances route columns plus
+# omp.Hosts.BaseUrl). Returns @{ Resolved; Url; Reason }: Reason is set only
+# when Resolved is $false, and every Reason is a fixed sentence -- setting
+# values (host names, URLs) are never echoed back, so the snapshot stays
+# report-safe.
+function Resolve-WebAppProbeUrl {
+    param(
+        [string]$BaseUrl = '',
+        [string]$RoutePath = '',
+        [string]$PublicUrl = '',
+        [string]$InstallationName = '',
+        [string]$BaseUrlOverride = ''
+    )
+
+    $publicUrl = Get-ProbeString $PublicUrl
+    $override = Get-ProbeString $BaseUrlOverride
+    if (-not [string]::IsNullOrWhiteSpace($override)) {
+        # Test seam: every probe goes to the stub server, PublicUrl included.
+        $candidate = Join-WebAppProbeUrl -BaseUrl $override -RoutePath $RoutePath -InstallationName $InstallationName
+        if ([string]::IsNullOrWhiteSpace($candidate)) {
+            return [pscustomobject]@{ Resolved = $false; Url = ''; Reason = 'The probe base address override is not an absolute http(s) URL.' }
+        }
+        return [pscustomobject]@{ Resolved = $true; Url = $candidate; Reason = '' }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($publicUrl)) {
+        $uri = $null
+        if ([System.Uri]::TryCreate($publicUrl, [System.UriKind]::Absolute, [ref]$uri) -and
+            ($uri.Scheme -eq 'http' -or $uri.Scheme -eq 'https')) {
+            return [pscustomobject]@{ Resolved = $true; Url = $uri.AbsoluteUri; Reason = '' }
+        }
+        return [pscustomobject]@{ Resolved = $false; Url = ''; Reason = 'The instance PublicUrl is not an absolute http(s) URL, and no probe was sent.' }
+    }
+
+    $candidate = Join-WebAppProbeUrl -BaseUrl $BaseUrl -RoutePath $RoutePath -InstallationName $InstallationName
+    if ([string]::IsNullOrWhiteSpace($candidate)) {
+        return [pscustomobject]@{ Resolved = $false; Url = ''; Reason = 'No base address: omp.Hosts.BaseUrl and the instance PublicUrl are both empty, and no probe was sent.' }
+    }
+    return [pscustomobject]@{ Resolved = $true; Url = $candidate; Reason = '' }
+}
+
+# Combines a host base address with the instance route. The route mirrors
+# WebAppDeploymentService.ResolveRelativeIisAppPath: RoutePath wins, then
+# InstallationName unless it is the site-root 'portal', else the site root.
+# Returns '' when the base is not an absolute http(s) URL.
+function Join-WebAppProbeUrl {
+    param(
+        [string]$BaseUrl = '',
+        [string]$RoutePath = '',
+        [string]$InstallationName = ''
+    )
+    $base = Get-ProbeString $BaseUrl
+    $baseUri = $null
+    if (-not ([System.Uri]::TryCreate($base, [System.UriKind]::Absolute, [ref]$baseUri) -and
+        ($baseUri.Scheme -eq 'http' -or $baseUri.Scheme -eq 'https'))) {
+        return ''
+    }
+    $route = (Get-ProbeString $RoutePath).Trim('/').Trim('\').Replace('\', '/')
+    if ([string]::IsNullOrWhiteSpace($route)) {
+        $installation = Get-ProbeString $InstallationName
+        if (-not [string]::IsNullOrWhiteSpace($installation) -and
+            -not $installation.Equals('portal', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $route = $installation.Trim('/').Trim('\').Replace('\', '/')
+        }
+    }
+    $prefix = $base.TrimEnd('/')
+    if ([string]::IsNullOrWhiteSpace($route)) {
+        return $prefix + '/'
+    }
+    return $prefix + '/' + $route
+}
+
+# Classifies one HTTP status code. Returns @{ HealthClass; Unexpected }: codes
+# outside the known sets are reported explicitly (the caller records the code)
+# and conservatively classed NotHealthy.
+function Get-WebAppHealthClass {
+    param([int]$StatusCode)
+    if ($StatusCode -in @(200, 301, 302, 401, 403)) {
+        return [pscustomobject]@{ HealthClass = 'Started'; Unexpected = $false }
+    }
+    if ($StatusCode -ge 500 -and $StatusCode -le 599) {
+        return [pscustomobject]@{ HealthClass = 'NotHealthy'; Unexpected = $false }
+    }
+    return [pscustomobject]@{ HealthClass = 'NotHealthy'; Unexpected = $true }
+}
+
+# Requests one URL with a single GET: no redirects followed, no credentials
+# sent, no cookies kept, no proxy. Returns @{ HttpStatusCode; HealthClass;
+# Reason }: HttpStatusCode is $null when nothing answered, and Reason is a
+# fixed sentence (exception TYPE only, never the message or the URL) so the
+# snapshot stays report-safe.
+function Invoke-WebAppProbe {
+    param(
+        [string]$Url,
+        [int]$TimeoutSeconds
+    )
+    # System.Net.Http is not in the default Windows PowerShell 5.1 type set.
+    Add-Type -AssemblyName System.Net.Http
+    $handler = New-Object System.Net.Http.HttpClientHandler
+    $handler.AllowAutoRedirect = $false
+    $handler.UseCookies = $false
+    $handler.UseDefaultCredentials = $false
+    $handler.UseProxy = $false
+    $client = New-Object System.Net.Http.HttpClient($handler)
+    $client.Timeout = [System.TimeSpan]::FromSeconds([System.Math]::Max(1, $TimeoutSeconds))
+    try {
+        $response = $client.GetAsync($Url).GetAwaiter().GetResult()
+        try {
+            $code = [int]$response.StatusCode
+            $classification = Get-WebAppHealthClass -StatusCode $code
+            $reason = if ($classification.HealthClass -eq 'Started') { '' }
+                elseif ($classification.Unexpected) { 'Unexpected status (treated as not healthy).' }
+                else { 'Server error.' }
+            return [pscustomobject]@{
+                HttpStatusCode = $code
+                HealthClass    = $classification.HealthClass
+                Reason         = $reason
+            }
+        }
+        finally {
+            $response.Dispose()
+        }
+    }
+    catch [System.OperationCanceledException] {
+        return [pscustomobject]@{
+            HttpStatusCode = $null
+            HealthClass    = 'Unmeasured'
+            Reason         = 'No response within the probe timeout.'
+        }
+    }
+    catch {
+        return [pscustomobject]@{
+            HttpStatusCode = $null
+            HealthClass    = 'Unmeasured'
+            Reason         = ('No response (' + $_.Exception.GetType().Name + ').')
+        }
+    }
+    finally {
+        $client.Dispose()
+        $handler.Dispose()
+    }
+}
+
+# Probes every desired web app row once and returns one flat record per app:
+# @{ HostKey; AppInstanceKey; HealthClass; HttpStatusCode; Reason }. Only the
+# key and the code are recorded -- never the URL or a setting value.
+function Get-WebAppHealth {
+    param(
+        $ProbeRows,
+        [int]$TimeoutSeconds,
+        [string]$BaseUrlOverride = ''
+    )
+    $results = @()
+    foreach ($row in @($ProbeRows)) {
+        $hostKey = Get-ProbeString $row.HostKey
+        $appInstanceKey = Get-ProbeString $row.AppInstanceKey
+        $resolution = Resolve-WebAppProbeUrl `
+            -BaseUrl (Get-ProbeString $row.BaseUrl) `
+            -RoutePath (Get-ProbeString $row.RoutePath) `
+            -PublicUrl (Get-ProbeString $row.PublicUrl) `
+            -InstallationName (Get-ProbeString $row.InstallationName) `
+            -BaseUrlOverride $BaseUrlOverride
+        if (-not $resolution.Resolved) {
+            $results += [pscustomobject]@{
+                HostKey        = $hostKey
+                AppInstanceKey = $appInstanceKey
+                HealthClass    = 'Unmeasured'
+                HttpStatusCode = $null
+                Reason         = $resolution.Reason
+            }
+            continue
+        }
+        $probe = Invoke-WebAppProbe -Url $resolution.Url -TimeoutSeconds $TimeoutSeconds
+        $results += [pscustomobject]@{
+            HostKey        = $hostKey
+            AppInstanceKey = $appInstanceKey
+            HealthClass    = $probe.HealthClass
+            HttpStatusCode = $probe.HttpStatusCode
+            Reason         = $probe.Reason
+        }
+    }
+    return $results
+}
+
+# Exit-code contract: 0 converged, 2 not converged. (1 is reserved for "could
+# not answer" -- a failed query -- which surfaces as an unhandled error under
+# $ErrorActionPreference = 'Stop'.)
+function Get-DriftExitCode {
+    param([bool]$Converged)
+    if ($Converged) {
+        return 0
+    }
+    return 2
+}
+
+# Folds web health into the convergence verdict. Started changes nothing;
+# NotHealthy fails with the recorded code; Unmeasured fails as unknown
+# (UNVERIFIABLE philosophy: a gate that cannot reach an app must not pass it).
+# Returns @{ Converged; Notes }.
+function Merge-WebAppHealth {
+    param(
+        [bool]$Converged,
+        [string[]]$Notes,
+        $WebHealth
+    )
+    $merged = $Converged
+    $mergedNotes = @($Notes)
+    foreach ($entry in @($WebHealth)) {
+        if ($entry.HealthClass -eq 'Started') {
+            continue
+        }
+        $merged = $false
+        if ($entry.HealthClass -eq 'NotHealthy') {
+            $suffix = if ($entry.Reason) { ' ' + $entry.Reason } else { '' }
+            $mergedNotes += ("{0}: web app '{1}' is not healthy (HTTP {2}.{3})" -f `
+                $entry.HostKey, $entry.AppInstanceKey, $entry.HttpStatusCode, $suffix)
+        }
+        else {
+            $mergedNotes += ("{0}: web app '{1}' health is unknown ({2}) -- unknown is not healthy." -f `
+                $entry.HostKey, $entry.AppInstanceKey, $entry.Reason)
+        }
+    }
+    return [pscustomobject]@{ Converged = $merged; Notes = $mergedNotes }
+}
+
 # The identity-check columns are newer than some databases; mirror the Portal's
 # dynamic column probe so the summary works on both schema generations.
 $identityProbeSql = "SELECT CASE WHEN COL_LENGTH('omp.HostAppDeploymentStates','IdentityCheckStatus') IS NULL THEN 0 ELSE 1 END"
@@ -115,6 +385,11 @@ $workerVersionProbeSqlPerInstance = "SELECT CASE WHEN COL_LENGTH('omp.WorkerInst
 $workerVersionProbeSqlSummary = "SELECT CASE WHEN COL_LENGTH('omp.AppInstanceRuntimeStates','RuntimeArtifactId') IS NULL OR COL_LENGTH('omp.AppInstanceRuntimeStates','RuntimeHostArtifactId') IS NULL THEN 0 ELSE 1 END"
 
 function Get-DriftSnapshot {
+    param(
+        [switch]$IncludeWebHealth,
+        [int]$ProbeTimeoutSeconds = 10,
+        [string]$ProbeBaseUrl = ''
+    )
     $conn = Open-Connection
     try {
         $probe = $conn.CreateCommand()
@@ -126,6 +401,14 @@ function Get-DriftSnapshot {
         $hasWorkerInstanceStates = [int]$probe.ExecuteScalar() -eq 1
         $probe.CommandText = if ($hasWorkerInstanceStates) { $workerVersionProbeSqlPerInstance } else { $workerVersionProbeSqlSummary }
         $hasWorkerVersionColumns = [int]$probe.ExecuteScalar() -eq 1
+        $probe.CommandText = "SELECT CASE WHEN COL_LENGTH('omp.Hosts','BaseUrl') IS NULL THEN 0 ELSE 1 END"
+        $hasHostBaseUrl = [int]$probe.ExecuteScalar() -eq 1
+        $probe.CommandText = "SELECT CASE WHEN COL_LENGTH('omp.AppInstances','RoutePath') IS NULL THEN 0 ELSE 1 END"
+        $hasRoutePath = [int]$probe.ExecuteScalar() -eq 1
+        $probe.CommandText = "SELECT CASE WHEN COL_LENGTH('omp.AppInstances','PublicUrl') IS NULL THEN 0 ELSE 1 END"
+        $hasPublicUrl = [int]$probe.ExecuteScalar() -eq 1
+        $probe.CommandText = "SELECT CASE WHEN COL_LENGTH('omp.AppInstances','InstallationName') IS NULL THEN 0 ELSE 1 END"
+        $hasInstallationName = [int]$probe.ExecuteScalar() -eq 1
 
         $identityWarning = if ($hasIdentity) { "state.IdentityCheckStatus IN (N'ManualActionRequired', N'WaitingForPortalAdminApproval')" } else { '1 = 0' }
         # R12-F5. The HostAgent writes non-blocking deployment warnings (an OmpAuth
@@ -589,10 +872,83 @@ FROM AllRows
 ORDER BY CASE WHEN Issue IS NULL THEN 1 ELSE 0 END, HostKey, PackageType, AppKey, WorkerInstanceKey;
 "@
 
+        # Web health probe set. The DesiredTemplateApps CTE is the same
+        # placement the version picture in $summarySql uses (copied so the probe
+        # set equals the version set): only materialized web-app rows are
+        # probed, because the route lives on the omp.AppInstances row. A
+        # desired app with no materialized row has no route yet; its Pending
+        # state already fails convergence, so the probe skips it instead of
+        # double-counting.
+        $baseUrlColumn = if ($hasHostBaseUrl) { 'h.BaseUrl' } else { 'CAST(NULL AS nvarchar(300))' }
+        $routePathColumn = if ($hasRoutePath) { 'appInstance.RoutePath' } else { 'CAST(NULL AS nvarchar(256))' }
+        $publicUrlColumn = if ($hasPublicUrl) { 'appInstance.PublicUrl' } else { 'CAST(NULL AS nvarchar(500))' }
+        $installationNameColumn = if ($hasInstallationName) { 'appInstance.InstallationName' } else { 'CAST(NULL AS nvarchar(150))' }
+        $webProbeSql = @"
+WITH DesiredTemplateApps AS
+(
+    SELECT h.HostId, h.HostKey, mi.ModuleInstanceId, tai.AppId, tai.AppInstanceKey,
+           tai.DesiredArtifactId, desiredArtifact.PackageType AS DesiredPackageType,
+           tai.InstanceTemplateHostId, tai.TargetHostTemplateId
+    FROM omp.Hosts h
+    INNER JOIN omp.Instances i ON i.InstanceId = h.InstanceId
+    INNER JOIN omp.InstanceTemplates it ON it.InstanceTemplateId = i.InstanceTemplateId
+    INNER JOIN omp.InstanceTemplateModuleInstances tmi
+        ON tmi.InstanceTemplateId = it.InstanceTemplateId AND tmi.IsEnabled = 1
+    INNER JOIN omp.ModuleInstances mi
+        ON mi.InstanceId = i.InstanceId AND mi.ModuleInstanceKey = tmi.ModuleInstanceKey AND mi.IsEnabled = 1
+    INNER JOIN omp.InstanceTemplateAppInstances tai
+        ON tai.InstanceTemplateModuleInstanceId = tmi.InstanceTemplateModuleInstanceId
+       AND tai.IsEnabled = 1 AND tai.IsAllowed = 1 AND tai.DesiredState = 1
+    INNER JOIN omp.Apps app ON app.AppId = tai.AppId AND app.IsEnabled = 1
+    INNER JOIN omp.Artifacts desiredArtifact
+        ON desiredArtifact.ArtifactId = tai.DesiredArtifactId
+       AND desiredArtifact.IsEnabled = 1
+       AND desiredArtifact.PackageType IN (N'web-app', N'service-app')
+    LEFT JOIN omp.InstanceTemplateHosts pinnedHost
+        ON pinnedHost.InstanceTemplateHostId = tai.InstanceTemplateHostId AND pinnedHost.IsEnabled = 1
+    WHERE h.IsEnabled = 1 AND i.IsEnabled = 1 AND it.IsEnabled = 1
+      $hostFilter
+      AND
+      (
+          (tai.InstanceTemplateHostId IS NOT NULL AND pinnedHost.HostKey = h.HostKey
+           AND EXISTS (SELECT 1 FROM omp.HostDeploymentAssignments assignment
+                       WHERE assignment.HostId = h.HostId AND assignment.HostTemplateId = pinnedHost.HostTemplateId AND assignment.IsActive = 1))
+          OR (tai.InstanceTemplateHostId IS NULL AND tai.TargetHostTemplateId IS NULL AND desiredArtifact.PackageType = N'web-app')
+          OR (tai.InstanceTemplateHostId IS NULL AND tai.TargetHostTemplateId IS NOT NULL
+              AND EXISTS (SELECT 1 FROM omp.HostDeploymentAssignments assignment
+                          WHERE assignment.HostId = h.HostId AND assignment.HostTemplateId = tai.TargetHostTemplateId AND assignment.IsActive = 1))
+      )
+),
+MaterializedWebApps AS
+(
+    SELECT h.HostKey, $baseUrlColumn AS BaseUrl, appInstance.AppInstanceKey,
+           $routePathColumn AS RoutePath, $publicUrlColumn AS PublicUrl,
+           $installationNameColumn AS InstallationName
+    FROM DesiredTemplateApps desired
+    INNER JOIN omp.Hosts h ON h.HostId = desired.HostId
+    INNER JOIN omp.AppInstances appInstance
+        ON appInstance.ModuleInstanceId = desired.ModuleInstanceId
+       AND appInstance.AppId = desired.AppId AND appInstance.AppInstanceKey = desired.AppInstanceKey
+       AND appInstance.IsEnabled = 1 AND appInstance.IsAllowed = 1 AND appInstance.DesiredState = 1
+       AND ((desired.InstanceTemplateHostId IS NOT NULL AND appInstance.HostId = desired.HostId)
+            OR (desired.InstanceTemplateHostId IS NULL AND appInstance.HostId IS NULL
+                AND ISNULL(appInstance.TargetHostTemplateId, -1) = ISNULL(desired.TargetHostTemplateId, -1)))
+    WHERE desired.DesiredPackageType = N'web-app'
+)
+SELECT HostKey, BaseUrl, AppInstanceKey, RoutePath, PublicUrl, InstallationName
+FROM MaterializedWebApps
+ORDER BY HostKey, AppInstanceKey;
+"@
+
         $summary = Invoke-Query $conn $summarySql
         $artifacts = Invoke-Query $conn $artifactSql
         $workers = Invoke-Query $conn $workerSql
         $requirementCoverage = Invoke-Query $conn $requirementCoverageSql
+        $webHealth = @()
+        if ($IncludeWebHealth) {
+            $probeRows = Invoke-Query $conn $webProbeSql
+            $webHealth = @(Get-WebAppHealth -ProbeRows $probeRows -TimeoutSeconds $ProbeTimeoutSeconds -BaseUrlOverride $ProbeBaseUrl)
+        }
 
         # Converged is a claim about hosts that were examined. Zero rows means no enabled
         # host matched -- a wrong -HostKey, a disabled host, an empty database -- and
@@ -667,6 +1023,11 @@ ORDER BY CASE WHEN Issue IS NULL THEN 1 ELSE 0 END, HostKey, PackageType, AppKey
         if ($artifacts.Rows.Count -gt 0 -or $workerIssueRows.Count -gt 0 -or $requirementSplitRows.Count -gt 0) {
             $converged = $false
         }
+        # Web health governs convergence like every other witness (see the
+        # header): Merge-WebAppHealth folds it into the verdict.
+        $webMerge = Merge-WebAppHealth -Converged $converged -Notes $notes -WebHealth $webHealth
+        $converged = [bool]$webMerge.Converged
+        $notes = @($webMerge.Notes)
         foreach ($workerIssue in $workerIssueRows) {
             $notes += ("{0}: {1} {2}/{3} -- {4}" -f `
                 $workerIssue.HostKey, $workerIssue.PackageType, $workerIssue.AppKey,
@@ -690,6 +1051,11 @@ ORDER BY CASE WHEN Issue IS NULL THEN 1 ELSE 0 END, HostKey, PackageType, AppKey
             # absent from the output (R12-F2).
             Workers    = @($workers | Select-Object HostKey, PackageType, AppKey, AppInstanceKey, WorkerInstanceKey, DesiredVersion, RuntimeVersion, ProvisioningState, ObservedState, StateAgeSeconds, StartedUtc, LastExitCode, StatusMessage, Issue)
             WorkerIssues = @($workerIssueRows | Select-Object HostKey, PackageType, AppKey, AppInstanceKey, WorkerInstanceKey, DesiredVersion, RuntimeVersion, ProvisioningState, ObservedState, StateAgeSeconds, StatusMessage, Issue)
+            # One record per desired web app, healthy ones included: an app
+            # nobody can reach must not be able to pass for healthy by being
+            # absent from the output. Only appended to, never renamed: the
+            # fields above are consumed by DEV dashboards.
+            WebHealth = @($webHealth | Select-Object HostKey, AppInstanceKey, HealthClass, HttpStatusCode, Reason)
         }
     }
     finally {
@@ -710,6 +1076,10 @@ function Write-Snapshot {
     }
     Write-Host ''
     $Snapshot.Hosts | Format-Table HostKey, DesiredApps, InSync, Pending, Failed, Warnings, Unclassified, HostAgentDesired, HostAgentCurrent, HostAgentUpgradePending, HostAgentAgeSeconds, OldestAppStateAgeSeconds -AutoSize | Out-String -Width 240 | Write-Host
+    if (@($Snapshot.WebHealth).Count -gt 0) {
+        Write-Host 'Web app health (one GET per app, no redirects followed):'
+        $Snapshot.WebHealth | Format-Table HostKey, AppInstanceKey, HealthClass, HttpStatusCode, Reason -AutoSize | Out-String -Width 240 | Write-Host
+    }
     if ($Snapshot.ArtifactIssues.Count -gt 0) {
         Write-Host 'Artifact provisioning issues (state<>2 or error):'
         $Snapshot.ArtifactIssues | Format-Table HostKey, PackageType, TargetName, Version, ProvisioningState, LastError -AutoSize | Out-String -Width 240 | Write-Host
@@ -727,23 +1097,32 @@ function Write-Snapshot {
     }
 }
 
+# Pester suites dot-source this script to exercise the probe functions without
+# a database; InvocationName is '.' only then. Define functions, run nothing.
+if ($MyInvocation.InvocationName -eq '.') {
+    return
+}
+
 if (-not $Wait) {
-    $snapshot = Get-DriftSnapshot
+    $snapshot = Get-DriftSnapshot -IncludeWebHealth -ProbeTimeoutSeconds $ProbeTimeoutSeconds -ProbeBaseUrl $ProbeBaseUrl
     Write-Snapshot $snapshot
-    if ($snapshot.Converged) { exit 0 } else { exit 2 }
+    exit (Get-DriftExitCode -Converged $snapshot.Converged)
 }
 
 $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
 while ($true) {
     $snapshot = Get-DriftSnapshot
     if ($snapshot.Converged) {
-        Write-Snapshot $snapshot
-        exit 0
+        # One probe pass, now that the version picture converged (never on
+        # every poll): its verdict governs the exit code.
+        $probed = Get-DriftSnapshot -IncludeWebHealth -ProbeTimeoutSeconds $ProbeTimeoutSeconds -ProbeBaseUrl $ProbeBaseUrl
+        Write-Snapshot $probed
+        exit (Get-DriftExitCode -Converged $probed.Converged)
     }
 
     if ((Get-Date) -ge $deadline) {
         Write-Snapshot $snapshot
-        Write-Warning "Deployment did not converge within $TimeoutSeconds seconds."
+        Write-Warning "Deployment did not converge within $TimeoutSeconds seconds (web health was not probed because the version picture never converged)."
         exit 2
     }
 
