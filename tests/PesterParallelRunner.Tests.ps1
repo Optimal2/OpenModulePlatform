@@ -309,9 +309,9 @@ Describe 'hanging fixture' {
         }
         catch {
         }
-        if (-not [string]::IsNullOrEmpty($env:OMP_CHILD_LOG_FILE)) {
-            [System.IO.File]::AppendAllText($env:OMP_CHILD_LOG_FILE, ($marker + [Environment]::NewLine))
-        }
+        # No fixture write to the child log file: the child writer owns it
+        # with an exclusive lock. The marker travels via stdout instead
+        # ([Console]::Out reaches the redirected pipe on both engines).
         $grandchild = Start-Process -WindowStyle Hidden -FilePath (Join-Path $env:SystemRoot 'System32\ping.exe') -ArgumentList @('-n', '100000', '127.0.0.1') -PassThru
         if (-not [string]::IsNullOrEmpty($proofDir)) {
             [System.IO.File]::WriteAllText((Join-Path $proofDir 'hang-grandchild-pid.txt'), ([string]$grandchild.Id))

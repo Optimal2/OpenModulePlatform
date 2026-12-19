@@ -428,14 +428,21 @@ By default the runner partitions the inventoried suites longest-first across
 3 hidden, non-interactive child processes under the same engine (`-MaxParallel 3`)
 and applies every guard above over the combined result; the module-cache
 restore happens once in the parent before fan-out. A crashed or killed child
-fails the gate: a missing result is never treated as zero failures. When a child
+fails the gate: a missing result is never treated as zero failures. Each child
+also gets a per-child wall-clock limit (`-ChildTimeoutSeconds`, default 1800 s,
+about 2.6x the slowest measured child): a child still running when its own
+limit expires is killed together with its whole process tree and fails the
+gate, naming its assigned suites and printing the log it produced so far.
+The child appends its own progress lines to its log file while it runs, so the
+tail is available even when the child never exits. When a child
 fails, the parent prints the last 300 lines of that child log into its own
 output (labelled with the child number and its suites), so the reason survives on
 CI where the TEMP logs are gone. The parent prints per-suite seconds and the
 wall-clock total, so later runs give before/after numbers per suite.
 `-MaxParallel 1` runs every suite sequentially in the current process (no child
-process), which is the historical behavior and stays useful for bisecting a
-failure. The child mode is a hidden parameter of `run-script-tests.ps1` itself,
+process, so the time limit does not apply there), which is the historical
+behavior and stays useful for bisecting a failure. The child mode is a hidden
+parameter of `run-script-tests.ps1` itself,
 so no new shared file was needed and the runner stays repository-agnostic.
 
 `assert-tests-executed.ps1` is the zero-execution gate for VSTest TRX results.

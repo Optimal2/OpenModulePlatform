@@ -140,7 +140,10 @@ in the per-repo table.
   runs sequentially in-process) and holds every inventory and per-container
   guard over the combined result; a failed child log tail (last 300 lines,
   labelled with the child number) is printed into the parent output, and the
-  parent prints per-suite seconds and the wall-clock total.
+  parent prints per-suite seconds and the wall-clock total. Each child gets a
+  per-child wall-clock limit (`-ChildTimeoutSeconds`, default 1800 s, about
+  2.6x the slowest measured child): an over-limit child is killed with its
+  whole process tree and fails the gate with its log so far.
 - **Zero-execution gate:** VSTest exits 0 when a filter matches nothing, so
   `assert-tests-executed.ps1` parses every `.trx` and fails when `executed == 0` (with
   `-RequirePerFile`, when any single file shows 0), when a `.trx` lacks `ResultSummary/Counters`,
