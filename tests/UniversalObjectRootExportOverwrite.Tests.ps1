@@ -31,6 +31,7 @@ Describe 'export-universal-object-root.ps1 never overwrites an existing package'
 
 Describe 'export-universal-object-root.ps1 leaves no half-written package behind' {
     BeforeAll {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
         $exportScript = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\omp\export-universal-object-root.ps1'
 
         function New-ObjectRoot {

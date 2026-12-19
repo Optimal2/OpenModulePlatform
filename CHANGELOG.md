@@ -17,6 +17,13 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Added
 
+- **Parallel Pester suites.** `scripts/omp/run-script-tests.ps1` partitions the
+  inventoried suites longest-first across 3 hidden, non-interactive child
+  `powershell.exe` processes by default (`-MaxParallel 3`; `-MaxParallel 1`
+  runs sequentially in-process). The module-cache restore happens once in the
+  parent before fan-out, every inventory and per-container guard holds over
+  the combined result, and a crashed or killed child fails the gate. The
+  parent prints per-suite seconds and the wall-clock total.
 - **Retired web app settings.** Artifact packages can declare intentional
   `appsettings.json` removals in `appsettings.retired-keys.json`. HostAgent keeps
   failing deployments on undeclared losses and uses the declaration only for the

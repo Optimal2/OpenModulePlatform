@@ -424,6 +424,18 @@ time) or when zero tests passed, and it guards the suite inventory:
 Pester step: a repository that runs Pester suites copies both verbatim, and
 Check 15 (`validate-shared-scripts.ps1`) holds the copies identical.
 
+By default the runner partitions the inventoried suites longest-first across
+3 hidden, non-interactive child `powershell.exe` processes (`-MaxParallel 3`)
+and applies every guard above over the combined result; the module-cache
+restore happens once in the parent before fan-out. A crashed or killed child
+fails the gate: a missing result is never treated as zero failures. The
+parent prints per-suite seconds and the wall-clock total, so later runs give
+before/after numbers per suite. `-MaxParallel 1` runs every suite
+sequentially in the current process (no child process), which is the
+historical behavior and stays useful for bisecting a failure. The child mode
+is a hidden parameter of `run-script-tests.ps1` itself, so no new shared file
+was needed and the runner stays repository-agnostic.
+
 `assert-tests-executed.ps1` is the zero-execution gate for VSTest TRX results.
 VSTest exits 0 even when a `--filter` matches nothing, so a green test step
 does not prove anything ran. The gate parses every `*.trx` file in a results

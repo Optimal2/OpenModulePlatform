@@ -135,6 +135,11 @@ in the per-repo table.
   runner with `shell: powershell` (Windows PowerShell 5.1) because one suite spawns child
   `powershell.exe` processes; the local gate (`scripts/local-ci.ps1`) runs it in the current
   shell, which the pinned runner supports for both Windows PowerShell and pwsh.
+  The runner partitions the suites longest-first across 3 hidden child
+  `powershell.exe` processes by default (`-MaxParallel 3`, `-MaxParallel 1`
+  runs sequentially in-process) and holds every inventory and per-container
+  guard over the combined result; the parent prints per-suite seconds and the
+  wall-clock total.
 - **Zero-execution gate:** VSTest exits 0 when a filter matches nothing, so
   `assert-tests-executed.ps1` parses every `.trx` and fails when `executed == 0` (with
   `-RequirePerFile`, when any single file shows 0), when a `.trx` lacks `ResultSummary/Counters`,

@@ -126,6 +126,7 @@ function Add-ProvenanceConsumerState {
     if ($ReusedPackage) {
         $artifacts = Join-Path $ConsumerRoot 'artifacts'
         New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
+        Add-Type -AssemblyName System.IO.Compression
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zipPath = Join-Path $artifacts 'provmod__provapp__web-app__prov-target__1.0.0.zip'
         $archive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
@@ -398,6 +399,7 @@ function Read-UniversalManifest {
         [Parameter(Mandatory = $true)][string]$PackagePath
     )
 
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [System.IO.Compression.ZipFile]::OpenRead($PackagePath)
     try {
@@ -424,6 +426,7 @@ function Read-ArtifactManifest {
         [Parameter(Mandatory = $true)][string]$PackagePath
     )
 
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [System.IO.Compression.ZipFile]::OpenRead($PackagePath)
     try {
