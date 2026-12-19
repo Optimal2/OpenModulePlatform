@@ -925,6 +925,7 @@ internal static partial class Program
                 continue;
             }
 
+            using var timing = new PackageTiming($"source-update {displayName}");
             progress?.Invoke($"Updating source repository {displayName}...");
             ProcessResult result;
             try

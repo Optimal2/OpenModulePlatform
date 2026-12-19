@@ -1688,7 +1688,8 @@ internal static partial class Program
             // refresh uses BEFORE the runner is compared: a clone that is behind origin
             // otherwise refuses a runner built from origin, and the refresh that would
             // update the clone never runs. Checked before anything is refreshed or built.
-            var runnerFreshness = RunnerSourceStamp.RefreshSourcesAndEvaluate(
+            using var total = new PackageTiming("refresh-and-stage", Report);
+            var runnerFreshness = PackageTiming.Measure("runner-source-check", () => RunnerSourceStamp.RefreshSourcesAndEvaluate(
                 Environment.ProcessPath,
                 _payloadRoot,
                 RunnerSourceStamp.FindRepositoryRoot(ResolveDeveloperSourceRoots(throwIfMissing: false)),
@@ -1698,7 +1699,7 @@ internal static partial class Program
                     message => Report("> " + message),
                     message => Report("> " + message),
                     throwOnFailure: false),
-                message => Report("> " + message));
+                message => Report("> " + message)));
             Report("> " + runnerFreshness.Message);
             if (runnerFreshness.Refuse)
             {
@@ -1718,7 +1719,8 @@ internal static partial class Program
             else
             {
                 Report("> Step 1/3 refresh: updating the installer data folder from the configured source repositories.");
-                var sync = await SyncDeveloperPackageObjectsCoreAsync(progress, quickMode, signing);
+                var sync = await PackageTiming.MeasureAsync("refresh", () =>
+                    SyncDeveloperPackageObjectsCoreAsync(progress, quickMode, signing));
                 foreach (var line in sync.Lines)
                 {
                     Report(line);
@@ -1743,9 +1745,8 @@ internal static partial class Program
             // ships in the same package) are left out here, inside the one
             // core every refresh-and-stage surface shares, so full and fast,
             // GUI and command line all build the same package.
-            var candidates = await CollectGlobalPackageCandidatesAsync(
-                _payloadRoot,
-                message => Report("> " + message));
+            var candidates = await PackageTiming.MeasureAsync("candidate-collection", () =>
+                CollectGlobalPackageCandidatesAsync(_payloadRoot, message => Report("> " + message)));
             if (candidates.Count == 0)
             {
                 Report("> No global package objects were found in the object archive; nothing to package.");
@@ -1762,7 +1763,7 @@ internal static partial class Program
             PackageLibraryDefinitionGateReport? libraryGate;
             try
             {
-                libraryGate = await TryEvaluatePackageLibraryGateAsync();
+                libraryGate = await PackageTiming.MeasureAsync("library-gate", TryEvaluatePackageLibraryGateAsync);
             }
             catch (Exception ex) when (ex is IOException or JsonException or SystemException)
             {
@@ -1822,6 +1823,7 @@ internal static partial class Program
             UniversalPackageBuildResult result;
             try
             {
+                using var write = new PackageTiming("package-write");
                 result = CreateUniversalPackageZip(request, message => Report("> Warning: " + message), signing);
             }
             catch (OutputFileExistsException ex)
@@ -1846,11 +1848,13 @@ internal static partial class Program
             // source version is OLDER than the installed one" - never "same version,
             // different content" - so same-version content changes passed the gate
             // and were only caught by the import.
-            var preStageMeasurement = await MeasurePreStageArtifactContentAsync(result.PackagePath);
-            var preStageVerdict = PreStageVersionGate.Evaluate(
-                preStageMeasurement.Components,
-                preStageMeasurement.DatabaseChecked,
-                preStageMeasurement.DatabaseFailure);
+            var preStageMeasurement = await PackageTiming.MeasureAsync("pre-stage-content-check", () =>
+                MeasurePreStageArtifactContentAsync(result.PackagePath));
+            var preStageVerdict = PackageTiming.Measure("pre-stage-version-gate", () =>
+                PreStageVersionGate.Evaluate(
+                    preStageMeasurement.Components,
+                    preStageMeasurement.DatabaseChecked,
+                    preStageMeasurement.DatabaseFailure));
             Report(
                 $"> Pre-stage content check: {preStageMeasurement.Components.Count} artifact package(s), "
                 + $"{preStageMeasurement.Components.Count(component => !string.IsNullOrWhiteSpace(component.PackageSha256))} "
@@ -1883,6 +1887,7 @@ internal static partial class Program
 
             try
             {
+                using var stage = new PackageTiming("staging");
                 NoOverwriteFile.Copy(outputPath, importTarget);
             }
             catch (OutputFileExistsException ex)
@@ -1909,6 +1914,7 @@ internal static partial class Program
             var imported = false;
             if (waitForImportSeconds > 0)
             {
+                using var wait = new PackageTiming("import-wait");
                 imported = await WaitForHostAgentImportAsync(
                     importRoot,
                     importTarget,
@@ -3298,6 +3304,7 @@ internal static partial class Program
             IReadOnlyDictionary<string, ReleaseArtifactPackagePlan>? releaseArtifactPlans = null;
             if (signing is not null)
             {
+                using var gate = new PackageTiming("release-identity-gate");
                 Report("Checking registered artifact identities before release signing...");
                 releaseArtifactPlans = PlanReleaseArtifactPackages(sourceComponents, artifactSearchRoots, lines, signing);
                 await EnforceReleaseVersionGateAsync(releaseArtifactPlans.Values, lines);
@@ -3317,8 +3324,16 @@ internal static partial class Program
 
             lines.Add(string.Empty);
             lines.Add("Artifact packages:");
+            var restores = new DotNetRestorePlan(
+                (root, key) => sourceComponents
+                    .Where(c => c.SourceRoot == root && c.RepositoryKey == key && !string.IsNullOrWhiteSpace(c.ProjectPath))
+                    .Where(c => releaseArtifactPlans is null ||
+                        releaseArtifactPlans[GetArtifactPackageFileName(c)].ReusablePackagePath is null)
+                    .Select(ResolveComponentProjectFile),
+                message => lines.Add($"  BUILD   {message}"));
             foreach (var component in sourceComponents)
             {
+                using var refresh = new PackageTiming($"artifact-refresh {component.RepositoryKey} {component.ComponentKey}");
                 Report($"Syncing artifact package {component.ComponentKey} {component.Version}...");
                 var packageName = GetArtifactPackageFileName(component);
                 var expectedTarget = component.RelativePathTemplate.Replace("{version}", component.Version, StringComparison.OrdinalIgnoreCase);
@@ -3330,7 +3345,7 @@ internal static partial class Program
                     var expectedSource = $"data/global/artifacts/{packageName}";
                     var payloadPath = ResolvePackagePath(expectedSource);
                     var signedPackage = ResolveReleaseArtifactPackage(
-                        releaseArtifactPlans![packageName], lines, signing);
+                        releaseArtifactPlans![packageName], lines, restores, signing);
                     var copied = CopyFileIfDifferent(signedPackage, libraryPath);
                     CopyArtifactBuildStampIfPresent(signedPackage, libraryPath);
                     if (current is not null)
@@ -3387,7 +3402,7 @@ internal static partial class Program
                                 component,
                                 packageName,
                                 artifactSearchRoots,
-                                builtPackages,
+                                builtPackages, restores,
                                 lines,
                                 existingPackagePath: File.Exists(payloadPath) ? payloadPath : null);
                             if (sourcePackage is null)
@@ -3464,7 +3479,7 @@ internal static partial class Program
                             component,
                             packageName,
                             artifactSearchRoots,
-                            builtPackages,
+                            builtPackages, restores,
                             lines,
                             existingPackagePath: payloadPath);
 
@@ -3544,7 +3559,7 @@ internal static partial class Program
                             component,
                             packageName,
                             artifactSearchRoots,
-                            builtPackages,
+                            builtPackages, restores,
                             lines,
                             existingPackagePath: currentSourcePath);
 
@@ -3589,7 +3604,7 @@ internal static partial class Program
                             component,
                             packageName,
                             artifactSearchRoots,
-                            builtPackages,
+                            builtPackages, restores,
                             lines,
                             existingPackagePath: null);
                         if (sourcePackage is null)
@@ -3630,7 +3645,7 @@ internal static partial class Program
                         component,
                         packageName,
                         artifactSearchRoots,
-                        builtPackages,
+                        builtPackages, restores,
                         lines,
                         existingPackagePath: libraryPath);
 
@@ -3658,7 +3673,7 @@ internal static partial class Program
                         component,
                         packageName,
                         artifactSearchRoots,
-                        builtPackages,
+                        builtPackages, restores,
                         lines,
                         existingPackagePath: null);
                     if (sourcePackage is null)
@@ -4996,6 +5011,7 @@ internal static partial class Program
             string packageName,
             IReadOnlyList<string> artifactSearchRoots,
             Dictionary<string, string?> builtPackages,
+            DotNetRestorePlan restores,
             List<string> lines,
             string? existingPackagePath)
         {
@@ -5014,7 +5030,7 @@ internal static partial class Program
 
                 WarnWhenRebuildingUnbumpedVersion(component, existingPackagePath, lines);
 
-                builtPackage = TryBuildSourceArtifactPackage(component, packageName, lines);
+                builtPackage = TryBuildSourceArtifactPackage(component, packageName, lines, restores);
                 builtPackages[packageName] = builtPackage;
                 if (builtPackage is not null)
                 {
@@ -5029,6 +5045,7 @@ internal static partial class Program
             ManifestComponent component,
             string packageName,
             List<string> lines,
+            DotNetRestorePlan restores,
             ReleaseComponentSigning? signing = null)
         {
             if (string.IsNullOrWhiteSpace(component.ProjectPath))
@@ -5037,6 +5054,7 @@ internal static partial class Program
                 return null;
             }
 
+            using var build = new PackageTiming($"component-build {component.ComponentKey}");
             var outputRoot = ResolveSelectiveArtifactOutputRoot(component);
             var destination = Path.Join(outputRoot, packageName);
             var tempRoot = Path.Join(
@@ -5052,11 +5070,9 @@ internal static partial class Program
                 {
                     lines.Add($"  BUILD   {component.ComponentKey}: publishing {GetDisplayPath(component.SourceRoot, projectFile)}.");
                     var arguments = BuildDeterministicDotNetPublishArguments(component, projectFile, publishRoot);
-                    if (signing is not null)
-                    {
-                        arguments = [.. arguments, "--disable-build-servers"];
-                    }
+                    arguments = restores.PreparePublish(component.SourceRoot, component.RepositoryKey, arguments, signing is not null);
 
+                    using var publish = new PackageTiming($"dotnet-restore-publish {component.ComponentKey}");
                     RunProcess(
                         "dotnet",
                         arguments,
@@ -5076,7 +5092,11 @@ internal static partial class Program
 
                 OpenDocViewerArtifactIntegrity.Apply(publishRoot);
                 RemoveRuntimeConfigurationFiles(publishRoot);
-                signing?.Sign(publishRoot, lines.Add);
+                if (signing is not null)
+                {
+                    using var sign = new PackageTiming($"component-sign {component.ComponentKey}");
+                    signing.Sign(publishRoot, lines.Add);
+                }
                 var configurationFiles = ReadArtifactConfigurationFilesForBuild(component);
                 var packagePath = signing is null ? destination : Path.Join(tempRoot, packageName);
                 new ArtifactPackageWriter().CreateFromPayloadDirectory(
@@ -5170,6 +5190,7 @@ internal static partial class Program
         private string ResolveReleaseArtifactPackage(
             ReleaseArtifactPackagePlan plan,
             List<string> lines,
+            DotNetRestorePlan restores,
             ReleaseComponentSigning signing)
         {
             if (plan.ReusablePackagePath is not null)
@@ -5177,7 +5198,7 @@ internal static partial class Program
                 return plan.ReusablePackagePath;
             }
 
-            return TryBuildSourceArtifactPackage(plan.Component, plan.PackageName, lines, signing)
+            return TryBuildSourceArtifactPackage(plan.Component, plan.PackageName, lines, restores, signing)
                 ?? throw new InvalidOperationException($"Could not build release artifact {plan.PackageName} from its declared project.");
         }
 
@@ -5308,15 +5329,25 @@ internal static partial class Program
             string publishRoot,
             List<string> lines)
         {
-            var packageLockPath = Path.Join(projectDirectory, "package-lock.json");
-            if (File.Exists(packageLockPath))
-            {
-                lines.Add($"  BUILD   {component.ComponentKey}: restoring npm packages in {GetDisplayPath(component.SourceRoot, projectDirectory)}.");
-                RunNpm(["ci"], workingDirectory: projectDirectory);
-            }
+            NpmRestore.Ensure(projectDirectory, () =>
+                {
+                    using var versions = JsonDocument.Parse(RunNpm(["--versions", "--json"], projectDirectory));
+                    var root = versions.RootElement;
+                    return (root.TryGetProperty("node", out var node) ? node.GetString() ?? "" : "",
+                        root.TryGetProperty("npm", out var npm) ? npm.GetString() ?? "" : "");
+                },
+                () =>
+                {
+                    using var restore = new PackageTiming($"npm-restore {component.ComponentKey}");
+                    RunNpm(["ci"], projectDirectory);
+                },
+                message => lines.Add($"  BUILD   {component.ComponentKey}: {message}"));
 
             lines.Add($"  BUILD   {component.ComponentKey}: running npm build in {GetDisplayPath(component.SourceRoot, projectDirectory)}.");
-            RunNpm(["run", "build"], workingDirectory: projectDirectory);
+            using (new PackageTiming($"npm-build {component.ComponentKey}"))
+            {
+                RunNpm(["run", "build"], workingDirectory: projectDirectory);
+            }
 
             var distPath = Path.Join(projectDirectory, "dist");
             if (!Directory.Exists(distPath))
@@ -5327,7 +5358,7 @@ internal static partial class Program
             CopyDirectory(distPath, publishRoot);
         }
 
-        private static void RunNpm(
+        private static string RunNpm(
             IReadOnlyList<string> arguments,
             string workingDirectory)
         {
@@ -5335,11 +5366,10 @@ internal static partial class Program
                 && TryResolveNodeBackedNpm(out var nodePath, out var npmCliPath))
             {
                 // npm.cmd probes project-local npm installations on Windows; invoking the global CLI through node avoids stale node_modules\npm shims.
-                RunProcess(nodePath, [npmCliPath, .. arguments], workingDirectory: workingDirectory);
-                return;
+                return RunProcess(nodePath, [npmCliPath, .. arguments], workingDirectory: workingDirectory).StdOut;
             }
 
-            RunProcess(OperatingSystem.IsWindows() ? "npm.cmd" : "npm", arguments, workingDirectory: workingDirectory);
+            return RunProcess(OperatingSystem.IsWindows() ? "npm.cmd" : "npm", arguments, workingDirectory: workingDirectory).StdOut;
         }
 
         private static bool TryResolveNodeBackedNpm(

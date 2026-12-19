@@ -172,6 +172,7 @@ internal static partial class PreStageArtifactContentProbe
             var packagePath = Path.Join(workPath, "package.zip");
             entry.ExtractToFile(packagePath, overwrite: true);
             var package = new ArtifactPackageExtractor().Extract(packagePath, Path.Join(workPath, "content"));
+            using var timing = new PackageTiming($"content-hash {entry.Name}");
             var canonicalSha256 = await ArtifactHash.ComputeSha256Async(package.ArtifactContentPath, cancellationToken);
             var match = await ArtifactRegisteredHash.MatchAsync(
                 package.ArtifactContentPath,
