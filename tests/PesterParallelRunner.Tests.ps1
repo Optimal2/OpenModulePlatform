@@ -273,3 +273,102 @@ Describe 'run-script-tests parallel: red fixtures' {
         }
     }
 }
+
+Describe 'run-script-tests parallel: hanging child time limit' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'PesterBootstrap.TestHelpers.ps1')
+        . (Join-Path $PSScriptRoot 'PesterParallelRunner.TestHelpers.ps1')
+    }
+
+    It 'Kills a hanging parallel child within the per-child time limit' {
+        Skip-UnlessPinnedPesterSeedAvailable
+        $marker = 'OMP-HANG-MARKER-7b3e1a9c'
+        $proofDir = New-TestDirectory
+        $previousProofDir = $env:OMP_HANG_PROOF_DIR
+        $env:OMP_HANG_PROOF_DIR = $proofDir
+        $testsDir = $null
+        try {
+            # Literal template: single-quoted here-string, so nothing expands
+            # here; the marker token is replaced below.
+            $hangTemplate = @'
+Describe 'hanging fixture' {
+    It 'hangs forever' {
+        $marker = 'HANGMARKER'
+        $proofDir = $env:OMP_HANG_PROOF_DIR
+        if (-not [string]::IsNullOrEmpty($proofDir)) {
+            [System.IO.File]::AppendAllText((Join-Path $proofDir 'hang-marker.log'), ($marker + [Environment]::NewLine))
+            [System.IO.File]::WriteAllText((Join-Path $proofDir 'hang-child-pid.txt'), ([string]$PID))
+        }
+        try {
+            Write-Host $marker
+        }
+        catch {
+        }
+        try {
+            [Console]::Out.WriteLine($marker)
+        }
+        catch {
+        }
+        if (-not [string]::IsNullOrEmpty($env:OMP_CHILD_LOG_FILE)) {
+            [System.IO.File]::AppendAllText($env:OMP_CHILD_LOG_FILE, ($marker + [Environment]::NewLine))
+        }
+        $grandchild = Start-Process -WindowStyle Hidden -FilePath (Join-Path $env:SystemRoot 'System32\ping.exe') -ArgumentList @('-n', '100000', '127.0.0.1') -PassThru
+        if (-not [string]::IsNullOrEmpty($proofDir)) {
+            [System.IO.File]::WriteAllText((Join-Path $proofDir 'hang-grandchild-pid.txt'), ([string]$grandchild.Id))
+        }
+        while ($true) { Start-Sleep -Seconds 60 }
+    }
+}
+'@
+            $hangBody = $hangTemplate -replace 'HANGMARKER', $marker
+            $testsDir = New-SuiteFixture -Files @{
+                'Good.Tests.ps1' = $script:ParallelPassingSuiteBody
+                'Hang.Tests.ps1' = $hangBody
+            }
+            $childTimeout = 20
+            $result = Invoke-ParallelRunnerAgainstWithTimeout -TestsPath $testsDir -MaxParallel 2 -ExtraArguments @('-ChildTimeoutSeconds', [string]$childTimeout) -DeadlineSeconds 180
+            $result.TimedOut | Should -Be $false
+            $result.ElapsedSeconds | Should -BeLessThan ($childTimeout + 130)
+            $result.ExitCode | Should -Be 1
+            $result.Output | Should -Match 'GATE FAIL: parallel child \d+ exceeded the per-child time limit'
+            $result.Output | Should -Match 'Hang\.Tests\.ps1'
+            $result.Output | Should -Match $marker
+            # Neither the hanging child nor its grandchild may survive: the
+            # runner must have killed the whole process tree. Missing pid
+            # files (the runner never got that far) read as -1, which
+            # Get-Process never matches, so the assertion still judges.
+            Start-Sleep -Seconds 5
+            foreach ($pidFileName in @('hang-child-pid.txt', 'hang-grandchild-pid.txt')) {
+                $pidToCheck = -1
+                $pidFile = Join-Path $proofDir $pidFileName
+                if (Test-Path -LiteralPath $pidFile -PathType Leaf) {
+                    $pidToCheck = [int]([System.IO.File]::ReadAllText($pidFile).Trim())
+                }
+                if ($pidToCheck -gt 0) {
+                    @(Get-Process -Id $pidToCheck -ErrorAction SilentlyContinue).Count | Should -Be 0
+                }
+            }
+        }
+        finally {
+            # Best-effort cleanup of a leaked hang (red runs): kill leftovers
+            # AFTER the assertions above judged them, so a leak still fails.
+            foreach ($pidFileName in @('hang-child-pid.txt', 'hang-grandchild-pid.txt')) {
+                $pidFile = Join-Path $proofDir $pidFileName
+                if (Test-Path -LiteralPath $pidFile -PathType Leaf) {
+                    $leftover = [int]([System.IO.File]::ReadAllText($pidFile).Trim())
+                    if ($leftover -gt 0) {
+                        Stop-RunnerProcessTree -ProcessId $leftover
+                    }
+                }
+            }
+            if ([string]::IsNullOrEmpty($previousProofDir)) {
+                Remove-Item Env:OMP_HANG_PROOF_DIR -ErrorAction SilentlyContinue
+            }
+            else {
+                $env:OMP_HANG_PROOF_DIR = $previousProofDir
+            }
+            Remove-TestDirectory -Path $testsDir
+            Remove-TestDirectory -Path $proofDir
+        }
+    }
+}
