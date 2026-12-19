@@ -39,10 +39,11 @@ function Skip-UnlessPinnedPesterSeedAvailable {
 function Invoke-ChildPowerShell {
     <#
     .SYNOPSIS
-    Runs a script as its own child powershell.exe process and captures the
-    exit code, which is the contract under test. Module-path state and the
-    loaded Pester module are per-process, so the bootstrap must be measured in
-    a child, not in the Pester host.
+    Runs a script as its own child process under the same engine executable
+    as this process and captures the exit code, which is the contract under
+    test (mirroring run-script-tests.ps1: children inherit the parent engine).
+    Module-path state and the loaded Pester module are per-process, so the
+    bootstrap must be measured in a child, not in the Pester host.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$ScriptPath,
@@ -56,7 +57,11 @@ function Invoke-ChildPowerShell {
     $previousErrorActionPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $output = & powershell.exe $arguments 2>&1 | Out-String
+        # Same engine executable as this process, mirroring run-script-tests.ps1:
+        # parallel children inherit the parent engine, so the runner under test
+        # runs here under the very engine this proof asserts for its children.
+        $engineExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        $output = & $engineExe $arguments 2>&1 | Out-String
         $exitCode = $LASTEXITCODE
     }
     finally {

@@ -16,7 +16,7 @@ $script:ParallelSkippedSuiteBody = "Describe 'parallel skipped' { It 'is skipped
 # A suite that ends its own runner child process mid-run: the parent must
 # treat the missing result as a gate failure, never as zero failures. Only
 # ever used against a fixture directory, so $PID is the disposable child
-# powershell.exe process the fixture runs in -- never a system process.
+# child process the fixture runs in -- never a system process.
 $script:ParallelKillerSuiteBody = "Describe 'parallel killer' { It 'ends its own child process' { Stop-Process -Id `$PID -Force } }`n"
 
 function Invoke-ParallelRunnerAgainst {

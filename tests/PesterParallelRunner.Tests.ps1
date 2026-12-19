@@ -9,7 +9,7 @@ param()
 <#
 .SYNOPSIS
     Proves run-script-tests.ps1 -MaxParallel runs suites in bounded parallel
-    child powershell.exe processes and still holds every gate guard over the
+    child processes under the same engine and still holds every gate guard over the
     COMBINED result.
 
 .DESCRIPTION
@@ -103,6 +103,27 @@ Describe 'run-script-tests parallel: green fixtures' {
         }
     }
 
+    It 'Runs children under the same engine as the parent' {
+        Skip-UnlessPinnedPesterSeedAvailable
+        # The probe fixture asserts the parent engine values, so a child on the
+        # wrong engine turns its own suite red and this gate with it. Run this
+        # proof under powershell.exe and, when installed, under pwsh.
+        $expectedEdition = $PSVersionTable.PSEdition
+        $expectedExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        $testsDir = New-SuiteFixture -Files @{
+            'Good.Tests.ps1'   = $script:ParallelPassingSuiteBody
+            'Engine.Tests.ps1' = "Describe 'engine probe' {`n    It 'runs under the parent edition' { `$PSVersionTable.PSEdition | Should -Be '$expectedEdition' }`n    It 'runs as the parent executable' { [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName | Should -Be '$expectedExe' }`n}`n"
+        }
+        try {
+            $result = Invoke-ParallelRunnerAgainst -TestsPath $testsDir -MaxParallel 2
+            $result.ExitCode | Should -Be 0
+            $result.Output | Should -Match 'Engine\.Tests\.ps1'
+        }
+        finally {
+            Remove-TestDirectory -Path $testsDir
+        }
+    }
+
     It 'Runs sequentially with -MaxParallel 1 and starts no child process' {
         Skip-UnlessPinnedPesterSeedAvailable
         $testsDir = New-SuiteFixture -Files @{
@@ -155,6 +176,7 @@ Describe 'run-script-tests parallel: red fixtures' {
             $result = Invoke-ParallelRunnerAgainst -TestsPath $testsDir -MaxParallel 2
             $result.ExitCode | Should -Be 1
             $result.Output | Should -Match 'GATE FAIL: parallel child .*exited with code'
+            $result.Output | Should -Match '===== end child \d+ log ====='
             $result.Output | Should -Match 'GATE FAIL: parallel child .*missing or partial result'
         }
         finally {
@@ -207,6 +229,28 @@ Describe 'run-script-tests parallel: red fixtures' {
             $result.ExitCode | Should -Be 1
             $result.Output | Should -Match 'GATE FAIL: .*passed no test'
             $result.Output | Should -Match 'Skipped\.Tests\.ps1'
+        }
+        finally {
+            Remove-TestDirectory -Path $testsDir
+        }
+    }
+
+    It 'Prints the failing child log content into the parent output' {
+        Skip-UnlessPinnedPesterSeedAvailable
+        # The marker only exists in the failing assertion message, which
+        # Pester prints to the child stdout capture -- so matching it in the
+        # parent output proves the child log tail was printed, not just the
+        # GATE FAIL line pointing at a TEMP file that is gone on CI.
+        $marker = 'OMP-PARALLEL-7f3a9c1e'
+        $testsDir = New-SuiteFixture -Files @{
+            'Good.Tests.ps1'    = $script:ParallelPassingSuiteBody
+            'Failing.Tests.ps1' = "Describe 'parallel failure' { It 'fails' { 'actual-$marker' | Should -Be 'expected-$marker' } }`n"
+        }
+        try {
+            $result = Invoke-ParallelRunnerAgainst -TestsPath $testsDir -MaxParallel 2
+            $result.ExitCode | Should -Be 1
+            $result.Output | Should -Match $marker
+            $result.Output | Should -Match '===== child \d+ log '
         }
         finally {
             Remove-TestDirectory -Path $testsDir
