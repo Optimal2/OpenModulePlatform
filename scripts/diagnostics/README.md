@@ -12,15 +12,20 @@ base path once with a single GET and classifies the HTTP status:
 - `500`-`599` -> `NotHealthy` (the status code is recorded)
 - no response (connection refused, DNS failure, timeout, TLS failure) or no
   resolvable URL -> `Unmeasured`
-- any other status -> reported explicitly and, conservatively, classed
-  `NotHealthy`
+- any other HTTP status (other 1xx/3xx/4xx, for example `303`, `307`, `308`,
+  `400`, `404`, `405`) -> `Responded` (the status code is recorded). The app
+  answered, so it started; the status is outside the started set but does not
+  block convergence and does not change the exit code. The human-readable
+  output lists these apps with their HTTP code so an operator can still see
+  them.
 
-`NotHealthy` and `Unmeasured` both count against convergence: the run exits
+`NotHealthy` and `Unmeasured` count against convergence: the run exits
 non-zero, following the script's UNVERIFIABLE philosophy (a gate that cannot
-reach an app must not certify it). The probe follows no redirects, sends no
-credentials, keeps no cookies, and never prints setting values or URLs --
-the snapshot carries only host key, app instance key, status class, HTTP
-code, and a fixed-sentence reason.
+reach an app must not certify it). `Started` and `Responded` do not block
+convergence. The probe follows no redirects, sends no credentials, keeps no
+cookies, and never prints setting values or URLs -- the snapshot carries only
+host key, app instance key, status class, HTTP code, and a fixed-sentence
+reason.
 
 The URL comes from the OMP data model the HostAgent deploys from:
 `omp.AppInstances.PublicUrl` wins when set, otherwise `omp.Hosts.BaseUrl`

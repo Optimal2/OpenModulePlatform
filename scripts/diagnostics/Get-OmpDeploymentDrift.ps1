@@ -41,13 +41,16 @@
 #     canonical-path redirect, and 401/403 means the pipeline is alive and
 #     demanding authentication: the app started.
 #   500-599                 -> NotHealthy (the status code is recorded).
+#   any other HTTP status (other 1xx/3xx/4xx, for example 303, 307, 308, 400,
+#     404, 405) -> Responded (the status code is recorded). The app answered,
+#     so it started; the status is simply outside the started set (an auth app
+#     with no root route answers 400, a gateway that needs a query answers
+#     404). Responded does not block convergence and does not change the exit
+#     code; the human-readable output still lists these apps with their code.
 #   no response (connection refused, DNS failure, timeout, TLS failure) or no
 #     resolvable URL -> Unmeasured. Unknown is not healthy: like every other
 #     UNVERIFIABLE row in this script it counts against convergence, and the
 #     run exits non-zero. A gate that cannot reach an app must not certify it.
-#   any other status        -> reported explicitly and, conservatively, classed
-#     NotHealthy. An app answering 404 or 418 on its own base path is not
-#     evidence of a running deployment.
 # The probe follows NO redirects and sends no credentials and keeps no cookies,
 # so a 302 to a URL that would return 500 stays Started and the target is never
 # requested. The URL is derived from the OMP data model the HostAgent itself
@@ -222,8 +225,10 @@ function Join-WebAppProbeUrl {
 }
 
 # Classifies one HTTP status code. Returns @{ HealthClass; Unexpected }: codes
-# outside the known sets are reported explicitly (the caller records the code)
-# and conservatively classed NotHealthy.
+# outside the started set and outside 500-599 (other 1xx/3xx/4xx) are classed
+# Responded with Unexpected = $true: the app answered, so it started, and the
+# unexpected status is recorded (the caller records the code) without blocking
+# convergence.
 function Get-WebAppHealthClass {
     param([int]$StatusCode)
     if ($StatusCode -in @(200, 301, 302, 401, 403)) {
@@ -232,7 +237,7 @@ function Get-WebAppHealthClass {
     if ($StatusCode -ge 500 -and $StatusCode -le 599) {
         return [pscustomobject]@{ HealthClass = 'NotHealthy'; Unexpected = $false }
     }
-    return [pscustomobject]@{ HealthClass = 'NotHealthy'; Unexpected = $true }
+    return [pscustomobject]@{ HealthClass = 'Responded'; Unexpected = $true }
 }
 
 # Requests one URL with a single GET: no redirects followed, no credentials
@@ -260,7 +265,7 @@ function Invoke-WebAppProbe {
             $code = [int]$response.StatusCode
             $classification = Get-WebAppHealthClass -StatusCode $code
             $reason = if ($classification.HealthClass -eq 'Started') { '' }
-                elseif ($classification.Unexpected) { 'Unexpected status (treated as not healthy).' }
+                elseif ($classification.HealthClass -eq 'Responded') { 'Responded with an unexpected status; the app answered, so it started.' }
                 else { 'Server error.' }
             return [pscustomobject]@{
                 HttpStatusCode = $code
@@ -344,9 +349,11 @@ function Get-DriftExitCode {
     return 2
 }
 
-# Folds web health into the convergence verdict. Started changes nothing;
-# NotHealthy fails with the recorded code; Unmeasured fails as unknown
-# (UNVERIFIABLE philosophy: a gate that cannot reach an app must not pass it).
+# Folds web health into the convergence verdict. Started and Responded change
+# nothing (the app answered; Responded only means the status is outside the
+# started set and is still listed in the output); NotHealthy fails with the
+# recorded code; Unmeasured fails as unknown (UNVERIFIABLE philosophy: a gate
+# that cannot reach an app must not pass it).
 # Returns @{ Converged; Notes }.
 function Merge-WebAppHealth {
     param(
@@ -357,7 +364,7 @@ function Merge-WebAppHealth {
     $merged = $Converged
     $mergedNotes = @($Notes)
     foreach ($entry in @($WebHealth)) {
-        if ($entry.HealthClass -eq 'Started') {
+        if ($entry.HealthClass -eq 'Started' -or $entry.HealthClass -eq 'Responded') {
             continue
         }
         $merged = $false
@@ -1079,6 +1086,16 @@ function Write-Snapshot {
     if (@($Snapshot.WebHealth).Count -gt 0) {
         Write-Host 'Web app health (one GET per app, no redirects followed):'
         $Snapshot.WebHealth | Format-Table HostKey, AppInstanceKey, HealthClass, HttpStatusCode, Reason -AutoSize | Out-String -Width 240 | Write-Host
+        # Responded apps answered with a status outside the started set and do
+        # not block convergence; list them explicitly with their code so an
+        # operator can still see them at a glance.
+        $respondedApps = @($Snapshot.WebHealth | Where-Object { $_.HealthClass -eq 'Responded' })
+        if ($respondedApps.Count -gt 0) {
+            Write-Host 'Responded apps (answered with a status outside the started set; does not block convergence):'
+            foreach ($responded in $respondedApps) {
+                Write-Host ("  {0}: web app '{1}' responded with HTTP {2}" -f $responded.HostKey, $responded.AppInstanceKey, $responded.HttpStatusCode)
+            }
+        }
     }
     if ($Snapshot.ArtifactIssues.Count -gt 0) {
         Write-Host 'Artifact provisioning issues (state<>2 or error):'
