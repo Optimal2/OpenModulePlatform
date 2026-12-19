@@ -147,6 +147,18 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Changed
 
+- **Faster universal package export.** `export-universal-package.ps1` validates
+  all generated module definitions in one `Test-ModuleSqlGuards.ps1` call
+  instead of one dotnet host start per file, with the same failure behaviour
+  (a failing file still fails the export and is still named). Check 11
+  (`validate-component-versions.ps1`) extracts git archives with
+  `[System.IO.Compression.ZipFile]` instead of `Expand-Archive`
+  (byte-identical files) and, when the base and HEAD trees are provably
+  identical (`git rev-parse <ref>^{tree}`), archives, extracts and builds
+  Web.Shared once and reuses that one DLL hash for both sides of the
+  comparison; any difference still runs both cycles as before. The comparison
+  itself is unchanged. See `docs/VALIDATOR_CHECKS.md` (Check 11).
+
 - **Faster, measurable package refreshes.** `--refresh-and-stage-package` now
   reports UTC start/end and monotonic elapsed-time lines for each step and keeps
   a persisted source hash cache for eligible unsigned refreshes. npm restore is

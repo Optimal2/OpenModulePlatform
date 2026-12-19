@@ -1117,3 +1117,72 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
         { Get-CSharpTestProjectDirectory -RepositoryRoot $missingRoot } | Should -Throw '*does not exist*'
     }
 }
+
+Describe 'Check 11: single-build reuse on identical trees' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot 'Validate-ComponentVersions.TestHelpers.ps1')
+        # One committed template repo; each It copies it (file copy, no git
+        # spawns) and commits only its own delta.
+        $script:check11Template = New-Check11BinaryIdentityTemplate
+    }
+
+    AfterAll {
+        Remove-ValidatorTemplate -Template $script:check11Template
+    }
+
+    BeforeEach {
+        $script:repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
+        $script:repo = Copy-Check11Repo -Template $script:check11Template -RootPath $script:repoRoot
+        $script:dotnetLog = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-check11-calls-' + [Guid]::NewGuid().ToString('N') + '.log')
+        $script:shimDir = New-DotnetCallCounter -LogPath $script:dotnetLog
+        $script:savedPath = $env:PATH
+        $env:PATH = $script:shimDir + ';' + $env:PATH
+    }
+
+    AfterEach {
+        $env:PATH = $script:savedPath
+        Remove-TemporaryTestRepository -RootPath $script:repoRoot
+        try { Remove-Item -LiteralPath $script:dotnetLog -Force -ErrorAction Stop } catch { }
+        try { Remove-Item -LiteralPath $script:shimDir -Recurse -Force -ErrorAction Stop } catch { }
+    }
+
+    It 'Builds once and passes when the base and HEAD trees are identical' {
+        $result = Invoke-ValidatorWithOutput -ValidatorPath $script:repo.ValidatorPath -BaseCommit $script:repo.BaseCommit
+
+        $result.ExitCode | Should -Be 0
+        $result.Output | Should -Match 'parent and HEAD trees are identical; building once'
+        $result.Output | Should -Match 'Web\.Shared binary is unchanged between parent and HEAD'
+        (Test-Path -LiteralPath $script:dotnetLog) | Should -Be $true
+        @(Get-Content -LiteralPath $script:dotnetLog).Count | Should -Be 1
+    }
+
+    It 'Still fails when the trees differ and the DLL changes without a bump' {
+        [System.IO.File]::AppendAllText((Join-Path $script:repo.SharedDirectory 'SharedMarker.cs'), "namespace OpenModulePlatform.Web.Shared { public static class SharedMarkerExtra { public static int Extra() { return 1; } } }`r`n", [System.Text.Encoding]::UTF8)
+        Invoke-Check11Commit -RootPath $script:repoRoot -Message 'Change shared source without a bump'
+
+        $result = Invoke-ValidatorWithOutput -ValidatorPath $script:repo.ValidatorPath -BaseCommit $script:repo.BaseCommit
+
+        $result.ExitCode | Should -Not -Be 0
+        $result.Output | Should -Match 'Web\.Shared binary changed between parent and HEAD'
+        (Test-Path -LiteralPath $script:dotnetLog) | Should -Be $true
+        @(Get-Content -LiteralPath $script:dotnetLog).Count | Should -Be 2
+    }
+
+    It 'Passes with two builds when the trees differ but the DLL is identical' {
+        # A file outside the build closure: the trees differ (new file in
+        # the archive) but the deterministic build emits the same DLL
+        # bytes. A comment-only .cs change would NOT do: the portable-PDB
+        # checksum is embedded in the assembly, so any source byte moves
+        # the DLL hash. README-only is documentation-only per Check 7, so
+        # no cascade bump is needed and only Check 11 judges the change.
+        [System.IO.File]::WriteAllText((Join-Path $script:repo.SharedDirectory 'README.md'), "# Web.Shared stub`r`n", [System.Text.Encoding]::UTF8)
+        Invoke-Check11Commit -RootPath $script:repoRoot -Message 'Document-only shared change'
+
+        $result = Invoke-ValidatorWithOutput -ValidatorPath $script:repo.ValidatorPath -BaseCommit $script:repo.BaseCommit
+
+        $result.ExitCode | Should -Be 0
+        $result.Output | Should -Match 'Web\.Shared binary is unchanged between parent and HEAD'
+        (Test-Path -LiteralPath $script:dotnetLog) | Should -Be $true
+        @(Get-Content -LiteralPath $script:dotnetLog).Count | Should -Be 2
+    }
+}

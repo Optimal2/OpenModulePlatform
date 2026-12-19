@@ -802,15 +802,25 @@ try {
 
     # Fail-fast guard (same rule as the import-time validator): no assembled
     # artifact payload may contain runtime configuration files.
+    # The module SQL validator accepts an array (-Path) and reports every
+    # violation with its file, so all generated module definitions are
+    # validated in one validator process: one failing file still fails the
+    # export and is still named. (Ten separate -NoBuild starts cost one
+    # dotnet host startup each.)
+    $moduleDefinitionPaths = [System.Collections.Generic.List[string]]::new()
     foreach ($file in $files) {
         if ($file.Kind.Equals('module-definition', [StringComparison]::OrdinalIgnoreCase)) {
-            & (Join-Path $scriptDirectory 'Test-ModuleSqlGuards.ps1') -NoBuild -RepositoryRoot $repositoryRoot -Path $file.FullName
+            $moduleDefinitionPaths.Add($file.FullName)
         }
         if ($file.Kind.Equals('artifact-package', [StringComparison]::OrdinalIgnoreCase)) {
             Assert-OmpArtifactPackageHasNoRuntimeConfiguration `
                 -ZipPath $file.FullName `
                 -Description "Universal package object '$($file.Path)'"
         }
+    }
+
+    if ($moduleDefinitionPaths.Count -gt 0) {
+        & (Join-Path $scriptDirectory 'Test-ModuleSqlGuards.ps1') -NoBuild -RepositoryRoot $repositoryRoot -Path $moduleDefinitionPaths.ToArray()
     }
 
     $manifestItems = @(

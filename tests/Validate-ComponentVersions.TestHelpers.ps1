@@ -567,3 +567,108 @@ function New-OverlayTestRepository {
         OverlayPath = (Join-Path $RootPath 'omp-components.external.json')
     }
 }
+
+function New-Check11BinaryIdentityTemplate {
+    <#
+    .SYNOPSIS
+    Builds the Check 11 single-build fixture once per Describe (in BeforeAll).
+    A minimal but buildable OpenModulePlatform.Web.Shared stub (net10.0, no
+    package references so it restores offline) is declared as the shared
+    project consumed by 'test_app' and committed; the returned BaseCommit is
+    that commit. Each It copies the template and commits only its own delta.
+    Returns @{ RootPath; ValidatorPath; BaseCommit; SharedDirectory }.
+    #>
+
+    $templateRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-check11-template-' + [Guid]::NewGuid().ToString('N'))
+    $validatorPath = New-TemporaryTestRepository -RootPath $templateRoot
+
+    $sharedDir = Join-Path $templateRoot 'OpenModulePlatform.Web.Shared'
+    $null = New-Item -ItemType Directory -Path $sharedDir -Force
+    $csprojContent = "<Project Sdk=`"Microsoft.NET.Sdk`">`r`n  <PropertyGroup>`r`n    <TargetFramework>net10.0</TargetFramework>`r`n    <Nullable>disable</Nullable>`r`n  </PropertyGroup>`r`n</Project>`r`n"
+    [System.IO.File]::WriteAllText((Join-Path $sharedDir 'OpenModulePlatform.Web.Shared.csproj'), $csprojContent, [System.Text.Encoding]::UTF8)
+    $markerContent = "namespace OpenModulePlatform.Web.Shared { public static class SharedMarker { public static string Name() { return `"shared`"; } } }`r`n"
+    [System.IO.File]::WriteAllText((Join-Path $sharedDir 'SharedMarker.cs'), $markerContent, [System.Text.Encoding]::UTF8)
+
+    $manifestPath = Join-Path $templateRoot 'omp-components.json'
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $manifest | Add-Member -NotePropertyName sharedProjects -NotePropertyValue @(
+        [pscustomobject]@{
+            projectPath = 'OpenModulePlatform.Web.Shared/OpenModulePlatform.Web.Shared.csproj'
+            consumers = @('test_app')
+            externalConsumers = @()
+        }
+    )
+    [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 10), [System.Text.Encoding]::UTF8)
+
+    & git -C $templateRoot add -A
+    if ($LASTEXITCODE -ne 0) { throw 'git add failed.' }
+    & git -C $templateRoot commit -m 'Add buildable Web.Shared stub' --quiet
+    if ($LASTEXITCODE -ne 0) { throw 'git commit failed.' }
+    $baseCommit = (& git -C $templateRoot rev-parse HEAD).Trim()
+
+    return [pscustomobject]@{
+        RootPath = $templateRoot
+        ValidatorPath = $validatorPath
+        BaseCommit = $baseCommit
+        SharedDirectory = $sharedDir
+    }
+}
+
+function Copy-Check11Repo {
+    <#
+    .SYNOPSIS
+    Copies the Check 11 template to a fresh RootPath. The copy keeps the
+    template commit history, so BaseCommit stays valid for the delta commit
+    the test adds. Returns @{ ValidatorPath; BaseCommit; SharedDirectory }
+    rooted at the copy.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][psobject]$Template,
+        [Parameter(Mandatory = $true)][string]$RootPath
+    )
+
+    Copy-ValidatorTemplateDirectory -TemplateRoot $Template.RootPath -RootPath $RootPath
+    return [pscustomobject]@{
+        ValidatorPath = (Join-Path $RootPath 'scripts\omp\validate-component-versions.ps1')
+        BaseCommit = $Template.BaseCommit
+        SharedDirectory = (Join-Path $RootPath 'OpenModulePlatform.Web.Shared')
+    }
+}
+
+function Invoke-Check11Commit {
+    <#
+    .SYNOPSIS
+    Commits all working-tree changes in a Check 11 fixture copy.
+    The copy keeps the template git identity, so no per-test config is needed.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$RootPath,
+        [Parameter(Mandatory = $true)][string]$Message
+    )
+
+    & git -C $RootPath add -A
+    if ($LASTEXITCODE -ne 0) { throw 'git add failed.' }
+    & git -C $RootPath commit -m $Message --quiet
+    if ($LASTEXITCODE -ne 0) { throw 'git commit failed.' }
+}
+
+function New-DotnetCallCounter {
+    <#
+    .SYNOPSIS
+    Creates a directory holding a dotnet.cmd shim that appends one line per
+    call to LogPath and then forwards to the real dotnet.exe. Prepend the
+    returned directory to PATH to count how many dotnet builds the validator
+    performs in-process; restore PATH afterwards.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$LogPath
+    )
+
+    $realDotnet = @(Get-Command dotnet -CommandType Application | ForEach-Object { $_.Source } | Where-Object { $_ -like '*.exe' } | Select-Object -First 1)
+    if ($realDotnet.Count -eq 0) { throw 'dotnet.exe was not found on PATH; the Check 11 build-count probe needs it.' }
+    $shimDir = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-dotnet-shim-' + [Guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $shimDir -Force
+    $shim = "@echo off`r`necho call>>`"$LogPath`"`r`n`"$($realDotnet[0])`" %*`r`n"
+    [System.IO.File]::WriteAllText((Join-Path $shimDir 'dotnet.cmd'), $shim, [System.Text.Encoding]::ASCII)
+    return $shimDir
+}

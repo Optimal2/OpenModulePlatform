@@ -43,6 +43,11 @@ Set-StrictMode -Version Latest
 # characters are preserved exactly as stored in the repository.
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
+# Check 11 extracts git archives without the Expand-Archive cmdlet overhead.
+# The assembly ships with both Windows PowerShell 5.1 (.NET Framework) and
+# PowerShell 7, and the extraction below yields byte-identical files.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
 function Get-ScriptDirectory {
     if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
         return $PSScriptRoot
@@ -857,6 +862,13 @@ if ($sharedProjects.Count -gt 0 -and $baseRefAvailable) {
 # identical settings in the SAME environment, then compares the two hashes.
 # Because both hashes come from the same runner, environment differences are
 # eliminated and no absolute committed baseline is required.
+#
+# Fast path: when the base and HEAD trees are provably identical, both cycles
+# would archive, extract and build the same bytes, so the script archives,
+# extracts and builds ONCE and uses that one DLL hash for both sides. The
+# proof is the whole-tree hash (git rev-parse <ref>^{tree}); any difference
+# anywhere falls back to the two-build path, and the comparison below is
+# still evaluated and reported exactly as in the two-build path.
 # ---------------------------------------------------------------------------
 $webSharedBinaryCheckPassed = $false
 $webSharedBinaryCheckMessage = ''
@@ -923,7 +935,23 @@ else {
                 throw "git archive did not produce $archivePath for $Commit"
             }
 
-            Expand-Archive -LiteralPath $archivePath -DestinationPath $Destination -Force
+            # [System.IO.Compression.ZipFile] extracts the same file bytes as
+            # Expand-Archive without its per-entry cmdlet overhead (the dominant
+            # Check 11 cost under Windows PowerShell 5.1).
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $Destination)
+        }
+
+        # Reuse proof (strongest first): the whole-tree hash covers every byte
+        # git archive would emit. Equal trees mean both cycles would build the
+        # same DLL, so one build serves both sides. Any rev-parse failure or
+        # any difference keeps the two-build path below, exactly as before.
+        $check11SingleBuild = $false
+        $check11BaseTree = (& git -C $repositoryRoot rev-parse "$baseRef^{tree}")
+        if ($LASTEXITCODE -eq 0) {
+            $check11HeadTree = (& git -C $repositoryRoot rev-parse 'HEAD^{tree}')
+            if (($LASTEXITCODE -eq 0) -and ("$check11BaseTree".Trim() -eq "$check11HeadTree".Trim())) {
+                $check11SingleBuild = $true
+            }
         }
 
         Export-CommitSource -Commit $baseRef -Destination $sourceRoot
@@ -935,8 +963,11 @@ else {
 
         $parentDllPath = Build-WebSharedForBinaryIdentity -ProjectPath $parentProjectPath -RepositoryRoot $sourceRoot -OutputRoot $parentOutputRoot
 
+        if (-not $check11SingleBuild) {
         # Clean the shared source directory so HEAD can be extracted to the same path.
-        Get-ChildItem -LiteralPath $sourceRoot | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        # -Force on the enumeration too: hidden files survive a plain
+        # Get-ChildItem, and ExtractToDirectory refuses to overwrite them.
+        Get-ChildItem -LiteralPath $sourceRoot -Force | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
         Export-CommitSource -Commit 'HEAD' -Destination $sourceRoot
 
@@ -949,6 +980,15 @@ else {
 
         $parentHash = Get-FileSha256Hex -Path $parentDllPath
         $headHash = Get-FileSha256Hex -Path $headDllPath
+        }
+        else {
+            # Identical trees: the HEAD cycle above would archive, extract and
+            # build the same bytes, so the one parent build serves both sides.
+            # The comparison below is still evaluated and reported as usual.
+            Write-Host 'Check 11: parent and HEAD trees are identical; building once and reusing the binary identity.'
+            $parentHash = Get-FileSha256Hex -Path $parentDllPath
+            $headHash = $parentHash
+        }
 
         $consumerKeys = @(Get-OptionalPropertyValue -Object $webSharedProject -Name 'consumers')
         $unbumpedConsumers = [System.Collections.Generic.List[string]]::new()

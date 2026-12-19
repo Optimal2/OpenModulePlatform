@@ -69,7 +69,7 @@ with a future canonical check. Reserve a number here before using it.
 | 8b | `minModuleDefinitionVersion` must not lag a bumped definitionVersion | base-diff | follows Check 8 (OpenDocViewer runs the stricter variant: must EQUAL — a superset that never passes where the canonical rule fails) |
 | 9 | Transitive ProjectReference lockstep bumps | base-diff | every repository (vacuous without intra-repo references) |
 | 10 | compatibleArtifacts range sanity | static | every repository with compatibleArtifacts |
-| 11 | Web.Shared binary identity (parent vs HEAD, same environment) | base-diff + build | this platform repository only |
+| 11 | Web.Shared binary identity (parent vs HEAD, same environment; a single archive/extract/build serves both sides when the base and HEAD trees are provably identical, otherwise both cycles run as before) | base-diff + build | this platform repository only |
 | 12 | Module-definition content diff enforcement (any content change ⇒ definitionVersion bump) | base-diff + worktree | every repository with module definitions |
 | 13 | LOCKSTEP: own project source changed ⇒ component version AND repositoryVersion must move. Docs-only `*.md` changes are exempt EXCEPT under `wwwroot` (dotnet publish copies `wwwroot` verbatim, so such markdown is payload). Out-of-project payload inputs (csproj `Content`/`None`/`Compile` includes that escape the project directory, e.g. `..\tools\…` published into `wwwroot`) are watched too | base-diff + worktree | every repository |
 | 14 | Cross-repository shared project cascade (calls `validate-shared-dependencies.ps1` here) | cross-repo | consumer repositories with `sharedDependencies`; intentionally absent here and in consumers that reference no shared projects |
