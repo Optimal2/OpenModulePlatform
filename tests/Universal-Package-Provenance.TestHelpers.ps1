@@ -11,6 +11,44 @@ $script:ExportScript = Join-Path $script:RepoRoot 'scripts\omp\export-universal-
 $script:ArtifactPackageScript = Join-Path $script:RepoRoot 'scripts\deployment\new-omp-artifact-package.ps1'
 $script:ObjectBuilderScript = Join-Path $script:RepoRoot 'scripts\omp\build-repository-objects.ps1'
 
+function Invoke-ProvenanceGit {
+    <#
+    .SYNOPSIS
+    Runs git for the provenance fixtures and judges the result by the exit
+    code. A bare '& git' call under the harness Stop preference turns any
+    line git writes to stderr (a hint, a CRLF advisory, a version-specific
+    notice) into a terminating error, and a nonzero exit without an explicit
+    check passes silently -- both shapes depend on the machine's git version
+    and global/system config instead of on the fixture. Capturing stderr as
+    output text and failing only on the exit code makes the fixture behave
+    the same on a developer machine and in a pristine CI child process.
+    The repo-local identity and line-ending config the fixture sets still
+    decide how git behaves; this wrapper only decides how its answer is read.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][string[]]$Arguments
+    )
+
+    # The harness runs with $ErrorActionPreference = 'Stop', under which a
+    # Windows PowerShell 5.1 native-command stderr line becomes a
+    # terminating error -- even through 2>&1. Drop the preference for the
+    # native call alone and judge it by $LASTEXITCODE, keeping the output
+    # for the throw message.
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = @(& git -C $Root @Arguments 2>&1)
+    }
+    finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw "git $($Arguments -join ' ') failed for the provenance fixture in '$Root' (exit $($LASTEXITCODE)): $(($output | ForEach-Object { "$_" }) -join "`n")"
+    }
+    return @($output | ForEach-Object { "$_" })
+}
+
 function Add-ProvenanceRepoState {
     <#
     .SYNOPSIS
@@ -32,12 +70,12 @@ function Add-ProvenanceRepoState {
     $tracked = Join-Path $Root 'notes.txt'
 
     if ($AutoCrlf) {
-        & git -C $Root config core.autocrlf true
+        Invoke-ProvenanceGit -Root $Root -Arguments @('config', 'core.autocrlf', 'true')
     }
 
     if ($StagedEdit) {
         [System.IO.File]::AppendAllText($tracked, "staged edit`n", $utf8)
-        & git -C $Root add notes.txt
+        Invoke-ProvenanceGit -Root $Root -Arguments @('add', 'notes.txt')
     }
 
     if ($TouchOnly) {
@@ -83,20 +121,19 @@ function New-ProvenanceRepo {
     $root = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-provenance-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $root -Force | Out-Null
 
-    & git -C $root init -q
-    if ($LASTEXITCODE -ne 0) { throw 'git init failed for the provenance fixture.' }
-    & git -C $root config user.email 'provenance-fixture@example.local'
-    & git -C $root config user.name 'Provenance Fixture'
-    & git -C $root config core.autocrlf false
-    & git -C $root config commit.gpgsign false
+    Invoke-ProvenanceGit -Root $root -Arguments @('init', '-q')
+
+    Invoke-ProvenanceGit -Root $root -Arguments @('config', 'user.email', 'provenance-fixture@example.local')
+    Invoke-ProvenanceGit -Root $root -Arguments @('config', 'user.name', 'Provenance Fixture')
+    Invoke-ProvenanceGit -Root $root -Arguments @('config', 'core.autocrlf', 'false')
+    Invoke-ProvenanceGit -Root $root -Arguments @('config', 'commit.gpgsign', 'false')
 
     $tracked = Join-Path $root 'notes.txt'
     [System.IO.File]::WriteAllText($tracked, "line one`nline two`n", (New-Object System.Text.UTF8Encoding($false)))
-    & git -C $root add notes.txt
-    & git -C $root commit -q -m 'fixture baseline'
-    if ($LASTEXITCODE -ne 0) { throw 'git commit failed for the provenance fixture.' }
+    Invoke-ProvenanceGit -Root $root -Arguments @('add', 'notes.txt')
+    Invoke-ProvenanceGit -Root $root -Arguments @('-c', 'user.name=Provenance Fixture', '-c', 'user.email=provenance-fixture@example.local', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'fixture baseline')
 
-    $head = (git -C $root rev-parse HEAD | Out-String).Trim()
+    $head = ((Invoke-ProvenanceGit -Root $root -Arguments @('rev-parse', 'HEAD')) -join "`n").Trim()
 
     Add-ProvenanceRepoState -Root $root `
         -DirtyEdit:$DirtyEdit -UntrackedFile:$UntrackedFile `
@@ -180,12 +217,12 @@ function New-ProvenanceConsumer {
     $consumer = Join-Path $parent 'Consumer'
     foreach ($root in @($sibling, $consumer)) {
         New-Item -ItemType Directory -Path $root -Force | Out-Null
-        & git -C $root init -q
-        if ($LASTEXITCODE -ne 0) { throw 'git init failed for the provenance consumer fixture.' }
-        & git -C $root config user.email 'provenance-fixture@example.local'
-        & git -C $root config user.name 'Provenance Fixture'
-        & git -C $root config core.autocrlf false
-        & git -C $root config commit.gpgsign false
+        Invoke-ProvenanceGit -Root $root -Arguments @('init', '-q')
+
+        Invoke-ProvenanceGit -Root $root -Arguments @('config', 'user.email', 'provenance-fixture@example.local')
+        Invoke-ProvenanceGit -Root $root -Arguments @('config', 'user.name', 'Provenance Fixture')
+        Invoke-ProvenanceGit -Root $root -Arguments @('config', 'core.autocrlf', 'false')
+        Invoke-ProvenanceGit -Root $root -Arguments @('config', 'commit.gpgsign', 'false')
     }
 
     New-Item -ItemType Directory -Path (Join-Path $sibling 'SharedProject') -Force | Out-Null
@@ -193,8 +230,8 @@ function New-ProvenanceConsumer {
     $stubFolder = Join-Path $sibling 'scripts/deployment'
     New-Item -ItemType Directory -Path $stubFolder -Force | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $stubFolder 'new-omp-artifact-package.ps1'), "throw 'stub: the provenance fixture never publishes'`n", $utf8)
-    & git -C $sibling add -A
-    & git -C $sibling commit -q -m 'sibling baseline'
+    Invoke-ProvenanceGit -Root $sibling -Arguments @('add', '-A')
+    Invoke-ProvenanceGit -Root $sibling -Arguments @('-c', 'user.name=Provenance Fixture', '-c', 'user.email=provenance-fixture@example.local', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'sibling baseline')
 
     $manifest = @'
 {
@@ -237,10 +274,10 @@ function New-ProvenanceConsumer {
         New-Item -ItemType Directory -Path (Join-Path $consumer $folder) -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $consumer "$folder/README.txt"), "no project file`n", $utf8)
     }
-    & git -C $consumer add -A
-    & git -C $consumer commit -q -m 'consumer baseline'
+    Invoke-ProvenanceGit -Root $consumer -Arguments @('add', '-A')
+    Invoke-ProvenanceGit -Root $consumer -Arguments @('-c', 'user.name=Provenance Fixture', '-c', 'user.email=provenance-fixture@example.local', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'consumer baseline')
 
-    $siblingHead = (git -C $sibling rev-parse HEAD | Out-String).Trim()
+    $siblingHead = ((Invoke-ProvenanceGit -Root $sibling -Arguments @('rev-parse', 'HEAD')) -join "`n").Trim()
 
     Add-ProvenanceConsumerState -ConsumerRoot $consumer -SiblingRoot $sibling `
         -DirtySibling:$DirtySibling `

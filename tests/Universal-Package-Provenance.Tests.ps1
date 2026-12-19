@@ -72,7 +72,7 @@ Describe 'source provenance helper' {
         # --porcelain lists it, the content questions do not.
         $repo = Copy-ProvenanceRepo -Template $script:provenanceTemplate -AutoCrlf -CrlfOnlyChange
         try {
-            $porcelain = (git -C $repo.Root status --porcelain | Out-String).Trim()
+            $porcelain = ((Invoke-ProvenanceGit -Root $repo.Root -Arguments @('status', '--porcelain')) -join "`n").Trim()
             ($porcelain -ne '') | Should -Be $true
             $provenance = Get-OmpSourceProvenance -RepositoryRoot $repo.Root
             $provenance.Dirty | Should -Be $false
@@ -87,7 +87,7 @@ Describe 'source provenance helper' {
         # The former porcelain + --ignore-cr-at-eol verdict called this clean.
         $repo = Copy-ProvenanceRepo -Template $script:provenanceTemplate -CrlfOnlyChange
         try {
-            $diff = (git -C $repo.Root diff --name-only | Out-String).Trim()
+            $diff = ((Invoke-ProvenanceGit -Root $repo.Root -Arguments @('diff', '--name-only')) -join "`n").Trim()
             $diff | Should -Be 'notes.txt'
             $provenance = Get-OmpSourceProvenance -RepositoryRoot $repo.Root
             $provenance.Dirty | Should -Be $true
@@ -387,7 +387,7 @@ Describe 'package build provenance gate' {
     It 'Stamps the commit SHA into the universal package manifest' {
         $outputPath = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-prov-stamp-' + [Guid]::NewGuid().ToString('N') + '.zip')
         try {
-            $expectedSha = (git -C $script:RepoRoot rev-parse HEAD | Out-String).Trim()
+            $expectedSha = ((Invoke-ProvenanceGit -Root $script:RepoRoot -Arguments @('rev-parse', 'HEAD')) -join "`n").Trim()
             $result = Invoke-ChildScript -ScriptPath $script:ExportScript -Arguments @(
                 '-RepositoryRoot', $script:RepoRoot,
                 '-OutputPath', $outputPath
