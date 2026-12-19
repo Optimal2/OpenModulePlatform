@@ -12,12 +12,14 @@ $helpersPath = Resolve-Path (Join-Path $PSScriptRoot '..\scripts\omp\validate-co
 # can be exercised directly without invoking the full validator.
 . $helpersPath
 
-function New-TemporaryTestRepository {
+function Write-ValidatorRepoFiles {
     <#
     .SYNOPSIS
-    Creates a temporary repository with the validator script, a minimal
-    omp-components.json, a module definition, an owned SQL file, and a
-    fake .csproj project.
+    Creates the validator script copies, the fake .csproj project, the module
+    definition, and omp-components.json inside RootPath. No git spawn: the
+    caller either commits afterwards (New-TemporaryTestRepository) or works on
+    a file-copy of a committed template (Copy-ValidatorBaseRepo), which keeps
+    the template history.
     #>
     param(
         [Parameter(Mandatory = $true)]
@@ -42,20 +44,12 @@ function New-TemporaryTestRepository {
         [string]$CompatibleArtifactMaxVersion = '',
 
         [Parameter(Mandatory = $false)]
-        [string]$CompatibleArtifactMinVersion = '',
-
-        # Skip git init/commit entirely: the fixture is then a directory that
-        # git cannot answer questions about, which is exactly what the
-        # fail-loud git-reader tests need.
-        [Parameter(Mandatory = $false)]
-        [switch]$NoGit
+        [string]$CompatibleArtifactMinVersion = ''
     )
 
-    if (Test-Path -LiteralPath $RootPath -PathType Container) {
-        Remove-Item -LiteralPath $RootPath -Recurse -Force
+    if (-not (Test-Path -LiteralPath $RootPath -PathType Container)) {
+        $null = New-Item -ItemType Directory -Path $RootPath -Force
     }
-
-    $null = New-Item -ItemType Directory -Path $RootPath -Force
 
     # Copy the validator so its $repositoryRoot resolves to the temp repo.
     $ompScriptsDir = Join-Path $RootPath 'scripts\omp'
@@ -128,6 +122,58 @@ function New-TemporaryTestRepository {
     $manifestJson = $manifest | ConvertTo-Json -Depth 10
     [System.IO.File]::WriteAllText((Join-Path $RootPath 'omp-components.json'), $manifestJson, [System.Text.Encoding]::UTF8)
 
+    return (Join-Path $ompScriptsDir 'validate-component-versions.ps1')
+}
+
+function New-TemporaryTestRepository {
+    <#
+    .SYNOPSIS
+    Creates a temporary repository with the validator script, a minimal
+    omp-components.json, a module definition, an owned SQL file, and a
+    fake .csproj project.
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$RootPath,
+
+        [Parameter(Mandatory = $false)]
+        [string]$ComponentMinVersion = '1.0.0',
+
+        [Parameter(Mandatory = $false)]
+        [string]$ModuleDefinitionVersion = '1.0.0',
+
+        [Parameter(Mandatory = $false)]
+        [string]$SqlContent = 'SELECT 1;',
+
+        [Parameter(Mandatory = $false)]
+        [string]$ComponentVersion = '1.0.0',
+
+        [Parameter(Mandatory = $false)]
+        [string]$ComponentAppKey = 'test_app',
+
+        [Parameter(Mandatory = $false)]
+        [string]$CompatibleArtifactMaxVersion = '',
+
+        [Parameter(Mandatory = $false)]
+        [string]$CompatibleArtifactMinVersion = '',
+
+        # Skip git init/commit entirely: the fixture is then a directory that
+        # git cannot answer questions about, which is exactly what the
+        # fail-loud git-reader tests need.
+        [Parameter(Mandatory = $false)]
+        [switch]$NoGit
+    )
+
+    if (Test-Path -LiteralPath $RootPath -PathType Container) {
+        Remove-Item -LiteralPath $RootPath -Recurse -Force
+    }
+
+    $null = New-Item -ItemType Directory -Path $RootPath -Force
+
+    $files = @{} + $PSBoundParameters
+    $files.Remove('NoGit')
+    $validatorPath = Write-ValidatorRepoFiles @files
+
     # Initialize git repository and create initial commit.
     if (-not $NoGit) {
         $originalLocation = Get-Location
@@ -156,7 +202,176 @@ function New-TemporaryTestRepository {
         }
     }
 
-    return (Join-Path $ompScriptsDir 'validate-component-versions.ps1')
+    return $validatorPath
+}
+
+function Copy-ValidatorTemplateDirectory {
+    <#
+    .SYNOPSIS
+    File-copies a template fixture repository (including its .git directory)
+    to a fresh path. Replaces the git init/config/add/commit cycle (7 git
+    spawns) with one local copy.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$TemplateRoot,
+        [Parameter(Mandatory = $true)][string]$RootPath
+    )
+
+    $templateFull = [System.IO.Path]::GetFullPath($TemplateRoot)
+    $destinationFull = [System.IO.Path]::GetFullPath($RootPath)
+    if (-not (Test-Path -LiteralPath $templateFull -PathType Container)) {
+        throw "Validator template was not found: $templateFull"
+    }
+    if (Test-Path -LiteralPath $destinationFull) {
+        throw "Copy-ValidatorTemplateDirectory destination already exists: $destinationFull"
+    }
+    $null = New-Item -ItemType Directory -Path $destinationFull -Force
+    Get-ChildItem -LiteralPath $templateFull -Force |
+        Copy-Item -Destination $destinationFull -Recurse -Force
+    if (-not (Test-Path -LiteralPath (Join-Path $destinationFull '.git') -PathType Container)) {
+        throw "Validator template copy missed the .git directory: $destinationFull"
+    }
+}
+
+function New-ValidatorBaseTemplate {
+    <#
+    .SYNOPSIS
+    Builds the standard fixture repository once per Describe (in BeforeAll)
+    with the default parameters. Each It then copies it with
+    Copy-ValidatorBaseRepo instead of running git init/config/add/commit.
+    Returns @{ RootPath; ValidatorPath; HeadCommit }.
+    #>
+
+    $templateRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-validator-template-' + [Guid]::NewGuid().ToString('N'))
+    $validatorPath = New-TemporaryTestRepository -RootPath $templateRoot
+    $headCommit = (& git -C $templateRoot rev-parse HEAD).Trim()
+    return [pscustomobject]@{
+        RootPath = $templateRoot
+        ValidatorPath = $validatorPath
+        HeadCommit = $headCommit
+    }
+}
+
+function Copy-ValidatorBaseRepo {
+    <#
+    .SYNOPSIS
+    Copies the base template to a fresh RootPath and applies the same file
+    parameters New-TemporaryTestRepository accepts, without any git spawn.
+    Tests that assert on commits add their own commit and diff against the
+    template HeadCommit. Returns the validator path inside the copy.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][psobject]$Template,
+        [Parameter(Mandatory = $true)][string]$RootPath,
+        [Parameter(Mandatory = $false)][string]$ComponentMinVersion = '1.0.0',
+        [Parameter(Mandatory = $false)][string]$ModuleDefinitionVersion = '1.0.0',
+        [Parameter(Mandatory = $false)][string]$SqlContent = 'SELECT 1;',
+        [Parameter(Mandatory = $false)][string]$ComponentVersion = '1.0.0',
+        [Parameter(Mandatory = $false)][string]$ComponentAppKey = 'test_app',
+        [Parameter(Mandatory = $false)][string]$CompatibleArtifactMaxVersion = '',
+        [Parameter(Mandatory = $false)][string]$CompatibleArtifactMinVersion = ''
+    )
+
+    Copy-ValidatorTemplateDirectory -TemplateRoot $Template.RootPath -RootPath $RootPath
+    # Keep the committed bytes intact unless the test supplied overrides.
+    $files = @{} + $PSBoundParameters
+    $files.Remove('Template')
+    if ($files.Count -eq 1) {
+        return (Join-Path $RootPath 'scripts\omp\validate-component-versions.ps1')
+    }
+    return (Write-ValidatorRepoFiles @files)
+}
+
+function New-ValidatorCascadeTemplate {
+    <#
+    .SYNOPSIS
+    Builds the Check 7 shared-project fixture once per Describe (in BeforeAll).
+    Each It copies it and commits only its delta file. Returns
+    @{ RootPath; ValidatorPath; BaseCommit; SharedDirectory }.
+    #>
+    param(
+        [Parameter(Mandatory = $false)][string]$SharedProjectItems = ''
+    )
+
+    $templateRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-validator-cascade-' + [Guid]::NewGuid().ToString('N'))
+    $repo = New-SharedProjectCascadeTestRepository -RootPath $templateRoot -SharedProjectItems $SharedProjectItems
+    return [pscustomobject]@{
+        RootPath = $templateRoot
+        ValidatorPath = $repo.ValidatorPath
+        BaseCommit = $repo.BaseCommit
+        SharedDirectory = $repo.SharedDirectory
+    }
+}
+
+function Copy-ValidatorCascadeRepo {
+    <#
+    .SYNOPSIS
+    Copies the cascade template to a fresh RootPath. The copy keeps the
+    template commit history, so BaseCommit stays valid for the delta commit
+    the test adds. Returns @{ ValidatorPath; BaseCommit; SharedDirectory }
+    rooted at the copy.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][psobject]$Template,
+        [Parameter(Mandatory = $true)][string]$RootPath
+    )
+
+    Copy-ValidatorTemplateDirectory -TemplateRoot $Template.RootPath -RootPath $RootPath
+    return [pscustomobject]@{
+        ValidatorPath = (Join-Path $RootPath 'scripts\omp\validate-component-versions.ps1')
+        BaseCommit = $Template.BaseCommit
+        SharedDirectory = (Join-Path $RootPath 'SharedLib')
+    }
+}
+
+function New-ValidatorOverlayTemplate {
+    <#
+    .SYNOPSIS
+    Builds the overlay fixture once per Describe (in BeforeAll). Each It copies
+    it and writes only its overlay file (uncommitted, like today). Returns
+    @{ RootPath; ValidatorPath; BaseCommit; OverlayPath }.
+    #>
+
+    $templateRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-validator-overlay-' + [Guid]::NewGuid().ToString('N'))
+    $repo = New-OverlayTestRepository -RootPath $templateRoot
+    return [pscustomobject]@{
+        RootPath = $templateRoot
+        ValidatorPath = $repo.ValidatorPath
+        BaseCommit = $repo.BaseCommit
+        OverlayPath = $repo.OverlayPath
+    }
+}
+
+function Copy-ValidatorOverlayRepo {
+    <#
+    .SYNOPSIS
+    Copies the overlay template to a fresh RootPath. Returns
+    @{ ValidatorPath; BaseCommit; OverlayPath } rooted at the copy.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][psobject]$Template,
+        [Parameter(Mandatory = $true)][string]$RootPath
+    )
+
+    Copy-ValidatorTemplateDirectory -TemplateRoot $Template.RootPath -RootPath $RootPath
+    return [pscustomobject]@{
+        ValidatorPath = (Join-Path $RootPath 'scripts\omp\validate-component-versions.ps1')
+        BaseCommit = $Template.BaseCommit
+        OverlayPath = (Join-Path $RootPath 'omp-components.external.json')
+    }
+}
+
+function Remove-ValidatorTemplate {
+    <#
+    .SYNOPSIS
+    Removes a template built by New-ValidatorBaseTemplate,
+    New-ValidatorCascadeTemplate, or New-ValidatorOverlayTemplate.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][psobject]$Template
+    )
+
+    Remove-TemporaryTestRepository -RootPath $Template.RootPath
 }
 
 function Remove-TemporaryTestRepository {

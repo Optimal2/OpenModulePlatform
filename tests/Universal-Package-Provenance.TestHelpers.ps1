@@ -11,6 +11,56 @@ $script:ExportScript = Join-Path $script:RepoRoot 'scripts\omp\export-universal-
 $script:ArtifactPackageScript = Join-Path $script:RepoRoot 'scripts\deployment\new-omp-artifact-package.ps1'
 $script:ObjectBuilderScript = Join-Path $script:RepoRoot 'scripts\omp\build-repository-objects.ps1'
 
+function Add-ProvenanceRepoState {
+    <#
+    .SYNOPSIS
+    Applies the working-tree switches of New-ProvenanceRepo to an existing
+    fixture repository: the same mutations, without another git init/commit.
+    Used both when the template is built and when a test copies it.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [switch]$DirtyEdit,
+        [switch]$UntrackedFile,
+        [switch]$CrlfOnlyChange,
+        [switch]$AutoCrlf,
+        [switch]$StagedEdit,
+        [switch]$TouchOnly
+    )
+
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $tracked = Join-Path $Root 'notes.txt'
+
+    if ($AutoCrlf) {
+        & git -C $Root config core.autocrlf true
+    }
+
+    if ($StagedEdit) {
+        [System.IO.File]::AppendAllText($tracked, "staged edit`n", $utf8)
+        & git -C $Root add notes.txt
+    }
+
+    if ($TouchOnly) {
+        # Same bytes, newer timestamp: file-system state changes, content does not.
+        [System.IO.File]::SetLastWriteTimeUtc($tracked, [DateTime]::UtcNow.AddMinutes(5))
+    }
+
+    if ($DirtyEdit) {
+        [System.IO.File]::AppendAllText($tracked, "uncommitted edit`n", $utf8)
+    }
+
+    if ($UntrackedFile) {
+        [System.IO.File]::WriteAllText((Join-Path $Root 'scratch.txt'), "untracked`n", $utf8)
+    }
+
+    if ($CrlfOnlyChange) {
+        $bytes = [System.IO.File]::ReadAllBytes($tracked)
+        $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+        $crlf = $text.Replace("`r`n", "`n").Replace("`n", "`r`n")
+        [System.IO.File]::WriteAllBytes($tracked, [System.Text.Encoding]::UTF8.GetBytes($crlf))
+    }
+}
+
 function New-ProvenanceRepo {
     <#
     .SYNOPSIS
@@ -48,36 +98,53 @@ function New-ProvenanceRepo {
 
     $head = (git -C $root rev-parse HEAD | Out-String).Trim()
 
-    if ($AutoCrlf) {
-        & git -C $root config core.autocrlf true
-    }
-
-    if ($StagedEdit) {
-        [System.IO.File]::AppendAllText($tracked, "staged edit`n", (New-Object System.Text.UTF8Encoding($false)))
-        & git -C $root add notes.txt
-    }
-
-    if ($TouchOnly) {
-        # Same bytes, newer timestamp: file-system state changes, content does not.
-        [System.IO.File]::SetLastWriteTimeUtc($tracked, [DateTime]::UtcNow.AddMinutes(5))
-    }
-
-    if ($DirtyEdit) {
-        [System.IO.File]::AppendAllText($tracked, "uncommitted edit`n", (New-Object System.Text.UTF8Encoding($false)))
-    }
-
-    if ($UntrackedFile) {
-        [System.IO.File]::WriteAllText((Join-Path $root 'scratch.txt'), "untracked`n", (New-Object System.Text.UTF8Encoding($false)))
-    }
-
-    if ($CrlfOnlyChange) {
-        $bytes = [System.IO.File]::ReadAllBytes($tracked)
-        $text = [System.Text.Encoding]::UTF8.GetString($bytes)
-        $crlf = $text.Replace("`r`n", "`n").Replace("`n", "`r`n")
-        [System.IO.File]::WriteAllBytes($tracked, [System.Text.Encoding]::UTF8.GetBytes($crlf))
-    }
+    Add-ProvenanceRepoState -Root $root `
+        -DirtyEdit:$DirtyEdit -UntrackedFile:$UntrackedFile `
+        -CrlfOnlyChange:$CrlfOnlyChange -AutoCrlf:$AutoCrlf `
+        -StagedEdit:$StagedEdit -TouchOnly:$TouchOnly
 
     return @{ Root = $root; Head = $head }
+}
+
+function Add-ProvenanceConsumerState {
+    <#
+    .SYNOPSIS
+    Applies the switches of New-ProvenanceConsumer to an existing fixture
+    pair: the same mutations, without another git init/commit cycle. Used both
+    when the template pair is built and when a test copies it.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$ConsumerRoot,
+        [Parameter(Mandatory = $true)][string]$SiblingRoot,
+        [switch]$DirtySibling,
+        [switch]$UntrackedSiblingElsewhere,
+        [switch]$ReusedPackage
+    )
+
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+
+    if ($ReusedPackage) {
+        $artifacts = Join-Path $ConsumerRoot 'artifacts'
+        New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zipPath = Join-Path $artifacts 'provmod__provapp__web-app__prov-target__1.0.0.zip'
+        $archive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            $entry = $archive.CreateEntry('payload/app.txt')
+            $writer = New-Object System.IO.StreamWriter($entry.Open(), $utf8)
+            try { $writer.Write('reused') } finally { $writer.Dispose() }
+        }
+        finally {
+            $archive.Dispose()
+        }
+    }
+
+    if ($DirtySibling) {
+        [System.IO.File]::AppendAllText((Join-Path $SiblingRoot 'SharedProject/shared.txt'), "uncommitted shared edit`n", $utf8)
+    }
+    if ($UntrackedSiblingElsewhere) {
+        [System.IO.File]::WriteAllText((Join-Path $SiblingRoot 'scratch.txt'), "untracked elsewhere`n", $utf8)
+    }
 }
 
 function New-ProvenanceConsumer {
@@ -172,31 +239,103 @@ function New-ProvenanceConsumer {
     & git -C $consumer add -A
     & git -C $consumer commit -q -m 'consumer baseline'
 
-    if ($ReusedPackage) {
-        $artifacts = Join-Path $consumer 'artifacts'
-        New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $zipPath = Join-Path $artifacts 'provmod__provapp__web-app__prov-target__1.0.0.zip'
-        $archive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
-        try {
-            $entry = $archive.CreateEntry('payload/app.txt')
-            $writer = New-Object System.IO.StreamWriter($entry.Open(), $utf8)
-            try { $writer.Write('reused') } finally { $writer.Dispose() }
-        }
-        finally {
-            $archive.Dispose()
-        }
-    }
-
     $siblingHead = (git -C $sibling rev-parse HEAD | Out-String).Trim()
-    if ($DirtySibling) {
-        [System.IO.File]::AppendAllText((Join-Path $sibling 'SharedProject/shared.txt'), "uncommitted shared edit`n", $utf8)
-    }
-    if ($UntrackedSiblingElsewhere) {
-        [System.IO.File]::WriteAllText((Join-Path $sibling 'scratch.txt'), "untracked elsewhere`n", $utf8)
-    }
+
+    Add-ProvenanceConsumerState -ConsumerRoot $consumer -SiblingRoot $sibling `
+        -DirtySibling:$DirtySibling `
+        -UntrackedSiblingElsewhere:$UntrackedSiblingElsewhere `
+        -ReusedPackage:$ReusedPackage
 
     return @{ Parent = $parent; Root = $consumer; Sibling = $sibling; SiblingHead = $siblingHead }
+}
+
+function Copy-ProvenanceTemplateDirectory {
+    <#
+    .SYNOPSIS
+    File-copies a template fixture (including its .git directories) to a
+    fresh unique path. Replaces git init/config/add/commit cycles with one
+    local copy.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$TemplatePath,
+        [Parameter(Mandatory = $true)][string]$DestinationPath
+    )
+
+    $templateFull = [System.IO.Path]::GetFullPath($TemplatePath)
+    $destinationFull = [System.IO.Path]::GetFullPath($DestinationPath)
+    if (-not (Test-Path -LiteralPath $templateFull -PathType Container)) {
+        throw "Provenance template was not found: $templateFull"
+    }
+    if (Test-Path -LiteralPath $destinationFull) {
+        throw "Copy-ProvenanceTemplateDirectory destination already exists: $destinationFull"
+    }
+    $null = New-Item -ItemType Directory -Path $destinationFull -Force
+    Get-ChildItem -LiteralPath $templateFull -Force |
+        Copy-Item -Destination $destinationFull -Recurse -Force
+}
+
+function Copy-ProvenanceRepo {
+    <#
+    .SYNOPSIS
+    Copies the clean provenance template repo and applies the same
+    working-tree switches New-ProvenanceRepo accepts. The copy keeps the
+    template commit history, so Head stays valid without a new commit.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$Template,
+        [string]$RootPath = '',
+        [switch]$DirtyEdit,
+        [switch]$UntrackedFile,
+        [switch]$CrlfOnlyChange,
+        [switch]$AutoCrlf,
+        [switch]$StagedEdit,
+        [switch]$TouchOnly
+    )
+
+    if ([string]::IsNullOrWhiteSpace($RootPath)) {
+        $RootPath = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-provenance-' + [Guid]::NewGuid().ToString('N'))
+    }
+    Copy-ProvenanceTemplateDirectory -TemplatePath $Template.Root -DestinationPath $RootPath
+    Add-ProvenanceRepoState -Root $RootPath `
+        -DirtyEdit:$DirtyEdit -UntrackedFile:$UntrackedFile `
+        -CrlfOnlyChange:$CrlfOnlyChange -AutoCrlf:$AutoCrlf `
+        -StagedEdit:$StagedEdit -TouchOnly:$TouchOnly
+    return @{ Root = $RootPath; Head = $Template.Head }
+}
+
+function Copy-ProvenanceConsumer {
+    <#
+    .SYNOPSIS
+    Copies the clean consumer template pair (consumer + sibling checkouts)
+    and applies the same switches New-ProvenanceConsumer accepts. Zip creation
+    for -ReusedPackage is pure file I/O and also happens on the copy.
+    The copy keeps the template commit history, so SiblingHead stays valid.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$Template,
+        [string]$ParentPath = '',
+        [switch]$DirtySibling,
+        [switch]$UntrackedSiblingElsewhere,
+        [switch]$ReusedPackage
+    )
+
+    if ([string]::IsNullOrWhiteSpace($ParentPath)) {
+        $ParentPath = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-provenance-consumer-' + [Guid]::NewGuid().ToString('N'))
+    }
+    Copy-ProvenanceTemplateDirectory -TemplatePath $Template.Parent -DestinationPath $ParentPath
+    $consumerRoot = Join-Path $ParentPath 'Consumer'
+    $siblingRoot = Join-Path $ParentPath 'SharedSibling'
+    if (-not (Test-Path -LiteralPath (Join-Path $consumerRoot '.git') -PathType Container)) {
+        throw "Consumer template copy missed the consumer .git directory: $ParentPath"
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $siblingRoot '.git') -PathType Container)) {
+        throw "Consumer template copy missed the sibling .git directory: $ParentPath"
+    }
+    Add-ProvenanceConsumerState -ConsumerRoot $consumerRoot -SiblingRoot $siblingRoot `
+        -DirtySibling:$DirtySibling `
+        -UntrackedSiblingElsewhere:$UntrackedSiblingElsewhere `
+        -ReusedPackage:$ReusedPackage
+    return @{ Parent = $ParentPath; Root = $consumerRoot; Sibling = $siblingRoot; SiblingHead = $Template.SiblingHead }
 }
 
 function Remove-ProvenanceConsumer {
@@ -207,6 +346,21 @@ function Remove-ProvenanceConsumer {
 function Remove-ProvenanceRepo {
     param([hashtable]$Repo)
     try { Remove-Item -LiteralPath $Repo.Root -Recurse -Force -ErrorAction Stop } catch { }
+}
+
+function Remove-ProvenanceTemplate {
+    <#
+    .SYNOPSIS
+    Removes a template built by New-ProvenanceRepo or New-ProvenanceConsumer.
+    #>
+    param([Parameter(Mandatory = $true)][hashtable]$Template)
+
+    if ($Template.ContainsKey('Parent')) {
+        Remove-ProvenanceConsumer -Consumer $Template
+    }
+    else {
+        Remove-ProvenanceRepo -Repo $Template
+    }
 }
 
 function Invoke-ChildScript {

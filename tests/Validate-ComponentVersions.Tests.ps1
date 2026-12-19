@@ -23,11 +23,18 @@ each Describe block's BeforeAll.
 Describe 'Check 6: minModuleDefinitionVersion sanity' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'Validate-ComponentVersions.TestHelpers.ps1')
+        # One committed template repo; each It copies it (file copy, no git
+        # spawns) and applies only its own file parameters.
+        $script:baseTemplate = New-ValidatorBaseTemplate
+    }
+
+    AfterAll {
+        Remove-ValidatorTemplate -Template $script:baseTemplate
     }
 
     It 'Passes when minModuleDefinitionVersion equals definitionVersion' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
-        $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+        $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
 
         $exitCode = Invoke-Validator -ValidatorPath $validatorPath
 
@@ -36,7 +43,7 @@ Describe 'Check 6: minModuleDefinitionVersion sanity' {
 
     It 'Fails when minModuleDefinitionVersion is greater than definitionVersion' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
-        $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '2.0.0' -ModuleDefinitionVersion '1.0.0'
+        $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot -ComponentMinVersion '2.0.0' -ModuleDefinitionVersion '1.0.0'
 
         $exitCode = Invoke-Validator -ValidatorPath $validatorPath
 
@@ -47,11 +54,18 @@ Describe 'Check 6: minModuleDefinitionVersion sanity' {
 Describe 'Check 4b: minWorkerHostVersion schema' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'Validate-ComponentVersions.TestHelpers.ps1')
+        # One committed template repo; each It copies it (file copy, no git
+        # spawns) and applies only its own file parameters.
+        $script:baseTemplate = New-ValidatorBaseTemplate
+    }
+
+    AfterAll {
+        Remove-ValidatorTemplate -Template $script:baseTemplate
     }
 
     It 'Passes for a worker plugin with a semantic worker-host floor' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
-        $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+        $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
         $manifestPath = Join-Path $repoRoot 'omp-components.json'
         $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
         $manifest.components[0] | Add-Member -NotePropertyName packageType -NotePropertyValue 'worker'
@@ -63,7 +77,7 @@ Describe 'Check 4b: minWorkerHostVersion schema' {
 
     It 'Fails when a non-worker component declares minWorkerHostVersion' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
-        $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+        $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
         $manifestPath = Join-Path $repoRoot 'omp-components.json'
         $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
         $manifest.components[0] | Add-Member -NotePropertyName minWorkerHostVersion -NotePropertyValue '0.3.21'
@@ -76,15 +90,22 @@ Describe 'Check 4b: minWorkerHostVersion schema' {
 Describe 'Check 8b: minModuleDefinitionVersion lockstep after definitionVersion bump' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'Validate-ComponentVersions.TestHelpers.ps1')
+        # One committed template repo; each It copies it (file copy, no git
+        # spawns) and commits only its own delta against the template commit.
+        $script:baseTemplate = New-ValidatorBaseTemplate
+    }
+
+    AfterAll {
+        Remove-ValidatorTemplate -Template $script:baseTemplate
     }
 
     It 'Passes when minModuleDefinitionVersion is bumped with definitionVersion' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         $originalLocation = Get-Location
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0' -SqlContent 'SELECT 1;'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             Set-Location -LiteralPath $repoRoot
-            $baseCommit = (& git -C $repoRoot rev-parse HEAD).Trim()
+            $baseCommit = $script:baseTemplate.HeadCommit
 
             # Change SQL, bump module definition version, and keep minVersion in sync.
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestModule/sql/init.sql'), 'SELECT 2;', [System.Text.Encoding]::UTF8)
@@ -119,9 +140,9 @@ Describe 'Check 8b: minModuleDefinitionVersion lockstep after definitionVersion 
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         $originalLocation = Get-Location
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0' -SqlContent 'SELECT 1;'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             Set-Location -LiteralPath $repoRoot
-            $baseCommit = (& git -C $repoRoot rev-parse HEAD).Trim()
+            $baseCommit = $script:baseTemplate.HeadCommit
 
             # Change SQL and bump module definition version, but leave minVersion behind.
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestModule/sql/init.sql'), 'SELECT 2;', [System.Text.Encoding]::UTF8)
@@ -157,11 +178,18 @@ Describe 'Check 8b: minModuleDefinitionVersion lockstep after definitionVersion 
 Describe 'Check 10: compatibleArtifacts range sanity' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'Validate-ComponentVersions.TestHelpers.ps1')
+        # One committed template repo; each It copies it (file copy, no git
+        # spawns) and applies only its own file parameters.
+        $script:baseTemplate = New-ValidatorBaseTemplate
+    }
+
+    AfterAll {
+        Remove-ValidatorTemplate -Template $script:baseTemplate
     }
 
     It 'Passes when component version is within maxVersion' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
-        $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentVersion '1.0.0' -ComponentAppKey 'test_app' -CompatibleArtifactMaxVersion '2.0.0'
+        $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot -ComponentVersion '1.0.0' -ComponentAppKey 'test_app' -CompatibleArtifactMaxVersion '2.0.0'
 
         $exitCode = Invoke-Validator -ValidatorPath $validatorPath
 
@@ -170,7 +198,7 @@ Describe 'Check 10: compatibleArtifacts range sanity' {
 
     It 'Passes when component version equals maxVersion' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
-        $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentVersion '1.0.0' -ComponentAppKey 'test_app' -CompatibleArtifactMaxVersion '1.0.0'
+        $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot -ComponentVersion '1.0.0' -ComponentAppKey 'test_app' -CompatibleArtifactMaxVersion '1.0.0'
 
         $exitCode = Invoke-Validator -ValidatorPath $validatorPath
 
@@ -179,7 +207,7 @@ Describe 'Check 10: compatibleArtifacts range sanity' {
 
     It 'Fails when component version exceeds maxVersion' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
-        $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentVersion '2.0.0' -ComponentAppKey 'test_app' -CompatibleArtifactMaxVersion '1.0.0'
+        $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot -ComponentVersion '2.0.0' -ComponentAppKey 'test_app' -CompatibleArtifactMaxVersion '1.0.0'
 
         $exitCode = Invoke-Validator -ValidatorPath $validatorPath
 
@@ -188,7 +216,7 @@ Describe 'Check 10: compatibleArtifacts range sanity' {
 
     It 'Fails when component version is below minVersion' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
-        $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentVersion '0.5.0' -ComponentAppKey 'test_app' -CompatibleArtifactMinVersion '1.0.0'
+        $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot -ComponentVersion '0.5.0' -ComponentAppKey 'test_app' -CompatibleArtifactMinVersion '1.0.0'
 
         $exitCode = Invoke-Validator -ValidatorPath $validatorPath
 
@@ -254,15 +282,22 @@ Describe 'Local external-consumer overlay (omp-components.external.json)' {
   ]
 }
 '@
+        # One committed overlay template; each It copies it (file copy, no git
+        # spawns) and writes only its own overlay file.
+        $script:overlayTemplate = New-ValidatorOverlayTemplate
     }
 
     BeforeEach {
         $script:repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
-        $script:testRepo = New-OverlayTestRepository -RootPath $script:repoRoot
+        $script:testRepo = Copy-ValidatorOverlayRepo -Template $script:overlayTemplate -RootPath $script:repoRoot
     }
 
     AfterEach {
         Remove-TemporaryTestRepository -RootPath $script:repoRoot
+    }
+
+    AfterAll {
+        Remove-ValidatorTemplate -Template $script:overlayTemplate
     }
 
     It 'Passes without overlay warnings when no overlay file exists' {
@@ -336,6 +371,17 @@ Describe 'Local external-consumer overlay (omp-components.external.json)' {
 Describe 'Check 7: documentation-only changes in a shared project' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'Validate-ComponentVersions.TestHelpers.ps1')
+        # One committed template per SharedLib.csproj variant; each It copies
+        # its template (file copy, no git spawns) and commits only its delta.
+        $script:cascadeTemplate = New-ValidatorCascadeTemplate
+        $script:copyReadmeItems = "  <ItemGroup>`r`n    <None Update=`"README.md`" CopyToOutputDirectory=`"PreserveNewest`" />`r`n  </ItemGroup>`r`n"
+        $script:cascadeCopyReadmeTemplate = New-ValidatorCascadeTemplate -SharedProjectItems $script:copyReadmeItems
+        $script:wildcardItems = "  <ItemGroup>`r`n    <Content Include=`"docs\**\*`" CopyToOutputDirectory=`"PreserveNewest`" />`r`n  </ItemGroup>`r`n"
+        $script:cascadeWildcardTemplate = New-ValidatorCascadeTemplate -SharedProjectItems $script:wildcardItems
+        $script:unresolvableItems = "  <ItemGroup>`r`n    <None Include=`"`$(SharedDocumentation)`" CopyToOutputDirectory=`"PreserveNewest`" />`r`n  </ItemGroup>`r`n"
+        $script:cascadeUnresolvableTemplate = New-ValidatorCascadeTemplate -SharedProjectItems $script:unresolvableItems
+        $script:singleCharItems = "  <ItemGroup>`r`n    <None Update=`"README.m?`" CopyToOutputDirectory=`"PreserveNewest`" />`r`n  </ItemGroup>`r`n"
+        $script:cascadeSingleCharTemplate = New-ValidatorCascadeTemplate -SharedProjectItems $script:singleCharItems
     }
 
     BeforeEach {
@@ -346,8 +392,16 @@ Describe 'Check 7: documentation-only changes in a shared project' {
         Remove-TemporaryTestRepository -RootPath $script:repoRoot
     }
 
+    AfterAll {
+        Remove-ValidatorTemplate -Template $script:cascadeTemplate
+        Remove-ValidatorTemplate -Template $script:cascadeCopyReadmeTemplate
+        Remove-ValidatorTemplate -Template $script:cascadeWildcardTemplate
+        Remove-ValidatorTemplate -Template $script:cascadeUnresolvableTemplate
+        Remove-ValidatorTemplate -Template $script:cascadeSingleCharTemplate
+    }
+
     It 'Requires no consumer bump when only README.md changed' {
-        $repo = New-SharedProjectCascadeTestRepository -RootPath $script:repoRoot
+        $repo = Copy-ValidatorCascadeRepo -Template $script:cascadeTemplate -RootPath $script:repoRoot
         Write-AndCommitTestFile -RootPath $script:repoRoot -Path (Join-Path $repo.SharedDirectory 'README.md') -Content "# SharedLib`n`nMore text.`n"
 
         $result = Invoke-ValidatorWithOutput -ValidatorPath $repo.ValidatorPath -BaseCommit $repo.BaseCommit
@@ -358,7 +412,7 @@ Describe 'Check 7: documentation-only changes in a shared project' {
     }
 
     It 'Requires no consumer bump for a new Markdown file in a subfolder' {
-        $repo = New-SharedProjectCascadeTestRepository -RootPath $script:repoRoot
+        $repo = Copy-ValidatorCascadeRepo -Template $script:cascadeTemplate -RootPath $script:repoRoot
         Write-AndCommitTestFile -RootPath $script:repoRoot -Path (Join-Path $repo.SharedDirectory 'docs\NOTES.md') -Content "Notes`n"
 
         $result = Invoke-ValidatorWithOutput -ValidatorPath $repo.ValidatorPath -BaseCommit $repo.BaseCommit
@@ -368,7 +422,7 @@ Describe 'Check 7: documentation-only changes in a shared project' {
     }
 
     It 'Still requires a consumer bump when a source file changed' {
-        $repo = New-SharedProjectCascadeTestRepository -RootPath $script:repoRoot
+        $repo = Copy-ValidatorCascadeRepo -Template $script:cascadeTemplate -RootPath $script:repoRoot
         Write-AndCommitTestFile -RootPath $script:repoRoot -Path (Join-Path $repo.SharedDirectory 'Shared.cs') -Content 'class Shared { int x; }'
 
         $result = Invoke-ValidatorWithOutput -ValidatorPath $repo.ValidatorPath -BaseCommit $repo.BaseCommit
@@ -378,7 +432,7 @@ Describe 'Check 7: documentation-only changes in a shared project' {
     }
 
     It 'Still requires a consumer bump when the project file changed' {
-        $repo = New-SharedProjectCascadeTestRepository -RootPath $script:repoRoot
+        $repo = Copy-ValidatorCascadeRepo -Template $script:cascadeTemplate -RootPath $script:repoRoot
         $csproj = "<Project Sdk=`"Microsoft.NET.Sdk`">`r`n  <PropertyGroup>`r`n    <TargetFramework>net8.0</TargetFramework>`r`n    <Nullable>enable</Nullable>`r`n  </PropertyGroup>`r`n</Project>`r`n"
         Write-AndCommitTestFile -RootPath $script:repoRoot -Path (Join-Path $repo.SharedDirectory 'SharedLib.csproj') -Content $csproj
 
@@ -389,7 +443,7 @@ Describe 'Check 7: documentation-only changes in a shared project' {
     }
 
     It 'Still requires a consumer bump when README.md and a source file changed together' {
-        $repo = New-SharedProjectCascadeTestRepository -RootPath $script:repoRoot
+        $repo = Copy-ValidatorCascadeRepo -Template $script:cascadeTemplate -RootPath $script:repoRoot
         [System.IO.File]::WriteAllText((Join-Path $repo.SharedDirectory 'README.md'), "# Changed`n", [System.Text.Encoding]::UTF8)
         Write-AndCommitTestFile -RootPath $script:repoRoot -Path (Join-Path $repo.SharedDirectory 'Shared.cs') -Content 'class Shared { int y; }'
 
@@ -400,8 +454,7 @@ Describe 'Check 7: documentation-only changes in a shared project' {
     }
 
     It 'Still requires a consumer bump when the project copies README.md to the output' {
-        $items = "  <ItemGroup>`r`n    <None Update=`"README.md`" CopyToOutputDirectory=`"PreserveNewest`" />`r`n  </ItemGroup>`r`n"
-        $repo = New-SharedProjectCascadeTestRepository -RootPath $script:repoRoot -SharedProjectItems $items
+        $repo = Copy-ValidatorCascadeRepo -Template $script:cascadeCopyReadmeTemplate -RootPath $script:repoRoot
         Write-AndCommitTestFile -RootPath $script:repoRoot -Path (Join-Path $repo.SharedDirectory 'README.md') -Content "# Changed`n"
 
         $result = Invoke-ValidatorWithOutput -ValidatorPath $repo.ValidatorPath -BaseCommit $repo.BaseCommit
@@ -412,8 +465,7 @@ Describe 'Check 7: documentation-only changes in a shared project' {
     }
 
     It 'Still requires a consumer bump when a wildcard item in the project can include Markdown' {
-        $items = "  <ItemGroup>`r`n    <Content Include=`"docs\**\*`" CopyToOutputDirectory=`"PreserveNewest`" />`r`n  </ItemGroup>`r`n"
-        $repo = New-SharedProjectCascadeTestRepository -RootPath $script:repoRoot -SharedProjectItems $items
+        $repo = Copy-ValidatorCascadeRepo -Template $script:cascadeWildcardTemplate -RootPath $script:repoRoot
         Write-AndCommitTestFile -RootPath $script:repoRoot -Path (Join-Path $repo.SharedDirectory 'docs\GUIDE.md') -Content "Guide`n"
 
         $result = Invoke-ValidatorWithOutput -ValidatorPath $repo.ValidatorPath -BaseCommit $repo.BaseCommit
@@ -423,8 +475,7 @@ Describe 'Check 7: documentation-only changes in a shared project' {
     }
 
     It 'Still requires a consumer bump when an item path cannot be resolved statically' {
-        $items = "  <ItemGroup>`r`n    <None Include=`"`$(SharedDocumentation)`" CopyToOutputDirectory=`"PreserveNewest`" />`r`n  </ItemGroup>`r`n"
-        $repo = New-SharedProjectCascadeTestRepository -RootPath $script:repoRoot -SharedProjectItems $items
+        $repo = Copy-ValidatorCascadeRepo -Template $script:cascadeUnresolvableTemplate -RootPath $script:repoRoot
         Write-AndCommitTestFile -RootPath $script:repoRoot -Path (Join-Path $repo.SharedDirectory 'README.md') -Content "# Changed`n"
 
         $result = Invoke-ValidatorWithOutput -ValidatorPath $repo.ValidatorPath -BaseCommit $repo.BaseCommit
@@ -434,8 +485,7 @@ Describe 'Check 7: documentation-only changes in a shared project' {
     }
 
     It 'Still requires a consumer bump when a single-character wildcard can include Markdown' {
-        $items = "  <ItemGroup>`r`n    <None Update=`"README.m?`" CopyToOutputDirectory=`"PreserveNewest`" />`r`n  </ItemGroup>`r`n"
-        $repo = New-SharedProjectCascadeTestRepository -RootPath $script:repoRoot -SharedProjectItems $items
+        $repo = Copy-ValidatorCascadeRepo -Template $script:cascadeSingleCharTemplate -RootPath $script:repoRoot
         Write-AndCommitTestFile -RootPath $script:repoRoot -Path (Join-Path $repo.SharedDirectory 'README.md') -Content "# Changed`n"
 
         $result = Invoke-ValidatorWithOutput -ValidatorPath $repo.ValidatorPath -BaseCommit $repo.BaseCommit
@@ -445,7 +495,7 @@ Describe 'Check 7: documentation-only changes in a shared project' {
     }
 
     It 'Still requires a consumer bump when another project links Markdown from the shared folder' {
-        $repo = New-SharedProjectCascadeTestRepository -RootPath $script:repoRoot
+        $repo = Copy-ValidatorCascadeRepo -Template $script:cascadeTemplate -RootPath $script:repoRoot
         $consumerCsproj = "<Project Sdk=`"Microsoft.NET.Sdk`">`r`n  <ItemGroup>`r`n    <EmbeddedResource Include=`"..\SharedLib\README.md`" />`r`n  </ItemGroup>`r`n</Project>`r`n"
         [System.IO.File]::WriteAllText((Join-Path $script:repoRoot 'TestApp\TestApp.csproj'), $consumerCsproj, [System.Text.Encoding]::UTF8)
         & git -C $script:repoRoot add -A
@@ -461,7 +511,7 @@ Describe 'Check 7: documentation-only changes in a shared project' {
     }
 
     It 'Still requires a consumer bump for Markdown below wwwroot' {
-        $repo = New-SharedProjectCascadeTestRepository -RootPath $script:repoRoot
+        $repo = Copy-ValidatorCascadeRepo -Template $script:cascadeTemplate -RootPath $script:repoRoot
         Write-AndCommitTestFile -RootPath $script:repoRoot -Path (Join-Path $repo.SharedDirectory 'wwwroot\help.md') -Content "Help`n"
 
         $result = Invoke-ValidatorWithOutput -ValidatorPath $repo.ValidatorPath -BaseCommit $repo.BaseCommit
@@ -579,6 +629,13 @@ Describe 'Checks 14 and 15: finding the platform checkout from a consumer (Resol
 Describe 'Check 8: module-definition SQL diff enforcement' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'Validate-ComponentVersions.TestHelpers.ps1')
+        # One committed template repo; the It copies it (file copy, no git
+        # spawns) and commits only its own delta against the template commit.
+        $script:baseTemplate = New-ValidatorBaseTemplate
+    }
+
+    AfterAll {
+        Remove-ValidatorTemplate -Template $script:baseTemplate
     }
 
     It 'Completes with its normal summary when a definition without sqlScripts is diffed against a base ref' {
@@ -590,9 +647,9 @@ Describe 'Check 8: module-definition SQL diff enforcement' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         $originalLocation = Get-Location
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             Set-Location -LiteralPath $repoRoot
-            $baseCommit = (& git -C $repoRoot rev-parse HEAD).Trim()
+            $baseCommit = $script:baseTemplate.HeadCommit
 
             # Remove sqlScripts from the definition and bump definitionVersion
             # (Check 12 requires a bump for any definition content change).
@@ -632,12 +689,19 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     # fallback instead of calling the platform APIs directly.
     BeforeAll {
         . (Join-Path $PSScriptRoot 'Validate-ComponentVersions.TestHelpers.ps1')
+        # One committed template repo; each It copies it (file copy, no git
+        # spawns) and applies only its own file writes.
+        $script:baseTemplate = New-ValidatorBaseTemplate
+    }
+
+    AfterAll {
+        Remove-ValidatorTemplate -Template $script:baseTemplate
     }
 
     It 'Fails when a production .cs file calls TimeZoneInfo.FindSystemTimeZoneById directly' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\Calendar.cs'),
                 'class Calendar { void M() { _ = TimeZoneInfo.FindSystemTimeZoneById("Europe/Stockholm"); } }',
                 [System.Text.Encoding]::UTF8)
@@ -656,7 +720,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Fails when a production .cs file calls TimeZoneInfo.TryConvertIanaIdToWindowsId directly' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\Calendar.cs'),
                 'class Calendar { void M() { _ = TimeZoneInfo.TryConvertIanaIdToWindowsId("Europe/Stockholm", out var w); } }',
                 [System.Text.Encoding]::UTF8)
@@ -674,7 +738,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Passes when the direct calls sit in a *TimeZoneLookup.cs file' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\TestAppTimeZoneLookup.cs'),
                 'class TestAppTimeZoneLookup { void M() { _ = TimeZoneInfo.FindSystemTimeZoneById("Europe/Stockholm"); _ = TimeZoneInfo.TryConvertIanaIdToWindowsId("UTC", out var w); } }',
                 [System.Text.Encoding]::UTF8)
@@ -689,7 +753,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Passes when the direct call sits in a test project' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             $testDir = Join-Path $repoRoot 'TestApp.Tests'
             $null = New-Item -ItemType Directory -Path $testDir -Force
             [System.IO.File]::WriteAllText((Join-Path $testDir 'CalendarTests.cs'),
@@ -706,7 +770,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Passes when no production .cs file calls TimeZoneInfo directly' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
 
             (Invoke-Validator -ValidatorPath $validatorPath) | Should -Be 0
         }
@@ -721,7 +785,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Fails on a bare call under using static System.TimeZoneInfo (F1)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\Calendar.cs'),
                 "using static System.TimeZoneInfo;`nclass Calendar { void M() { _ = FindSystemTimeZoneById(`"Europe/Stockholm`"); } }",
                 [System.Text.Encoding]::UTF8)
@@ -739,7 +803,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Fails on a call through a using alias for System.TimeZoneInfo (F1)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\Calendar.cs'),
                 "using TZ = System.TimeZoneInfo;`nclass Calendar { void M() { _ = TZ.FindSystemTimeZoneById(`"Europe/Stockholm`"); } }",
                 [System.Text.Encoding]::UTF8)
@@ -757,7 +821,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Fails when a newline sits between TimeZoneInfo and the member access (F1)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\Calendar.cs'),
                 "class Calendar { void M() { _ = TimeZoneInfo`r`n        .FindSystemTimeZoneById(`"Europe/Stockholm`"); } }",
                 [System.Text.Encoding]::UTF8)
@@ -775,7 +839,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Fails on a fully qualified System.TimeZoneInfo call (F1)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\Calendar.cs'),
                 'class Calendar { void M() { _ = System.TimeZoneInfo.FindSystemTimeZoneById("Europe/Stockholm"); } }',
                 [System.Text.Encoding]::UTF8)
@@ -793,7 +857,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Passes when the mention sits in comments and string literals only (F2)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\Calendar.cs'),
                 "// Never call TimeZoneInfo.FindSystemTimeZoneById(`"x`") here.`n/* TimeZoneInfo.TryConvertIanaIdToWindowsId(`"x`", out var w) is banned. */`nclass Calendar { string S = `"Use TimeZoneInfo.FindSystemTimeZoneById only inside OmpTimeZoneLookup`"; }",
                 [System.Text.Encoding]::UTF8)
@@ -808,7 +872,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Fails when the call sits in a directory whose name merely ends in test (F3)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             $latestDir = Join-Path $repoRoot 'TestApp\Latest'
             $null = New-Item -ItemType Directory -Path $latestDir -Force
             [System.IO.File]::WriteAllText((Join-Path $latestDir 'Calendar.cs'),
@@ -828,7 +892,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Passes when the call sits in a test project detected by its csproj (F3)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             # Directory name says nothing about tests; the csproj does.
             $testProjectDir = Join-Path $repoRoot 'Verification'
             $null = New-Item -ItemType Directory -Path $testProjectDir -Force
@@ -849,7 +913,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Fails when a file merely carries TimeZoneLookup in its name without declaring the type (F4)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\NotATimeZoneLookup.cs'),
                 'class Calendar { void M() { _ = TimeZoneInfo.FindSystemTimeZoneById("Europe/Stockholm"); } }',
                 [System.Text.Encoding]::UTF8)
@@ -867,7 +931,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Fails on a direct TimeZoneInfo.TryFindSystemTimeZoneById call (G1)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\Calendar.cs'),
                 'class Calendar { void M() { _ = TimeZoneInfo.TryFindSystemTimeZoneById("Europe/Stockholm", out var z); } }',
                 [System.Text.Encoding]::UTF8)
@@ -885,7 +949,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Fails on a method-group use without a call parenthesis (G2)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\Calendar.cs'),
                 'using System; class Calendar { void M() { Func<string, TimeZoneInfo> f = TimeZoneInfo.FindSystemTimeZoneById; } }',
                 [System.Text.Encoding]::UTF8)
@@ -907,7 +971,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Passes when the mention sits on a later line of a multi-line verbatim string (H1)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\Calendar.cs'),
                 'class Calendar { string S = @"line one' + "`r`n" + 'TimeZoneInfo.FindSystemTimeZoneById(""x"") is banned in prose"; }',
                 [System.Text.Encoding]::UTF8)
@@ -922,7 +986,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Fails on a real call after the closing quote of a multi-line verbatim string (H1)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\Calendar.cs'),
                 'class Calendar { string S = @"line one' + "`r`n" + 'line two"; void M() { _ = TimeZoneInfo.FindSystemTimeZoneById("Europe/Stockholm"); } }',
                 [System.Text.Encoding]::UTF8)
@@ -940,7 +1004,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Fails on a real call inside an interpolation hole (H2)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\Calendar.cs'),
                 'class Calendar { string M(string id) { return $"zone: {TimeZoneInfo.FindSystemTimeZoneById(id)}"; } }',
                 [System.Text.Encoding]::UTF8)
@@ -958,7 +1022,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Fails on a call after a verbatim string that holds a single quote (H3)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\Calendar.cs'),
                 'class Holder { string S = @""""; }' + "`r`n" + 'class Calendar { void M() { _ = TimeZoneInfo.FindSystemTimeZoneById("Europe/Stockholm"); } }',
                 [System.Text.Encoding]::UTF8)
@@ -976,7 +1040,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Fails on a bare call when global using static sits in another file (H4)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\GlobalUsings.cs'),
                 'global using static System.TimeZoneInfo;',
                 [System.Text.Encoding]::UTF8)
@@ -997,7 +1061,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Fails on an alias call when the global using alias sits in another file (H4)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\GlobalUsings.cs'),
                 'global using TZ = System.TimeZoneInfo;',
                 [System.Text.Encoding]::UTF8)
@@ -1018,7 +1082,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Passes on nameof(TimeZoneInfo.FindSystemTimeZoneById) (H4)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\Calendar.cs'),
                 'class Calendar { string S = nameof(TimeZoneInfo.FindSystemTimeZoneById); }',
                 [System.Text.Encoding]::UTF8)
@@ -1033,7 +1097,7 @@ Describe 'Check 21: direct TimeZoneInfo IANA lookups stay inside *TimeZoneLookup
     It 'Passes on a bare nameof when global using static sits in another file (H4)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -ComponentMinVersion '1.0.0' -ModuleDefinitionVersion '1.0.0'
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestApp\GlobalUsings.cs'),
                 'global using static System.TimeZoneInfo;',
                 [System.Text.Encoding]::UTF8)

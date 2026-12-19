@@ -29,10 +29,17 @@ Describe 'source provenance helper' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'Universal-Package-Provenance.TestHelpers.ps1')
         . $script:SourceProvenanceScript
+        # One committed template repo; each It copies it (file copy, no git
+        # spawns) and applies only its own working-tree mutation.
+        $script:provenanceTemplate = New-ProvenanceRepo
+    }
+
+    AfterAll {
+        Remove-ProvenanceTemplate -Template $script:provenanceTemplate
     }
 
     It 'Reports the HEAD commit SHA on a clean tree' {
-        $repo = New-ProvenanceRepo
+        $repo = Copy-ProvenanceRepo -Template $script:provenanceTemplate
         try {
             $provenance = Get-OmpSourceProvenance -RepositoryRoot $repo.Root
             $provenance.CommitSha | Should -Be $repo.Head
@@ -42,7 +49,7 @@ Describe 'source provenance helper' {
     }
 
     It 'Flags a modified tracked file as dirty' {
-        $repo = New-ProvenanceRepo -DirtyEdit
+        $repo = Copy-ProvenanceRepo -Template $script:provenanceTemplate -DirtyEdit
         try {
             $provenance = Get-OmpSourceProvenance -RepositoryRoot $repo.Root
             $provenance.Dirty | Should -Be $true
@@ -52,7 +59,7 @@ Describe 'source provenance helper' {
     }
 
     It 'Flags an untracked file as dirty' {
-        $repo = New-ProvenanceRepo -UntrackedFile
+        $repo = Copy-ProvenanceRepo -Template $script:provenanceTemplate -UntrackedFile
         try {
             $provenance = Get-OmpSourceProvenance -RepositoryRoot $repo.Root
             $provenance.Dirty | Should -Be $true
@@ -63,7 +70,7 @@ Describe 'source provenance helper' {
     It 'Ignores line-ending noise under core.autocrlf=true although git status lists the file' {
         # The Windows checkout: the file only looks changed. git status
         # --porcelain lists it, the content questions do not.
-        $repo = New-ProvenanceRepo -AutoCrlf -CrlfOnlyChange
+        $repo = Copy-ProvenanceRepo -Template $script:provenanceTemplate -AutoCrlf -CrlfOnlyChange
         try {
             $porcelain = (git -C $repo.Root status --porcelain | Out-String).Trim()
             ($porcelain -ne '') | Should -Be $true
@@ -78,7 +85,7 @@ Describe 'source provenance helper' {
         # No normalization configured (core.autocrlf=false, no .gitattributes):
         # git diff reports the file, and the build would ship those bytes.
         # The former porcelain + --ignore-cr-at-eol verdict called this clean.
-        $repo = New-ProvenanceRepo -CrlfOnlyChange
+        $repo = Copy-ProvenanceRepo -Template $script:provenanceTemplate -CrlfOnlyChange
         try {
             $diff = (git -C $repo.Root diff --name-only | Out-String).Trim()
             $diff | Should -Be 'notes.txt'
@@ -90,7 +97,7 @@ Describe 'source provenance helper' {
     }
 
     It 'Judges content, not timestamps' {
-        $repo = New-ProvenanceRepo -TouchOnly
+        $repo = Copy-ProvenanceRepo -Template $script:provenanceTemplate -TouchOnly
         try {
             $provenance = Get-OmpSourceProvenance -RepositoryRoot $repo.Root
             $provenance.Dirty | Should -Be $false
@@ -99,7 +106,7 @@ Describe 'source provenance helper' {
     }
 
     It 'Flags a staged change as dirty and names the question that found it' {
-        $repo = New-ProvenanceRepo -StagedEdit
+        $repo = Copy-ProvenanceRepo -Template $script:provenanceTemplate -StagedEdit
         try {
             $provenance = Get-OmpSourceProvenance -RepositoryRoot $repo.Root
             $provenance.Dirty | Should -Be $true
@@ -120,7 +127,7 @@ Describe 'source provenance helper' {
     }
 
     It 'Throws without the switch and stamps dirty with it' {
-        $repo = New-ProvenanceRepo -DirtyEdit
+        $repo = Copy-ProvenanceRepo -Template $script:provenanceTemplate -DirtyEdit
         try {
             $threw = $false
             try {
@@ -144,6 +151,13 @@ Describe 'shared source gate' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'Universal-Package-Provenance.TestHelpers.ps1')
         . $script:SourceProvenanceScript
+
+        # One clean consumer template pair plus one clean simple repo; each
+        # It copies its template (file copy, no git spawns) and applies only
+        # its own mutation. The copies keep the template history, so
+        # SiblingHead/Head stay valid without new commits.
+        $script:consumerTemplate = New-ProvenanceConsumer
+        $script:provenanceTemplate = New-ProvenanceRepo
 
         function Invoke-ObjectBuilder {
             param(
@@ -183,8 +197,13 @@ Describe 'shared source gate' {
         $env:OpenModulePlatformRoot = $script:SavedOmpRoot
     }
 
+    AfterAll {
+        Remove-ProvenanceTemplate -Template $script:consumerTemplate
+        Remove-ProvenanceTemplate -Template $script:provenanceTemplate
+    }
+
     It 'Resolves the sibling behind sharedDependencies like Check 14, with its consumers' {
-        $consumer = New-ProvenanceConsumer
+        $consumer = Copy-ProvenanceConsumer -Template $script:consumerTemplate
         try {
             $roots = @(Get-OmpSharedSourceRoots -RepositoryRoot $consumer.Root)
             $roots.Count | Should -Be 1
@@ -197,7 +216,7 @@ Describe 'shared source gate' {
     }
 
     It 'Refuses a dirty sibling without the switch and reports it with the switch' {
-        $consumer = New-ProvenanceConsumer -DirtySibling
+        $consumer = Copy-ProvenanceConsumer -Template $script:consumerTemplate -DirtySibling
         try {
             $roots = @(Get-OmpSharedSourceRoots -RepositoryRoot $consumer.Root)
             $threw = $false
@@ -220,7 +239,7 @@ Describe 'shared source gate' {
     }
 
     It 'Fails when the sibling is missing, even with the switch' {
-        $consumer = New-ProvenanceConsumer
+        $consumer = Copy-ProvenanceConsumer -Template $script:consumerTemplate
         try {
             $roots = @(Get-OmpSharedSourceRoots -RepositoryRoot $consumer.Root)
             Remove-Item -LiteralPath $consumer.Sibling -Recurse -Force
@@ -239,7 +258,7 @@ Describe 'shared source gate' {
     }
 
     It 'Returns nothing for a repository without sharedDependencies' {
-        $repo = New-ProvenanceRepo
+        $repo = Copy-ProvenanceRepo -Template $script:provenanceTemplate
         try {
             @(Get-OmpSharedSourceRoots -RepositoryRoot $repo.Root).Count | Should -Be 0
         }
@@ -247,7 +266,7 @@ Describe 'shared source gate' {
     }
 
     It 'Refuses to build a consuming component while its sibling is dirty' {
-        $consumer = New-ProvenanceConsumer -DirtySibling
+        $consumer = Copy-ProvenanceConsumer -Template $script:consumerTemplate -DirtySibling
         try {
             $result = Invoke-ObjectBuilder -Consumer $consumer -ComponentKey 'provenance-app'
             ($result.ExitCode -ne 0) | Should -Be $true
@@ -258,7 +277,7 @@ Describe 'shared source gate' {
     }
 
     It 'Neither gates nor stamps a dirty sibling that a built component does not consume' {
-        $consumer = New-ProvenanceConsumer -DirtySibling
+        $consumer = Copy-ProvenanceConsumer -Template $script:consumerTemplate -DirtySibling
         $report = Join-Path $consumer.Parent 'shared-sources.json'
         try {
             $result = Invoke-ObjectBuilder -Consumer $consumer -ComponentKey 'other-app' -ReportPath $report
@@ -270,7 +289,7 @@ Describe 'shared source gate' {
     }
 
     It 'Neither gates nor stamps a dirty sibling behind a reused package' {
-        $consumer = New-ProvenanceConsumer -DirtySibling -ReusedPackage
+        $consumer = Copy-ProvenanceConsumer -Template $script:consumerTemplate -DirtySibling -ReusedPackage
         $report = Join-Path $consumer.Parent 'shared-sources.json'
         try {
             $result = Invoke-ObjectBuilder -Consumer $consumer -ComponentKey 'provenance-app' -ReportPath $report
@@ -283,7 +302,7 @@ Describe 'shared source gate' {
     }
 
     It 'Judges only the consumed projectPath, like Check 14, not the whole sibling root' {
-        $consumer = New-ProvenanceConsumer -UntrackedSiblingElsewhere
+        $consumer = Copy-ProvenanceConsumer -Template $script:consumerTemplate -UntrackedSiblingElsewhere
         $report = Join-Path $consumer.Parent 'shared-sources.json'
         try {
             $roots = @(Get-OmpSharedSourceRoots -RepositoryRoot $consumer.Root)
@@ -301,7 +320,7 @@ Describe 'shared source gate' {
     }
 
     It 'Reports the consumed dirty sibling with -AllowDirtySource' {
-        $consumer = New-ProvenanceConsumer -DirtySibling
+        $consumer = Copy-ProvenanceConsumer -Template $script:consumerTemplate -DirtySibling
         $report = Join-Path $consumer.Parent 'shared-sources.json'
         try {
             $result = Invoke-ObjectBuilder -Consumer $consumer -ComponentKey 'provenance-app' -ReportPath $report -AllowDirtySource
@@ -319,10 +338,17 @@ Describe 'shared source gate' {
 Describe 'package build provenance gate' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'Universal-Package-Provenance.TestHelpers.ps1')
+        # One committed template repo for the two dirty-tree gate tests; each
+        # It copies it (file copy, no git spawns) and applies -DirtyEdit.
+        $script:provenanceTemplate = New-ProvenanceRepo
+    }
+
+    AfterAll {
+        Remove-ProvenanceTemplate -Template $script:provenanceTemplate
     }
 
     It 'Fails a build from a dirty tree without -AllowDirtySource' {
-        $repo = New-ProvenanceRepo -DirtyEdit
+        $repo = Copy-ProvenanceRepo -Template $script:provenanceTemplate -DirtyEdit
         $outputPath = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-prov-dirty-' + [Guid]::NewGuid().ToString('N') + '.zip')
         try {
             $result = Invoke-ChildScript -ScriptPath $script:ExportScript -Arguments @(
@@ -340,7 +366,7 @@ Describe 'package build provenance gate' {
     }
 
     It 'Passes the gate with -AllowDirtySource and then fails for the missing manifest' {
-        $repo = New-ProvenanceRepo -DirtyEdit
+        $repo = Copy-ProvenanceRepo -Template $script:provenanceTemplate -DirtyEdit
         $outputPath = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-prov-allow-' + [Guid]::NewGuid().ToString('N') + '.zip')
         try {
             $result = Invoke-ChildScript -ScriptPath $script:ExportScript -Arguments @(
