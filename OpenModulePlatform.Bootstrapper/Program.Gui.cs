@@ -18,6 +18,9 @@ namespace OpenModulePlatform.Bootstrapper;
 
 internal static partial class Program
 {
+    internal static string? ComputeArtifactScope(string root, string project, ScopedHashCache? cache)
+        => InstallerForm.ComputeScopedSourceStateStamp(root, project, cache: cache);
+
     private static int RunInstallerGui(CliOptions cli)
     {
         if (!OperatingSystem.IsWindows())
@@ -495,7 +498,7 @@ internal static partial class Program
         private readonly Dictionary<string, string> _sourceStateStampCache = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string?> _scopedSourceStateStampCache = new(StringComparer.OrdinalIgnoreCase);
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, IReadOnlyList<string>> _scopedDirectoryFileCache = new(StringComparer.OrdinalIgnoreCase);
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _scopedFileContentStampCache = new(StringComparer.Ordinal);
+        private ScopedHashCache? _sourceHashes;
         private int _unbumpedVersionWarningCount;
 
         private TabControl? _advancedActionTabs;
@@ -3079,6 +3082,27 @@ internal static partial class Program
             bool quickMode,
             ReleaseComponentSigning? signing)
         {
+            var hashes = new ScopedHashCache(_payloadRoot, releaseSigning: signing is not null);
+            _sourceHashes = hashes;
+            try
+            {
+                var result = await RefreshPackageObjectsAsync(progress, quickMode, signing);
+                if (!result.HasWarnings)
+                    hashes.Save();
+                return result;
+            }
+            finally
+            {
+                _sourceHashes = null;
+                (progress ?? Console.WriteLine)(hashes.Summary);
+            }
+        }
+
+        private async Task<DeveloperPackageObjectSyncResult> RefreshPackageObjectsAsync(
+            Action<string>? progress,
+            bool quickMode,
+            ReleaseComponentSigning? signing)
+        {
             void Report(string message) => progress?.Invoke(message);
 
             var lines = new List<string>();
@@ -4559,6 +4583,7 @@ internal static partial class Program
 
         private string? BuildArtifactSourceStamp(ManifestComponent component, string packageName)
         {
+            using var timing = new PackageTiming($"source-stamp {component.ComponentKey}");
             try
             {
                 // R8-P6-3: prefer the per-component scope; fall back to the repository-wide stamp
@@ -4777,7 +4802,7 @@ internal static partial class Program
             }
 
             ArtifactSourceStamp.ResetDeclineReason();
-            var stamp = ComputeScopedSourceStateStamp(sourceRoot, projectFile);
+            var stamp = ComputeArtifactScope(sourceRoot, projectFile, _sourceHashes);
             if (stamp is null && Environment.GetEnvironmentVariable("OMP_STAMP_DIAG") == "1")
             {
                 Console.Error.WriteLine($"[stamp-diag] {component.ComponentKey}: scoping declined -- {ArtifactSourceStamp.DeclineReason ?? "unknown"}");
@@ -4790,7 +4815,8 @@ internal static partial class Program
         internal static string? ComputeScopedSourceStateStamp(
             string sourceRoot,
             string projectFile,
-            bool includeSourceRoot = true)
+            bool includeSourceRoot = true,
+            ScopedHashCache? cache = null)
         {
             try
             {
@@ -4847,7 +4873,7 @@ internal static partial class Program
                         SourceStateStampFieldSeparator,
                         "file",
                         relativePath,
-                        GetScopedFileContentStamp(file)));
+                        ScopedHashCache.ContentStamp(file, cache)));
                 }
 
                 return GetTextSha256Hex(string.Join('\n', lines));
@@ -4887,41 +4913,11 @@ internal static partial class Program
             }
         }
 
-        /// <summary>
-        /// Content stamp for one scoped source file. Cached because shared projects such as
-        /// OpenModulePlatform.Web.Shared appear in the closure of many components and would
-        /// otherwise be re-hashed once per component.
-        /// </summary>
-        private static string GetScopedFileContentStamp(string file)
-        {
-            var info = new FileInfo(file);
-            var key = string.Join(
-                '|',
-                file,
-                info.Length.ToString(CultureInfo.InvariantCulture),
-                info.LastWriteTimeUtc.Ticks.ToString(CultureInfo.InvariantCulture));
-            if (_scopedFileContentStampCache.TryGetValue(key, out var cached))
-            {
-                return cached;
-            }
-
-            var stamp = string.Join(
-                SourceStateStampFieldSeparator,
-                info.Length.ToString(CultureInfo.InvariantCulture),
-                GetFileSha256Hex(file));
-            _scopedFileContentStampCache[key] = stamp;
-            return stamp;
-        }
-
-        /// <summary>
-        /// Forgets the file lists and content stamps that are shared by all components. The content
-        /// stamps are keyed by length and write time, so an edit of equal length within one tick of
-        /// the file system clock is otherwise missed, and a file added later is never seen.
-        /// </summary>
+        // Refreshes own a new cache each time. Runner checks use a synchronous memory-only memo.
         internal static void ClearScopedSourceFileCaches()
         {
+            ScopedHashCache.ClearCheckMemo();
             _scopedDirectoryFileCache.Clear();
-            _scopedFileContentStampCache.Clear();
         }
 
         private static IReadOnlyList<string> GetScopedDirectoryFiles(string directory)
