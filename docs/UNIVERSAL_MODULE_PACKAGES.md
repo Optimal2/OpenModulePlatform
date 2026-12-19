@@ -9,6 +9,37 @@ contain one artifact, one module definition, a bundle of many modules and
 artifacts, host configuration objects, config overlays, dashboard widgets, or no
 items at all beyond the manifest.
 
+## Refresh-and-stage timings and restore reuse
+
+For `--refresh-and-stage-package`, filter the progress log for `> [timing]`.
+Each step records its UTC start and end. The end line includes elapsed seconds
+from a monotonic clock, even when the step fails. Check the command result for
+success. Durations include nested steps, so do not sum them.
+
+The first component requiring a .NET publish triggers a shared restore for its
+repository. Covered projects publish with `--no-restore` after a successful
+restore. A failed shared restore or missing project coverage falls back to
+implicit restore. The `dotnet-restore` timer measures the shared restore, while
+`dotnet-restore-publish` measures each publish command.
+
+Node projects reuse dependencies only when the Bootstrapper restore stamp at
+`node_modules/.omp-npm-ci.json` matches both package manifests, the Node and npm
+versions, and npm's hidden lockfile. Missing or changed evidence triggers
+`npm ci`. The application build always runs. Removing the restore stamp forces a
+new installation. With `--skip-refresh`, no source updates or component builds
+are measured.
+
+Unsigned package refreshes keep a hash cache file at
+`<payloadRoot>/data/scoped-source-hashes.json`. Each entry combines the absolute
+source path, file length, UTC last-write ticks, NTFS ChangeTime, volume serial
+number and file index with the file's SHA-256. Persistence is disabled for signed
+releases and runner checks, and for paths inside a Git work tree unless Git
+reports the cache file as ignored; those runs still reuse hashes in memory for
+one refresh. Invalid or unverifiable entries fall back to hashing. A successful
+refresh saves the cache atomically and prunes entries it did not use. The
+`[source-hashes]` line reports hits, misses and unusable entries, and
+`source-stamp <componentKey>` timing lines show the per-component cost.
+
 ## Manifest
 
 Every universal package must contain this file at the zip root:

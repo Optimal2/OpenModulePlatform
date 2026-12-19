@@ -147,6 +147,14 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Changed
 
+- **Faster, measurable package refreshes.** `--refresh-and-stage-package` now
+  reports UTC start/end and monotonic elapsed-time lines for each step and keeps
+  a persisted source hash cache for eligible unsigned refreshes. npm restore is
+  skipped only when its stamp proves the manifests, tool versions and hidden
+  lockfile unchanged. Each repository gets one shared .NET restore, covered
+  projects publish with `--no-restore`, and failed or incomplete restore coverage
+  falls back to implicit restore.
+
 - **Content Web App configuration.** The artifact declares `ContentWebAppModule:HomeSlug`
   as retired so HostAgent accepts its removal during deployment.
 
