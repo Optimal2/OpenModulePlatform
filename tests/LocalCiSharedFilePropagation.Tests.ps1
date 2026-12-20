@@ -47,6 +47,93 @@ Describe 'local-ci shared file propagation' {
             $exitCode = $LASTEXITCODE
             [pscustomobject]@{ ExitCode = $exitCode; Output = ($output -join "`n") }
         }
+
+        function New-PropagationTemplate {
+            <#
+            .SYNOPSIS
+            Builds the platform/consumer fixture pair once: two committed git
+            repositories carrying the full canonical inventory. Each It
+            file-copies this template instead of running git init, config,
+            add and commit again.
+            #>
+
+            $templateFixture = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-prop-template-' + [Guid]::NewGuid().ToString('N'))
+            $templateRoot = Join-Path $templateFixture 'repositories with spaces'
+            $templatePlatform = Join-Path $templateRoot 'Platform'
+            $templateConsumer = Join-Path $templateRoot 'Consumer'
+            Initialize-FixtureRepository $templatePlatform 'fixture-platform'
+
+            $tools = @(
+                'scripts/omp/sync-shared-files.ps1',
+                'scripts/omp/validate-shared-scripts.ps1',
+                'scripts/omp/validate-shared-file-propagation.ps1'
+            )
+            foreach ($relative in $tools) {
+                Copy-FixtureFile $repository $templatePlatform $relative
+            }
+            foreach ($relative in $canonicalInventory) {
+                Copy-FixtureFile $repository $templatePlatform $relative
+            }
+            Complete-FixtureCommit $templatePlatform 'Platform fixture'
+
+            Initialize-FixtureRepository $templateConsumer 'fixture-consumer'
+            foreach ($relative in $canonicalInventory) {
+                Copy-FixtureFile $templatePlatform $templateConsumer $relative
+            }
+            Complete-FixtureCommit $templateConsumer 'Consumer fixture'
+
+            return [pscustomobject]@{
+                Fixture = $templateFixture
+                Root = $templateRoot
+                Platform = $templatePlatform
+                Consumer = $templateConsumer
+                ValidatorPath = (Join-Path $templatePlatform 'scripts/omp/validate-shared-file-propagation.ps1')
+            }
+        }
+
+        function Copy-PropagationFixture {
+            <#
+            .SYNOPSIS
+            File-copies the template fixture pair (including both .git
+            directories, which keep their committed history and local config)
+            to a fresh fixture root. Replaces the git init/config/add/commit
+            cycle with one local copy.
+            #>
+            param([Parameter(Mandatory = $true)][string]$DestinationFixture)
+
+            if (Test-Path -LiteralPath $DestinationFixture) {
+                throw "Copy-PropagationFixture destination already exists: $DestinationFixture"
+            }
+            $null = New-Item -ItemType Directory -Path $DestinationFixture -Force
+            Get-ChildItem -LiteralPath $script:propTemplate.Fixture -Force |
+                Copy-Item -Destination $DestinationFixture -Recurse -Force
+
+            $root = Join-Path $DestinationFixture 'repositories with spaces'
+            $platform = Join-Path $root 'Platform'
+            $consumer = Join-Path $root 'Consumer'
+            if (-not (Test-Path -LiteralPath (Join-Path $platform '.git') -PathType Container)) {
+                throw "Propagation fixture copy missed the platform .git directory: $platform"
+            }
+            if (-not (Test-Path -LiteralPath (Join-Path $consumer '.git') -PathType Container)) {
+                throw "Propagation fixture copy missed the consumer .git directory: $consumer"
+            }
+
+            return [pscustomobject]@{
+                Fixture = $DestinationFixture
+                Root = $root
+                Platform = $platform
+                Consumer = $consumer
+                ValidatorPath = (Join-Path $platform 'scripts/omp/validate-shared-file-propagation.ps1')
+            }
+        }
+
+        $script:propTemplate = New-PropagationTemplate
+    }
+
+    AfterAll {
+        if ($null -ne $script:propTemplate -and (Test-Path -LiteralPath $script:propTemplate.Fixture -PathType Container)) {
+            Remove-Item -LiteralPath $script:propTemplate.Fixture -Recurse -Force
+        }
     }
 
     BeforeEach {
@@ -57,31 +144,16 @@ Describe 'local-ci shared file propagation' {
         }
         $env:GIT_ALLOW_PROTOCOL = $allowedProtocols -join ':'
 
-        $fixture = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
-        $root = Join-Path $fixture 'repositories with spaces'
-        $platform = Join-Path $root 'Platform'
-        $consumer = Join-Path $root 'Consumer'
-        Initialize-FixtureRepository $platform 'fixture-platform'
-
-        $tools = @(
-            'scripts/omp/sync-shared-files.ps1',
-            'scripts/omp/validate-shared-scripts.ps1',
-            'scripts/omp/validate-shared-file-propagation.ps1'
-        )
-        foreach ($relative in $tools) {
-            Copy-FixtureFile $repository $platform $relative
-        }
-        foreach ($relative in $canonicalInventory) {
-            Copy-FixtureFile $repository $platform $relative
-        }
-        Complete-FixtureCommit $platform 'Platform fixture'
-
-        Initialize-FixtureRepository $consumer 'fixture-consumer'
-        foreach ($relative in $canonicalInventory) {
-            Copy-FixtureFile $platform $consumer $relative
-        }
-        Complete-FixtureCommit $consumer 'Consumer fixture'
-        $validatorPath = Join-Path $platform 'scripts/omp/validate-shared-file-propagation.ps1'
+        # One local file copy (including both .git directories) instead of
+        # the git init/config/add/commit cycle; the copy keeps the committed
+        # history and local config, so remote, push, clone and fetch flows
+        # keep working on it.
+        $copied = Copy-PropagationFixture -DestinationFixture (Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))
+        $fixture = $copied.Fixture
+        $root = $copied.Root
+        $platform = $copied.Platform
+        $consumer = $copied.Consumer
+        $validatorPath = $copied.ValidatorPath
     }
 
     AfterEach {

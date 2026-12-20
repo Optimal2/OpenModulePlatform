@@ -15,25 +15,100 @@ Describe 'Module SQL validator cache identity' {
             if ($LASTEXITCODE -ne 0) { throw "Identity script failed ($LASTEXITCODE): $json" }
             return $json | ConvertFrom-Json
         }
+
+        function New-IdentityFixtureTemplate {
+            <#
+            .SYNOPSIS
+            Builds the committed outer fixture once: the two validator scripts,
+            their shared support file and the tool sources, plus one git commit.
+            Every It file-copies it (Copy-IdentityFixture) instead of running
+            git init/add/commit again.
+            #>
+            param([Parameter(Mandatory = $true)][string]$TemplateRoot)
+
+            $scripts = Join-Path $TemplateRoot 'scripts\omp'
+            $tools = Join-Path $TemplateRoot 'tools\ModuleSqlGuard'
+            $null = New-Item -ItemType Directory -Path $scripts -Force
+            $null = New-Item -ItemType Directory -Path $tools -Force
+            Copy-Item -LiteralPath $script:IdentitySource -Destination (Join-Path $scripts 'get-module-sql-validator-identity.ps1')
+            Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $script:IdentitySource) 'module-sql-validator-support.ps1') -Destination $scripts
+            [IO.File]::WriteAllText((Join-Path $scripts 'Test-ModuleSqlGuards.ps1'), '# guard v1')
+            [IO.File]::WriteAllText((Join-Path $scripts 'validate-module-definitions.ps1'), '# definitions v1')
+            [IO.File]::WriteAllText((Join-Path $tools 'Program.cs'), '// validator v1')
+            [IO.File]::WriteAllText((Join-Path $tools 'ModuleSqlGuard.csproj'), '<Project Sdk="Microsoft.NET.Sdk" />')
+            & git -C $TemplateRoot init --quiet
+            & git -C $TemplateRoot add -A
+            & git -C $TemplateRoot -c user.name=omp-test -c user.email=omp-test@example.invalid commit --quiet -m 'validator fixture'
+            if ($LASTEXITCODE -ne 0) { throw 'Could not create the validator identity fixture.' }
+            $head = (& git -C $TemplateRoot rev-parse HEAD).Trim()
+            return [pscustomobject]@{ Root = $TemplateRoot; Head = $head }
+        }
+
+        function Copy-IdentityFixture {
+            <#
+            .SYNOPSIS
+            File-copies the committed template (including its .git directory,
+            which keeps the history, the HEAD commit and the local git config)
+            to a fresh root. Replaces the per-It git init/add/commit cycle.
+            #>
+            param(
+                [Parameter(Mandatory = $true)][string]$DestinationRoot
+            )
+
+            if (Test-Path -LiteralPath $DestinationRoot) {
+                throw "Copy-IdentityFixture destination already exists: $DestinationRoot"
+            }
+            $null = New-Item -ItemType Directory -Path $DestinationRoot -Force
+            Get-ChildItem -LiteralPath $script:identityTemplate.Root -Force |
+                Copy-Item -Destination $DestinationRoot -Recurse -Force
+            if (-not (Test-Path -LiteralPath (Join-Path $DestinationRoot '.git') -PathType Container)) {
+                throw "Identity fixture copy missed the .git directory: $DestinationRoot"
+            }
+        }
+
+        function New-AloneIdentityTemplate {
+            <#
+            .SYNOPSIS
+            Builds the committed stand-alone fixture once: only the two
+            validator stand-ins beside the identity script, plus one git commit.
+            Complete-AloneFixture file-copies it per It instead of running git
+            init/add/commit again.
+            #>
+            param([Parameter(Mandatory = $true)][string]$TemplateRoot)
+
+            $aloneScripts = Join-Path $TemplateRoot 'scripts\omp'
+            $null = New-Item -ItemType Directory -Path $aloneScripts -Force
+            Set-Content -LiteralPath (Join-Path $aloneScripts 'Test-ModuleSqlGuards.ps1') -Value '# guard stand-in' -Encoding ASCII
+            Set-Content -LiteralPath (Join-Path $aloneScripts 'validate-module-definitions.ps1') -Value '# definition validator stand-in' -Encoding ASCII
+            Copy-Item -LiteralPath $script:IdentitySource -Destination $aloneScripts
+            & git -C $TemplateRoot -c init.defaultBranch=main init --quiet
+            & git -C $TemplateRoot add -A
+            & git -C $TemplateRoot -c user.name=omp-test -c user.email=omp-test@example.invalid commit --quiet -m 'fixture commit'
+            if ($LASTEXITCODE -ne 0) { throw 'Could not create the stand-alone identity fixture.' }
+            return [pscustomobject]@{ Root = $TemplateRoot }
+        }
+
+        $script:identityTemplate = New-IdentityFixtureTemplate -TemplateRoot (Join-Path ([System.IO.Path]::GetTempPath()) ('omp-identity-template-' + [Guid]::NewGuid().ToString('N')))
+        $script:aloneTemplate = New-AloneIdentityTemplate -TemplateRoot (Join-Path ([System.IO.Path]::GetTempPath()) ('omp-alone-template-' + [Guid]::NewGuid().ToString('N')))
+    }
+
+    AfterAll {
+        foreach ($template in @($script:identityTemplate, $script:aloneTemplate)) {
+            if ($null -ne $template -and (Test-Path -LiteralPath $template.Root -PathType Container)) {
+                Remove-Item -LiteralPath $template.Root -Recurse -Force
+            }
+        }
     }
 
     BeforeEach {
+        # One local file copy (including .git, which keeps the committed
+        # history, the HEAD commit and the local git config) instead of the
+        # git init/add/commit cycle.
         $script:Root = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N'))
+        Copy-IdentityFixture -DestinationRoot $script:Root
         $script:Scripts = Join-Path $script:Root 'scripts\omp'
         $script:Tools = Join-Path $script:Root 'tools\ModuleSqlGuard'
-        $null = New-Item -ItemType Directory -Path $script:Scripts -Force
-        $null = New-Item -ItemType Directory -Path $script:Tools -Force
-        Copy-Item -LiteralPath $script:IdentitySource -Destination (Join-Path $script:Scripts 'get-module-sql-validator-identity.ps1')
-        Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $script:IdentitySource) 'module-sql-validator-support.ps1') -Destination $script:Scripts
-        [IO.File]::WriteAllText((Join-Path $script:Scripts 'Test-ModuleSqlGuards.ps1'), '# guard v1')
-        [IO.File]::WriteAllText((Join-Path $script:Scripts 'validate-module-definitions.ps1'), '# definitions v1')
-        [IO.File]::WriteAllText((Join-Path $script:Tools 'Program.cs'), '// validator v1')
-        [IO.File]::WriteAllText((Join-Path $script:Tools 'ModuleSqlGuard.csproj'), '<Project Sdk="Microsoft.NET.Sdk" />')
-        & git -C $script:Root init --quiet
-        & git -C $script:Root add -A
-        & git -C $script:Root -c user.name=omp-test -c user.email=omp-test@example.invalid commit --quiet -m 'validator fixture'
-        if ($LASTEXITCODE -ne 0) { throw 'Could not create the validator identity fixture.' }
-        $script:Head = (& git -C $script:Root rev-parse HEAD).Trim()
+        $script:Head = $script:identityTemplate.Head
     }
 
     It 'Returns the resolved checkout and HEAD and is stable without an input change' {
@@ -86,16 +161,36 @@ Describe 'Module SQL validator cache identity' {
         BeforeEach {
             $script:Alone = Join-Path $TestDrive ('alone-' + [Guid]::NewGuid().ToString('N'))
             $script:AloneScripts = Join-Path $script:Alone 'scripts\omp'
-            $null = New-Item -ItemType Directory -Path $script:AloneScripts -Force
-            Set-Content -LiteralPath (Join-Path $script:AloneScripts 'Test-ModuleSqlGuards.ps1') -Value '# guard stand-in' -Encoding ASCII
-            Set-Content -LiteralPath (Join-Path $script:AloneScripts 'validate-module-definitions.ps1') -Value '# definition validator stand-in' -Encoding ASCII
-            Copy-Item -LiteralPath $script:IdentitySource -Destination $script:AloneScripts
 
             function Complete-AloneFixture {
-                & git -C $script:Alone -c init.defaultBranch=main init --quiet
+                # The committed stand-alone template merged into the fixture
+                # dir (an It may have added its own files first) plus one
+                # commit when the It added anything, instead of the git
+                # init/add/commit cycle. The merge keeps the template history
+                # and local git config, and the commit keeps files the It added
+                # before this call tracked, so 'git checkout --' keeps working
+                # on them. An It that added nothing keeps the template HEAD.
+                if (-not (Test-Path -LiteralPath $script:Alone -PathType Container)) {
+                    $null = New-Item -ItemType Directory -Path $script:Alone -Force
+                }
+                Get-ChildItem -LiteralPath $script:aloneTemplate.Root -Force |
+                    Copy-Item -Destination $script:Alone -Recurse -Force
                 & git -C $script:Alone add -A
-                & git -C $script:Alone -c user.name=omp-test -c user.email=omp-test@example.invalid commit --quiet -m 'fixture commit'
-                if ($LASTEXITCODE -ne 0) { throw 'Could not create the stand-alone identity fixture.' }
+                if ($LASTEXITCODE -ne 0) { throw 'Could not stage the stand-alone identity fixture.' }
+                $previousPreference = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    $pending = (& git -C $script:Alone status --porcelain 2>&1 | Out-String)
+                    $statusExitCode = $LASTEXITCODE
+                }
+                finally {
+                    $ErrorActionPreference = $previousPreference
+                }
+                if ($statusExitCode -ne 0) { throw 'Could not read the stand-alone identity fixture status.' }
+                if (-not [string]::IsNullOrWhiteSpace($pending)) {
+                    & git -C $script:Alone -c user.name=omp-test -c user.email=omp-test@example.invalid commit --quiet -m 'fixture commit'
+                    if ($LASTEXITCODE -ne 0) { throw 'Could not create the stand-alone identity fixture.' }
+                }
             }
         }
 

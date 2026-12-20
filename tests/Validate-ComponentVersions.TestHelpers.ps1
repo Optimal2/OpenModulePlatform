@@ -324,6 +324,42 @@ function Copy-ValidatorCascadeRepo {
     }
 }
 
+function New-ValidatorCascadeVariantTemplate {
+    <#
+    .SYNOPSIS
+    Builds a Check 7 shared-project fixture variant from an existing template
+    instead of from scratch: file-copies the base template (including its git
+    history), rewrites SharedLib/SharedLib.csproj with the given items, and
+    commits once. The resulting tree is identical to New-ValidatorCascadeTemplate
+    with the same items, at one commit instead of a full init/config/add/commit
+    cycle plus the shared-project commit. Returns
+    @{ RootPath; ValidatorPath; BaseCommit; SharedDirectory }.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][psobject]$BaseTemplate,
+        [Parameter(Mandatory = $false)][string]$SharedProjectItems = ''
+    )
+
+    $csprojContent = "<Project Sdk=`"Microsoft.NET.Sdk`">`r`n  <PropertyGroup>`r`n    <TargetFramework>net8.0</TargetFramework>`r`n  </PropertyGroup>`r`n$SharedProjectItems</Project>`r`n"
+
+    $templateRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-validator-cascade-' + [Guid]::NewGuid().ToString('N'))
+    Copy-ValidatorTemplateDirectory -TemplateRoot $BaseTemplate.RootPath -RootPath $templateRoot
+    [System.IO.File]::WriteAllText((Join-Path $templateRoot 'SharedLib\SharedLib.csproj'), $csprojContent, [System.Text.Encoding]::UTF8)
+
+    & git -C $templateRoot add -A
+    if ($LASTEXITCODE -ne 0) { throw 'git add failed.' }
+    & git -C $templateRoot commit -m 'Add shared project variant' --quiet
+    if ($LASTEXITCODE -ne 0) { throw 'git commit failed.' }
+    $baseCommit = (& git -C $templateRoot rev-parse HEAD).Trim()
+
+    return [pscustomobject]@{
+        RootPath = $templateRoot
+        ValidatorPath = (Join-Path $templateRoot 'scripts\omp\validate-component-versions.ps1')
+        BaseCommit = $baseCommit
+        SharedDirectory = (Join-Path $templateRoot 'SharedLib')
+    }
+}
+
 function New-ValidatorOverlayTemplate {
     <#
     .SYNOPSIS

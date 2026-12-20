@@ -102,13 +102,25 @@ Describe 'Check 20: embedded SQL line endings vs .gitattributes' {
             $definition = Get-Content -LiteralPath (Join-Path $RepoRoot $DefinitionRelativePath) -Raw -Encoding UTF8 | ConvertFrom-Json
             return [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$definition.sqlScripts[0].content))
         }
+
+        # One committed template repo plus one files-only template; each It
+        # file-copies its template (no git spawns) and applies only its delta.
+        $script:baseTemplate = New-ValidatorBaseTemplate
+        $script:noGitTemplateRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-embedded-nogit-' + [Guid]::NewGuid().ToString('N'))
+        $null = New-TemporaryTestRepository -RootPath $script:noGitTemplateRoot -NoGit
+    }
+
+    AfterAll {
+        Remove-ValidatorTemplate -Template $script:baseTemplate
+        Remove-TemporaryTestRepository -RootPath $script:noGitTemplateRoot
     }
 
     It 'Fails on the incident shape: LF embedding where .gitattributes declares eol=crlf' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
             # The SQL file as 'sed -i' in Git Bash leaves it: LF-only.
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -SqlContent "SELECT 1;`nSELECT 2;`n"
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
+            [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestModule\sql\init.sql'), "SELECT 1;`nSELECT 2;`n", [System.Text.Encoding]::UTF8)
             Save-TextFile -Path (Join-Path $repoRoot '.gitattributes') -Content "*.sql text eol=crlf`n"
             Write-EmbeddedSqlContentAsOnDisk -RepoRoot $repoRoot -DefinitionRelativePath 'TestModule/test.module-definition.json' -SqlRelativePath 'TestModule/sql/init.sql'
             Invoke-GitCommitAll -RepoRoot $repoRoot -Message 'Embed SQL with LF endings under an eol=crlf declaration'
@@ -127,7 +139,8 @@ Describe 'Check 20: embedded SQL line endings vs .gitattributes' {
     It 'Passes after the embed tool re-embeds the same file with the declared CRLF form' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -SqlContent "SELECT 1;`nSELECT 2;`n"
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
+            [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestModule\sql\init.sql'), "SELECT 1;`nSELECT 2;`n", [System.Text.Encoding]::UTF8)
             Save-TextFile -Path (Join-Path $repoRoot '.gitattributes') -Content "*.sql text eol=crlf`n"
             Write-EmbeddedSqlContentAsOnDisk -RepoRoot $repoRoot -DefinitionRelativePath 'TestModule/test.module-definition.json' -SqlRelativePath 'TestModule/sql/init.sql'
             Invoke-GitCommitAll -RepoRoot $repoRoot -Message 'Embed SQL with LF endings under an eol=crlf declaration'
@@ -155,7 +168,8 @@ Describe 'Check 20: embedded SQL line endings vs .gitattributes' {
     It 'Fails when CRLF is embedded where .gitattributes declares eol=lf' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -SqlContent "SELECT 1;`r`nSELECT 2;`r`n"
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
+            [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestModule\sql\init.sql'), "SELECT 1;`r`nSELECT 2;`r`n", [System.Text.Encoding]::UTF8)
             Save-TextFile -Path (Join-Path $repoRoot '.gitattributes') -Content "*.sql text eol=lf`n"
             Write-EmbeddedSqlContentAsOnDisk -RepoRoot $repoRoot -DefinitionRelativePath 'TestModule/test.module-definition.json' -SqlRelativePath 'TestModule/sql/init.sql'
             Invoke-GitCommitAll -RepoRoot $repoRoot -Message 'Embed SQL with CRLF endings under an eol=lf declaration'
@@ -190,7 +204,8 @@ Describe 'Check 20: embedded SQL line endings vs .gitattributes' {
     It 'Accepts any line endings when the SQL path is -text (git stores bytes as-is)' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -SqlContent "SELECT 1;`r`nSELECT 2;`r`n"
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
+            [System.IO.File]::WriteAllText((Join-Path $repoRoot 'TestModule\sql\init.sql'), "SELECT 1;`r`nSELECT 2;`r`n", [System.Text.Encoding]::UTF8)
             Save-TextFile -Path (Join-Path $repoRoot '.gitattributes') -Content "*.sql -text`n"
             Write-EmbeddedSqlContentAsOnDisk -RepoRoot $repoRoot -DefinitionRelativePath 'TestModule/test.module-definition.json' -SqlRelativePath 'TestModule/sql/init.sql'
             Invoke-GitCommitAll -RepoRoot $repoRoot -Message 'Embed SQL under a -text declaration'
@@ -207,7 +222,7 @@ Describe 'Check 20: embedded SQL line endings vs .gitattributes' {
     It 'Get-GitDeclaredLineEnding reads crlf/lf/unset from .gitattributes and leaves -text alone' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $null = New-TemporaryTestRepository -RootPath $repoRoot
+            $null = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             Save-TextFile -Path (Join-Path $repoRoot '.gitattributes') -Content "crlf-dir/*.sql text eol=crlf`nlf-dir/*.sql text eol=lf`nasis-dir/*.sql -text`n"
 
             Get-GitDeclaredLineEnding -RepositoryRoot $repoRoot -RelativePath 'crlf-dir/init.sql' | Should -Be 'CRLF'
@@ -239,7 +254,11 @@ Describe 'Check 20: embedded SQL line endings vs .gitattributes' {
             # No git init: 'git check-attr' cannot answer here. The function
             # must say so with $null, and the validator must turn that into an
             # error -- the old '' fallback silently read as "bytes untouched".
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot -NoGit
+            # Files-only template (no .git to keep), so a plain file copy.
+            $null = New-Item -ItemType Directory -Path $repoRoot -Force
+            Get-ChildItem -LiteralPath $script:noGitTemplateRoot -Force |
+                Copy-Item -Destination $repoRoot -Recurse -Force
+            $validatorPath = Join-Path $repoRoot 'scripts\omp\validate-component-versions.ps1'
             # Give the sqlScripts entry embedded content so Checks 16/20 engage.
             Write-EmbeddedSqlContentAsOnDisk -RepoRoot $repoRoot -DefinitionRelativePath 'TestModule/test.module-definition.json' -SqlRelativePath 'TestModule/sql/init.sql'
 
@@ -261,12 +280,20 @@ Describe 'Check 22: embed tool helper copies are byte-identical to the shared co
     BeforeAll {
         . (Join-Path $PSScriptRoot 'Validate-ComponentVersions.TestHelpers.ps1')
         $script:embedToolSourcePath = Resolve-Path (Join-Path $PSScriptRoot '..\scripts\dev\embed-module-definition-sql.ps1')
+
+        # One committed template repo; each It file-copies it (no git spawns)
+        # and applies only its own embed-tool delta.
+        $script:baseTemplate = New-ValidatorBaseTemplate
+    }
+
+    AfterAll {
+        Remove-ValidatorTemplate -Template $script:baseTemplate
     }
 
     It 'Passes when the embed tool carries the exact shared-core functions' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             $embedCopyPath = Join-Path $repoRoot 'scripts\dev\embed-module-definition-sql.ps1'
             $null = New-Item -ItemType Directory -Path (Split-Path -Parent $embedCopyPath) -Force
             Copy-Item -LiteralPath $script:embedToolSourcePath -Destination $embedCopyPath -Force
@@ -284,7 +311,7 @@ Describe 'Check 22: embed tool helper copies are byte-identical to the shared co
     It 'Fails when the embed tool copy drifts from the shared core, even in a comment' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             $embedCopyPath = Join-Path $repoRoot 'scripts\dev\embed-module-definition-sql.ps1'
             $null = New-Item -ItemType Directory -Path (Split-Path -Parent $embedCopyPath) -Force
             Copy-Item -LiteralPath $script:embedToolSourcePath -Destination $embedCopyPath -Force
@@ -307,7 +334,7 @@ Describe 'Check 22: embed tool helper copies are byte-identical to the shared co
     It 'Does not print the byte-identical summary line when a copy has drifted' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             $embedCopyPath = Join-Path $repoRoot 'scripts\dev\embed-module-definition-sql.ps1'
             $null = New-Item -ItemType Directory -Path (Split-Path -Parent $embedCopyPath) -Force
             Copy-Item -LiteralPath $script:embedToolSourcePath -Destination $embedCopyPath -Force
@@ -331,7 +358,7 @@ Describe 'Check 22: embed tool helper copies are byte-identical to the shared co
     It 'Names the side that is missing the function instead of saying from-both' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             $embedCopyPath = Join-Path $repoRoot 'scripts\dev\embed-module-definition-sql.ps1'
             $null = New-Item -ItemType Directory -Path (Split-Path -Parent $embedCopyPath) -Force
             Copy-Item -LiteralPath $script:embedToolSourcePath -Destination $embedCopyPath -Force
@@ -379,6 +406,14 @@ Describe 'Check 16: embedded sqlScripts freshness summary' {
             $definition.sqlScripts[0] | Add-Member -NotePropertyName sha256 -NotePropertyValue $Sha256 -Force
             [System.IO.File]::WriteAllText($definitionPath, ($definition | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
         }
+
+        # One committed template repo; each It file-copies it (no git spawns)
+        # and applies only its own embedded-content delta.
+        $script:baseTemplate = New-ValidatorBaseTemplate
+    }
+
+    AfterAll {
+        Remove-ValidatorTemplate -Template $script:baseTemplate
     }
 
     # 2026-10-07: the consumer port of the declared-form Check 16 left the OLD
@@ -397,7 +432,7 @@ Describe 'Check 16: embedded sqlScripts freshness summary' {
     It 'Prints no check-mark freshness line when the embedded SQL is stale' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             Set-EmbeddedSqlContent -RepoRoot $repoRoot -EmbeddedText 'SELECT 2;' -Sha256 '0'
 
             $result = Invoke-ValidatorWithOutput -ValidatorPath $validatorPath
@@ -414,7 +449,7 @@ Describe 'Check 16: embedded sqlScripts freshness summary' {
     It 'Prints the check-mark freshness line when the embedded SQL is fresh' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
             # Nothing is declared for the fixture's SQL path, so the historical
             # LF normalization applies on both sides; embedding the on-disk
             # text as-is is fresh under that rule.
@@ -434,7 +469,7 @@ Describe 'Check 16: embedded sqlScripts freshness summary' {
     It 'Does not crash under StrictMode when a module definition has no sqlScripts' {
         $repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         try {
-            $validatorPath = New-TemporaryTestRepository -RootPath $repoRoot
+            $validatorPath = Copy-ValidatorBaseRepo -Template $script:baseTemplate -RootPath $repoRoot
 
             $definitionPath = Join-Path $repoRoot 'TestModule/test.module-definition.json'
             $definition = Get-Content -LiteralPath $definitionPath -Raw -Encoding UTF8 | ConvertFrom-Json

@@ -282,21 +282,24 @@ Describe 'Local external-consumer overlay (omp-components.external.json)' {
   ]
 }
 '@
-        # One committed overlay template; each It copies it (file copy, no git
-        # spawns) and writes only its own overlay file.
+        # One committed overlay template and one shared working copy of it
+        # (file copy, no git spawns). Every It only writes the uncommitted
+        # overlay file (or nothing at all) and never commits, so the template
+        # history behind BaseCommit stays untouched for the whole Describe.
         $script:overlayTemplate = New-ValidatorOverlayTemplate
-    }
-
-    BeforeEach {
         $script:repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         $script:testRepo = Copy-ValidatorOverlayRepo -Template $script:overlayTemplate -RootPath $script:repoRoot
     }
 
-    AfterEach {
-        Remove-TemporaryTestRepository -RootPath $script:repoRoot
+    BeforeEach {
+        # Start each It without a leftover overlay file from the previous one.
+        if (Test-Path -LiteralPath $script:testRepo.OverlayPath) {
+            Remove-Item -LiteralPath $script:testRepo.OverlayPath -Force
+        }
     }
 
     AfterAll {
+        Remove-TemporaryTestRepository -RootPath $script:repoRoot
         Remove-ValidatorTemplate -Template $script:overlayTemplate
     }
 
@@ -371,17 +374,20 @@ Describe 'Local external-consumer overlay (omp-components.external.json)' {
 Describe 'Check 7: documentation-only changes in a shared project' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'Validate-ComponentVersions.TestHelpers.ps1')
-        # One committed template per SharedLib.csproj variant; each It copies
-        # its template (file copy, no git spawns) and commits only its delta.
+        # One committed base template plus one committed variant per
+        # SharedLib.csproj ItemGroup shape, each variant file-copied from the
+        # base plus a single commit instead of a full init cycle; each It
+        # copies its template (file copy, no git spawns) and commits only
+        # its delta.
         $script:cascadeTemplate = New-ValidatorCascadeTemplate
         $script:copyReadmeItems = "  <ItemGroup>`r`n    <None Update=`"README.md`" CopyToOutputDirectory=`"PreserveNewest`" />`r`n  </ItemGroup>`r`n"
-        $script:cascadeCopyReadmeTemplate = New-ValidatorCascadeTemplate -SharedProjectItems $script:copyReadmeItems
+        $script:cascadeCopyReadmeTemplate = New-ValidatorCascadeVariantTemplate -BaseTemplate $script:cascadeTemplate -SharedProjectItems $script:copyReadmeItems
         $script:wildcardItems = "  <ItemGroup>`r`n    <Content Include=`"docs\**\*`" CopyToOutputDirectory=`"PreserveNewest`" />`r`n  </ItemGroup>`r`n"
-        $script:cascadeWildcardTemplate = New-ValidatorCascadeTemplate -SharedProjectItems $script:wildcardItems
+        $script:cascadeWildcardTemplate = New-ValidatorCascadeVariantTemplate -BaseTemplate $script:cascadeTemplate -SharedProjectItems $script:wildcardItems
         $script:unresolvableItems = "  <ItemGroup>`r`n    <None Include=`"`$(SharedDocumentation)`" CopyToOutputDirectory=`"PreserveNewest`" />`r`n  </ItemGroup>`r`n"
-        $script:cascadeUnresolvableTemplate = New-ValidatorCascadeTemplate -SharedProjectItems $script:unresolvableItems
+        $script:cascadeUnresolvableTemplate = New-ValidatorCascadeVariantTemplate -BaseTemplate $script:cascadeTemplate -SharedProjectItems $script:unresolvableItems
         $script:singleCharItems = "  <ItemGroup>`r`n    <None Update=`"README.m?`" CopyToOutputDirectory=`"PreserveNewest`" />`r`n  </ItemGroup>`r`n"
-        $script:cascadeSingleCharTemplate = New-ValidatorCascadeTemplate -SharedProjectItems $script:singleCharItems
+        $script:cascadeSingleCharTemplate = New-ValidatorCascadeVariantTemplate -BaseTemplate $script:cascadeTemplate -SharedProjectItems $script:singleCharItems
     }
 
     BeforeEach {

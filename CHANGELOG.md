@@ -159,6 +159,17 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   comparison; any difference still runs both cycles as before. The comparison
   itself is unchanged. See `docs/VALIDATOR_CHECKS.md` (Check 11).
 
+- **Cheaper Pester script suites.** The heavy suites build each shared fixture
+  once per Describe and file-copy it per test instead of re-running the git
+  init/config/add/commit cycle per test: `LocalCiSharedFilePropagation`
+  (platform/consumer pair), `ModuleSqlValidatorIdentity` (committed fixtures),
+  `EmbeddedSqlLineEndings` (committed and files-only bases) and the Check 7
+  cascade variants in `Validate-ComponentVersions` (each variant is a file copy
+  of the base plus one commit, with byte-identical working trees). The overlay
+  tests in `Validate-ComponentVersions` share one working copy, and the three
+  drift assertions in `Validate-SharedScripts` share one guard run. Every test
+  keeps its name and asserts the same thing.
+
 - **Faster, measurable package refreshes.** `--refresh-and-stage-package` now
   reports UTC start/end and monotonic elapsed-time lines for each step and keeps
   a persisted source hash cache for eligible unsigned refreshes. npm restore is

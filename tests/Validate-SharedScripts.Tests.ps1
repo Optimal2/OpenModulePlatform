@@ -38,35 +38,30 @@ Set-StrictMode -Version Latest
 Describe 'validate-shared-scripts: drift is loud' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'Validate-SharedScripts.TestHelpers.ps1')
+
+        # The first three Its assert different aspects of the same guard run,
+        # so run it once here instead of spawning the guard process three
+        # times with identical input.
+        $script:driftPair = New-Pair -ConsumerBody 'stale content' -PlatformBody 'canonical content'
+        $script:driftResult = Invoke-Guard -Pair $script:driftPair
+    }
+
+    AfterAll {
+        Remove-Pair -Pair $script:driftPair
     }
 
     It 'Fails when the consumer copy differs from the canonical one' {
-        $pair = New-Pair -ConsumerBody 'stale content' -PlatformBody 'canonical content'
-        try {
-            $result = Invoke-Guard -Pair $pair
-            $result.Threw | Should -Be $true
-            ($result.Output -match 'bump-version\.ps1') | Should -Be $true
-        }
-        finally { Remove-Pair -Pair $pair }
+        $script:driftResult.Threw | Should -Be $true
+        ($script:driftResult.Output -match 'bump-version\.ps1') | Should -Be $true
     }
 
     It 'Names both hashes so the divergence can be identified' {
-        $pair = New-Pair -ConsumerBody 'stale content' -PlatformBody 'canonical content'
-        try {
-            $result = Invoke-Guard -Pair $pair
-            # Two different SHA-256 prefixes must appear in the message.
-            ([regex]::Matches($result.Output, '[0-9a-f]{16}')).Count -ge 2 | Should -Be $true
-        }
-        finally { Remove-Pair -Pair $pair }
+        # Two different SHA-256 prefixes must appear in the message.
+        ([regex]::Matches($script:driftResult.Output, '[0-9a-f]{16}')).Count -ge 2 | Should -Be $true
     }
 
     It 'Says how to resolve the drift rather than only reporting it' {
-        $pair = New-Pair -ConsumerBody 'stale content' -PlatformBody 'canonical content'
-        try {
-            $result = Invoke-Guard -Pair $pair
-            ($result.Output -match 'Copy') | Should -Be $true
-        }
-        finally { Remove-Pair -Pair $pair }
+        ($script:driftResult.Output -match 'Copy') | Should -Be $true
     }
 
     It 'Passes when the copies are byte-identical' {
