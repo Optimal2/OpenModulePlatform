@@ -431,10 +431,14 @@ restore happens once in the parent before fan-out. A crashed or killed child
 fails the gate: a missing result is never treated as zero failures. Each child
 also gets a per-child wall-clock limit (`-ChildTimeoutSeconds`, default 1800 s,
 about 2.6x the slowest measured child): a child still running when its own
-limit expires is killed together with its whole process tree and fails the
-gate, naming its assigned suites and printing the log it produced so far.
-The child appends its own progress lines to its log file while it runs, so the
-tail is available even when the child never exits. When a child
+limit expires fails the gate immediately, naming its assigned suites.
+The parent snapshots descendants before running hidden `taskkill /T /F`
+and checks for survivors using the captured process handles. Cleanup and
+capture errors are reported without interrupting the other children.
+The parent continuously copies stdout (including Pester output) and stderr
+to `child-<i>.log` and `child-<i>.err.log` in the temporary run directory.
+Each pipe read goes directly to disk without waiting for child exit.
+Open live logs with read/write sharing. When a child
 fails, the parent prints the last 300 lines of that child log into its own
 output (labelled with the child number and its suites), so the reason survives on
 CI where the TEMP logs are gone. The parent prints per-suite seconds and the

@@ -79,9 +79,8 @@
     limit expires is killed together with its whole process tree
     (taskkill /T /F, hidden; Windows PowerShell 5.1 has no
     Process.Kill($true)) and fails the gate, naming its assigned suites
-    and printing the log it produced so far. The child appends its own
-    progress lines to its log file while it runs (flushed), so the tail is
-    available even when the child never exits.
+    and printing the log it produced so far. The parent continuously copies
+    stdout and stderr to separate unbuffered files, including Pester output.
     The .psmodules restore (Ensure-PinnedPester) happens ONCE in the parent
     before fan-out; children import the pinned module by full path and never
     restore, so no two processes write the cache concurrently. A crashed or
@@ -168,16 +167,16 @@ $script:RequiredPesterVersion = '6.1.0'
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 . (Join-Path $PSScriptRoot 'pester-bootstrap.ps1')
 
-# Rounded wall seconds from the 2026-12-19 parallel run. Keep the clean
+# Rounded wall seconds from parallel runs. Keep the clean
 # provenance baseline: a dirty checkout stops before the expensive export.
 # Unknown suites (including consumer suites) share a small default weight.
 $script:PesterParallelDefaultWeight = 5
 $script:PesterParallelSuiteWeights = @{
     'Universal-Package-Provenance.Tests.ps1'  = 682
     'Validate-ComponentVersions.Tests.ps1'    = 245
+    'PesterParallelRunner.Tests.ps1'          = 176
     'PesterBootstrap.Tests.ps1'               = 147
     'ModuleSqlGuardBuildRoots.Tests.ps1'      = 145
-    'PesterParallelRunner.Tests.ps1'          = 122
     'IsolatedBuildRoot.Tests.ps1'             = 94
     'Validate-SharedScripts.Tests.ps1'        = 82
     'ModuleSqlGuardBuildIsolation.Tests.ps1'  = 74
@@ -340,27 +339,7 @@ function Invoke-PesterParallelChild {
         return 1
     }
 
-    # The parent points OMP_CHILD_LOG_FILE at this child's log file. Progress
-    # lines are appended (flushed immediately) while the run is in progress,
-    # so the parent can print the log so far when it kills a hung child.
-    # Plain file appends only: no event handlers that would need the pipeline
-    # thread to pump, and the same code runs on 5.1 and pwsh. A broken log
-    # file degrades to no streaming, never to a failed run.
-    $childLogWriter = $null
-    try {
-        if (-not [string]::IsNullOrEmpty($env:OMP_CHILD_LOG_FILE)) {
-            $childLogWriter = New-Object System.IO.StreamWriter($env:OMP_CHILD_LOG_FILE, $true, (New-Object System.Text.UTF8Encoding($false)))
-            $childLogWriter.AutoFlush = $true
-            $childLogWriter.WriteLine(('child started: ' + ($assigned -join ', ')))
-        }
-    }
-    catch {
-        if ($childLogWriter -ne $null) {
-            $childLogWriter.Dispose()
-            $childLogWriter = $null
-        }
-    }
-    try {
+    Write-Host ('child started: ' + ($assigned -join ', '))
 
     # Exactly the assigned suites run. The child rediscovers from the same
     # directory Pester itself would walk (its own walk includes hidden files;
@@ -413,25 +392,8 @@ function Invoke-PesterParallelChild {
     foreach ($entry in $entries) {
         $childLine = ('  [child] ' + [System.IO.Path]::GetFileName($entry.path) + ': ' + $entry.seconds + ' s (' + $entry.result + ')')
         Write-Host $childLine
-        try {
-            if ($childLogWriter -ne $null) {
-                $childLogWriter.WriteLine($childLine)
-            }
-        }
-        catch {
-            # Best effort: a broken log stream degrades to no streaming for
-            # the remaining suites, never to a failed run. Dispose is
-            # skipped here: on a broken stream it can throw again.
-            $childLogWriter = $null
-        }
     }
     return 0
-    }
-    finally {
-        if ($childLogWriter -ne $null) {
-            $childLogWriter.Dispose()
-        }
-    }
 }
 
 function Test-PesterAllowAllSkipped {
@@ -520,52 +482,92 @@ function Stop-PesterChildTree {
         tree kill goes through taskkill /T /F started hidden
         (CreateNoWindow), the same on both engines.
     #>
-    param(
-        [Parameter(Mandatory = $true)][int] $ProcessId
-    )
+    param([Parameter(Mandatory = $true)][System.Diagnostics.Process] $Child)
+
+    # Pin process handles before taskkill. If the root exits during the
+    # snapshot, taskkill cannot walk its tree. Reject reused parent PIDs
+    # and processes started after the snapshot.
+    $targets = @($Child)
+    try {
+        $cutoff = [DateTime]::UtcNow
+        $rows = Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId -OperationTimeoutSec 5 -ErrorAction Stop
+        $byParent = $rows | Group-Object -Property ParentProcessId -AsHashTable -AsString
+        for ($n = 0; $n -lt $targets.Count; $n++) {
+            $parent = $targets[$n]
+            foreach ($row in $byParent[[string]$parent.Id]) {
+                try {
+                    $descendant = [System.Diagnostics.Process]::GetProcessById($row.ProcessId)
+                    $null = $descendant.Handle
+                    if ($descendant.StartTime -ge $parent.StartTime -and $descendant.StartTime.ToUniversalTime() -le $cutoff) {
+                        $targets += $descendant
+                    }
+                    else { $descendant.Dispose() }
+                }
+                catch [System.ArgumentException] { } # Already gone.
+                catch { Write-Host ("Cannot inspect descendant: " + $_.Exception.Message) }
+            }
+        }
+    }
+    catch { Write-Host ("Cannot snapshot child tree: " + $_.Exception.Message) }
 
     try {
-        $killInfo = New-Object System.Diagnostics.ProcessStartInfo
-        $killInfo.FileName = (Join-Path $env:SystemRoot 'System32\taskkill.exe')
-        $killInfo.Arguments = ('/T /F /PID ' + $ProcessId)
-        $killInfo.UseShellExecute = $false
-        $killInfo.CreateNoWindow = $true
-        $killInfo.RedirectStandardOutput = $true
-        $killInfo.RedirectStandardError = $true
-        $killer = [System.Diagnostics.Process]::Start($killInfo)
-        $null = $killer.WaitForExit(30000)
-        $killer.Dispose()
+        if (-not $Child.HasExited) {
+            $info = New-Object System.Diagnostics.ProcessStartInfo
+            $info.FileName = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+            $info.Arguments = '/T /F /PID ' + $Child.Id
+            $info.UseShellExecute = $false
+            $info.CreateNoWindow = $true
+            $killer = [System.Diagnostics.Process]::Start($info)
+            try {
+                if (-not $killer.WaitForExit(10000)) {
+                    Write-Host 'taskkill timed out'
+                    $killer.Kill()
+                }
+                elseif ($killer.ExitCode -ne 0) { Write-Host ("taskkill exit code " + $killer.ExitCode) }
+            }
+            finally { $killer.Dispose() }
+        }
     }
-    catch {
-        Write-Warning ("Child tree kill failed for PID " + $ProcessId + ": " + $_.Exception.Message)
+    catch { Write-Host ("Child tree kill failed: " + $_.Exception.Message) }
+
+    foreach ($target in $targets) {
+        try {
+            if (-not $target.HasExited) { $target.Kill() }
+        }
+        catch { Write-Host ("Cannot kill PID " + $target.Id + ": " + $_.Exception.Message) }
+    }
+    foreach ($target in $targets) {
+        try {
+            if (-not $target.WaitForExit(5000)) { Write-Host ("PID still running: " + $target.Id) }
+            if ($target -ne $Child) { $target.Dispose() }
+        }
+        catch { Write-Host ("Cannot finish PID " + $target.Id + ": " + $_.Exception.Message) }
     }
 }
 
-function Read-PesterChildCapture {
-    <#
-    .SYNOPSIS
-        Appends a finished or killed child's captured stdout/stderr to its
-        log files -- the child's own streamed lines are already there -- and
-        returns nothing. Reads are bounded, so a still-live process can never
-        block the parent forever.
-    #>
-    param(
-        [Parameter(Mandatory = $true)] $StdoutTask,
-        [Parameter(Mandatory = $true)] $StderrTask,
-        [Parameter(Mandatory = $true)][string] $LogFile,
-        [Parameter(Mandatory = $true)][string] $ErrFile
-    )
+function Start-PesterChildCapture {
+    param($Reader, [string] $Path)
 
-    $outText = ''
-    $errText = ''
-    if ($StdoutTask.Wait(15000)) {
-        $outText = [string]$StdoutTask.Result
+    # A one-byte FileStream buffer disables coalescing even on Framework.
+    # CopyToAsync drains short pipe reads immediately without a PS runspace.
+    try {
+        $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite, 1, $true)
     }
-    if ($StderrTask.Wait(15000)) {
-        $errText = [string]$StderrTask.Result
+    catch {
+        Write-Host ("Cannot open " + $Path + ": " + $_.Exception.Message)
+        $stream = [IO.Stream]::Null
     }
-    [System.IO.File]::AppendAllText($LogFile, $outText, [System.Text.UTF8Encoding]::new($false))
-    [System.IO.File]::AppendAllText($ErrFile, $errText, [System.Text.UTF8Encoding]::new($false))
+    return @{ Stream = $stream; Task = $Reader.BaseStream.CopyToAsync($stream, 16384); Path = $Path }
+}
+
+function Close-PesterChildCapture {
+    param($Capture)
+    try {
+        if (-not $Capture.Task.Wait(5000)) { Write-Host ("Drain timed out: " + $Capture.Path) }
+    }
+    catch { Write-Host ("Cannot drain " + $Capture.Path + ": " + $_.Exception.Message) }
+    try { $Capture.Stream.Dispose() }
+    catch { Write-Host ("Cannot close " + $Capture.Path + ": " + $_.Exception.Message) }
 }
 
 function Invoke-PesterParallelParent {
@@ -612,9 +614,8 @@ function Invoke-PesterParallelParent {
     # verbose child can never fill a pipe and block, then WaitForExit.
     $wallClock = [System.Diagnostics.Stopwatch]::StartNew()
     $procs = @()
-    $childStartUtc = @()
-    $stdoutTasks = @()
-    $stderrTasks = @()
+    $childStarts = @()
+    $captures = @()
     $resultFiles = @()
     $logFiles = @()
     $errFiles = @()
@@ -643,17 +644,13 @@ function Invoke-PesterParallelParent {
         $startInfo.RedirectStandardError = $true
         $startInfo.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
         $startInfo.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
-        # Lets the child stream its own progress lines to its log file while
-        # it runs (flushed appends), so the parent can print the log so far
-        # when it kills a hung child. Inherits like any environment variable.
+        # Expose the path for live readers. Only the parent writes it.
         $startInfo.EnvironmentVariables['OMP_CHILD_LOG_FILE'] = $logFile
         $child = [System.Diagnostics.Process]::Start($startInfo)
         $procs += $child
-        $childStartUtc += [DateTime]::UtcNow
-        # Drain both pipes on threadpool tasks from the start; collecting them
-        # only after the process exits, so output volume can never deadlock.
-        $stdoutTasks += $child.StandardOutput.ReadToEndAsync()
-        $stderrTasks += $child.StandardError.ReadToEndAsync()
+        $childStarts += $wallClock.Elapsed
+        $captures += Start-PesterChildCapture $child.StandardOutput $logFile
+        $captures += Start-PesterChildCapture $child.StandardError $errFile
     }
     # Both output streams are already draining on threadpool tasks from the
     # start, so a verbose child can never fill a pipe and block, and no
@@ -675,37 +672,36 @@ function Invoke-PesterParallelParent {
     while ($pending.Count -gt 0) {
         $stillPending = @()
         foreach ($i in $pending) {
-            if ($procs[$i].HasExited) {
-                $null = $procs[$i].WaitForExit()
-                Read-PesterChildCapture -StdoutTask $stdoutTasks[$i] -StderrTask $stderrTasks[$i] -LogFile $logFiles[$i] -ErrFile $errFiles[$i]
-                # Read the exit code before Dispose: a disposed Process no
-                # longer answers it, and the code is how a killed child is
-                # detected.
-                $exitCodes[$i] = -1
-                if ($procs[$i].HasExited) {
-                    $exitCodes[$i] = $procs[$i].ExitCode
+            $expired = ($wallClock.Elapsed - $childStarts[$i]).TotalSeconds -ge $ChildTimeoutSeconds
+            # Observe liveness AFTER sampling the clock so a completed
+            # result wins the race with a deadline crossing.
+            if (-not $procs[$i].HasExited) {
+                if (-not $expired) {
+                    $stillPending += $i
+                    continue
                 }
-                $procs[$i].Dispose()
-            }
-            elseif (([DateTime]::UtcNow - $childStartUtc[$i]).TotalSeconds -ge $ChildTimeoutSeconds) {
                 $timedOutChildren[$i] = $true
-                Stop-PesterChildTree -ProcessId $procs[$i].Id
-                $null = $procs[$i].WaitForExit(30000)
-                Read-PesterChildCapture -StdoutTask $stdoutTasks[$i] -StderrTask $stderrTasks[$i] -LogFile $logFiles[$i] -ErrFile $errFiles[$i]
-                $exitCodes[$i] = -1
-                if ($procs[$i].HasExited) {
-                    $exitCodes[$i] = $procs[$i].ExitCode
-                }
-                $procs[$i].Dispose()
+                $names = ($groups[$i].Paths | ForEach-Object { [IO.Path]::GetFileName($_) }) -join ', '
+                Write-Host ("GATE FAIL: parallel child $i exceeded the per-child time limit of $ChildTimeoutSeconds s; assigned suites: $names. See " + $logFiles[$i]) -ForegroundColor Red
+                try { Stop-PesterChildTree -Child $procs[$i] }
+                catch { Write-Host ("Child cleanup failed: " + $_.Exception.Message) }
             }
-            else {
-                $stillPending += $i
+            $exitCodes[$i] = -1
+            try {
+                if ($procs[$i].HasExited) { $exitCodes[$i] = $procs[$i].ExitCode }
             }
+            catch { Write-Host ("Cannot read exit code: " + $_.Exception.Message) }
         }
         $pending = $stillPending
         if ($pending.Count -gt 0) {
             Start-Sleep -Milliseconds 500
         }
+    }
+    # Finish logging only after all child deadlines have been handled.
+    foreach ($capture in $captures) { Close-PesterChildCapture $capture }
+    foreach ($proc in $procs) {
+        try { $proc.Dispose() }
+        catch { Write-Host ("Cannot dispose child: " + $_.Exception.Message) }
     }
     $wallClock.Stop()
 
@@ -715,7 +711,6 @@ function Invoke-PesterParallelParent {
     $allEntries = @()
     for ($i = 0; $i -lt $groups.Count; $i++) {
         if ($timedOutChildren[$i]) {
-            Write-Host ("GATE FAIL: parallel child " + $i + " exceeded the per-child time limit of " + $ChildTimeoutSeconds + " s and its process tree was killed; assigned suites: " + (($groups[$i].Paths | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -join ', ') + ". See " + $logFiles[$i] + ".") -ForegroundColor Red
             Write-PesterChildLogTail -ChildIndex $i -LogFile $logFiles[$i] -ErrFile $errFiles[$i] -SuiteNames @($groups[$i].Paths | ForEach-Object { [System.IO.Path]::GetFileName($_) }) -Printed $printedChildLogs
             $red = $true
             continue

@@ -295,26 +295,24 @@ Describe 'hanging fixture' {
     It 'hangs forever' {
         $marker = 'HANGMARKER'
         $proofDir = $env:OMP_HANG_PROOF_DIR
-        if (-not [string]::IsNullOrEmpty($proofDir)) {
-            [System.IO.File]::AppendAllText((Join-Path $proofDir 'hang-marker.log'), ($marker + [Environment]::NewLine))
-            [System.IO.File]::WriteAllText((Join-Path $proofDir 'hang-child-pid.txt'), ([string]$PID))
-        }
-        try {
-            Write-Host $marker
-        }
-        catch {
-        }
-        try {
-            [Console]::Out.WriteLine($marker)
-        }
-        catch {
-        }
-        # No fixture write to the child log file: the child writer owns it
-        # with an exclusive lock. The marker travels via stdout instead
-        # ([Console]::Out reaches the redirected pipe on both engines).
+        [IO.File]::WriteAllText((Join-Path $proofDir 'hang-child-pid.txt'), [string]$PID)
+        # Only stdout carries the marker. Prove it has reached disk while
+        # this very process is still alive, before any exit-time flush.
+        [Console]::Out.WriteLine($marker)
         $grandchild = Start-Process -WindowStyle Hidden -FilePath (Join-Path $env:SystemRoot 'System32\ping.exe') -ArgumentList @('-n', '100000', '127.0.0.1') -PassThru
         if (-not [string]::IsNullOrEmpty($proofDir)) {
             [System.IO.File]::WriteAllText((Join-Path $proofDir 'hang-grandchild-pid.txt'), ([string]$grandchild.Id))
+        }
+        while ($true) {
+            $file = [IO.File]::Open($env:OMP_CHILD_LOG_FILE, 'Open', 'Read', 'ReadWrite')
+            $reader = [IO.StreamReader]::new($file)
+            try { $contents = $reader.ReadToEnd() }
+            finally { $reader.Dispose() }
+            if ($contents.Contains($marker)) {
+                [IO.File]::WriteAllText((Join-Path $proofDir 'live.log'), $contents)
+                break
+            }
+            Start-Sleep -Milliseconds 100
         }
         while ($true) { Start-Sleep -Seconds 60 }
     }
@@ -325,7 +323,8 @@ Describe 'hanging fixture' {
                 'Good.Tests.ps1' = $script:ParallelPassingSuiteBody
                 'Hang.Tests.ps1' = $hangBody
             }
-            $childTimeout = 20
+            # Include engine startup, module import and discovery under load.
+            $childTimeout = 35
             $result = Invoke-ParallelRunnerAgainstWithTimeout -TestsPath $testsDir -MaxParallel 2 -ExtraArguments @('-ChildTimeoutSeconds', [string]$childTimeout) -DeadlineSeconds 180
             $result.TimedOut | Should -Be $false
             $result.ElapsedSeconds | Should -BeLessThan ($childTimeout + 130)
@@ -333,20 +332,14 @@ Describe 'hanging fixture' {
             $result.Output | Should -Match 'GATE FAIL: parallel child \d+ exceeded the per-child time limit'
             $result.Output | Should -Match 'Hang\.Tests\.ps1'
             $result.Output | Should -Match $marker
-            # Neither the hanging child nor its grandchild may survive: the
-            # runner must have killed the whole process tree. Missing pid
-            # files (the runner never got that far) read as -1, which
-            # Get-Process never matches, so the assertion still judges.
+            [IO.File]::ReadAllText((Join-Path $proofDir 'live.log')) | Should -Match $marker
+            # Require both PIDs so a fixture startup failure cannot pass.
             Start-Sleep -Seconds 5
             foreach ($pidFileName in @('hang-child-pid.txt', 'hang-grandchild-pid.txt')) {
-                $pidToCheck = -1
                 $pidFile = Join-Path $proofDir $pidFileName
-                if (Test-Path -LiteralPath $pidFile -PathType Leaf) {
-                    $pidToCheck = [int]([System.IO.File]::ReadAllText($pidFile).Trim())
-                }
-                if ($pidToCheck -gt 0) {
-                    @(Get-Process -Id $pidToCheck -ErrorAction SilentlyContinue).Count | Should -Be 0
-                }
+                $pidToCheck = [int]([IO.File]::ReadAllText($pidFile).Trim())
+                $pidToCheck | Should -BeGreaterThan 0
+                @(Get-Process -Id $pidToCheck -ErrorAction SilentlyContinue).Count | Should -Be 0
             }
         }
         finally {
