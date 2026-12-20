@@ -21,10 +21,23 @@ internal sealed record RunnerFreshness(bool Refuse, string Message);
 /// <param name="LocalCommit">Short HEAD commit of the clone, or null when it could not be read.</param>
 /// <param name="BehindOrigin">True when the clone is behind its upstream/origin ref, false when it is not, null when unknown.</param>
 /// <param name="BehindBy">Number of commits the clone is behind origin when measured, otherwise 0.</param>
-internal sealed record RunnerSourceGitState(string? LocalCommit, bool? BehindOrigin, int BehindBy = 0);
+/// <param name="IsDetachedHead">True when HEAD is detached (git rev-parse --abbrev-ref HEAD returns HEAD).</param>
+/// <param name="HasTrackingBranch">True when an upstream tracking branch (@{u}) resolved. Without one, the behind/ahead counts are a fallback comparison with ComparedRef.</param>
+/// <param name="AheadBy">Number of commits the clone is ahead of the compared ref when measured, otherwise 0.</param>
+/// <param name="HasLocalChanges">True when git status --porcelain reports working-tree changes.</param>
+/// <param name="ComparedRef">The ref the behind/ahead counts were measured against: the tracking branch, or origin/main as a fallback.</param>
+internal sealed record RunnerSourceGitState(
+    string? LocalCommit,
+    bool? BehindOrigin,
+    int BehindBy = 0,
+    bool IsDetachedHead = false,
+    bool HasTrackingBranch = true,
+    int AheadBy = 0,
+    bool HasLocalChanges = false,
+    string ComparedRef = "origin/main");
 
 /// <summary>
-/// Detects an installer runner that is older than the OpenModulePlatform sources next to it.
+/// Detects an installer runner that was not built from the OpenModulePlatform sources next to it.
 /// </summary>
 /// <remarks>
 /// The package root carries a tracked OpenModulePlatform.Bootstrapper.exe that is only replaced
@@ -112,7 +125,7 @@ internal static class RunnerSourceStamp
         if (skipRefresh)
         {
             report("Runner source check: --skip-refresh was given, so the source repository is not updated and the runner is compared with the clone as it is.");
-            return Evaluate(runnerPath, payloadRoot, repositoryRoot, probeGitState);
+            return Evaluate(runnerPath, payloadRoot, repositoryRoot, probeGitState, skippedRefresh: true);
         }
 
         report($"Runner source check: updating the OpenModulePlatform source repository {repositoryRoot} before comparing the runner.");
@@ -152,14 +165,15 @@ internal static class RunnerSourceStamp
 
     /// <summary>
     /// Compares the runner with the sources. Only the runner in the package root is checked:
-    /// that is the tracked copy that falls behind. A runner started from a build output folder
+    /// that is the tracked copy that falls behind. A runner started from a build output directory
     /// is the source itself.
     /// </summary>
     internal static RunnerFreshness Evaluate(
         string? runnerPath,
         string payloadRoot,
         string? repositoryRoot,
-        Func<string, RunnerSourceGitState>? probeGitState = null)
+        Func<string, RunnerSourceGitState>? probeGitState = null,
+        bool skippedRefresh = false)
     {
         if (string.IsNullOrWhiteSpace(runnerPath) || string.IsNullOrWhiteSpace(repositoryRoot))
         {
@@ -202,15 +216,16 @@ internal static class RunnerSourceStamp
         }
 
         var state = (probeGitState ?? ProbeGitState)(repositoryRoot);
-        return new RunnerFreshness(true, MismatchMessage(runnerPath, repositoryRoot, state));
+        return new RunnerFreshness(true, MismatchMessage(runnerPath, repositoryRoot, state, skippedRefresh));
     }
 
     /// <summary>
     /// Explains a real mismatch without claiming a direction the unequal hashes do not
-    /// carry: names the local commit, says whether the clone is behind origin, and suggests
-    /// git pull when it is behind, otherwise updating the runner.
+    /// carry: names the local commit, says whether the clone is behind origin, and points
+    /// at the next step. A plain pull is only suggested for a behind clone with a tracking
+    /// branch on a normal (non-detached) checkout after origin was fetched.
     /// </summary>
-    private static string MismatchMessage(string runnerPath, string repositoryRoot, RunnerSourceGitState state)
+    private static string MismatchMessage(string runnerPath, string repositoryRoot, RunnerSourceGitState state, bool skippedRefresh = false)
     {
         var message = new StringBuilder();
         message.Append("Runner source check: the runner and the installer sources at ")
@@ -219,28 +234,111 @@ internal static class RunnerSourceStamp
             .Append(string.IsNullOrWhiteSpace(state.LocalCommit) ? "unknown" : state.LocalCommit)
             .Append('.');
 
+        if (skippedRefresh)
+        {
+            message.Append(" Origin was not fetched because --skip-refresh was given, so the behind answer below is as of the last fetch.");
+        }
+
         if (state.BehindOrigin == true)
         {
-            message.Append(" The clone is behind origin");
+            message.Append(" The clone is behind ")
+                .Append(state.HasTrackingBranch ? "origin" : state.ComparedRef);
             if (state.BehindBy > 0)
             {
                 message.Append(" by ").Append(state.BehindBy).Append(state.BehindBy == 1 ? " commit" : " commits");
             }
 
-            message.Append(". Run \"git pull\" in ")
-                .Append(repositoryRoot)
-                .Append(" to update the sources, then retry.");
+            message.Append('.');
+            AppendNoPullExplanation(message, state);
+            if (skippedRefresh)
+            {
+                message.Append(" Run again without --skip-refresh to fetch origin and update the sources, then retry.");
+            }
+            else if (state.HasTrackingBranch && !state.IsDetachedHead)
+            {
+                message.Append(" Run \"git pull\" in ")
+                    .Append(repositoryRoot)
+                    .Append(" to update the sources, then retry.");
+                return message.ToString();
+            }
+
+            message.Append(UpdateHint(runnerPath, repositoryRoot));
             return message.ToString();
         }
 
-        message.Append(state.BehindOrigin == false
-            ? " The clone is not behind origin, so the runner is older than the sources."
-            : " Whether the clone is behind origin could not be determined.");
+        if (state.BehindOrigin == false)
+        {
+            message.Append(" The clone is not behind ")
+                .Append(state.HasTrackingBranch ? "origin" : state.ComparedRef)
+                .Append('.');
+        }
+        else
+        {
+            message.Append(" Whether the clone is behind origin could not be determined.");
+        }
+
+        AppendNoPullExplanation(message, state);
+        AppendLocalAheadOrChanges(message, state);
+        if (skippedRefresh)
+        {
+            message.Append(" Run again without --skip-refresh to fetch origin and re-check before rebuilding the runner.");
+        }
+
         message.Append(UpdateHint(runnerPath, repositoryRoot));
         return message.ToString();
     }
 
-    /// <summary>Reads the local HEAD commit and whether the clone is behind its upstream (or origin/main).</summary>
+    /// <summary>
+    /// Names why a plain pull is not the answer: no tracking branch, or a detached HEAD.
+    /// Never names the pull command itself, so the behind-with-tracking-branch message
+    /// stays the only one that suggests it.
+    /// </summary>
+    private static void AppendNoPullExplanation(StringBuilder message, RunnerSourceGitState state)
+    {
+        if (!state.HasTrackingBranch)
+        {
+            message.Append(" The clone has no tracking branch, so it was compared with ")
+                .Append(state.ComparedRef)
+                .Append(" and cannot be updated in place;");
+            message.Append(state.IsDetachedHead
+                ? " it is in detached HEAD: check out a branch that tracks origin first."
+                : " attach an upstream branch or update the sources explicitly first.");
+        }
+        else if (state.IsDetachedHead)
+        {
+            message.Append(" The clone is in detached HEAD, so it has no branch to update;");
+            message.Append(" check out a branch that tracks origin first.");
+        }
+    }
+
+    /// <summary>
+    /// Says what unequal hashes plus local commits or changes do allow: the runner may have
+    /// been built from origin, and rebuilding it from this clone would carry the local
+    /// commits or changes into the new runner.
+    /// </summary>
+    private static void AppendLocalAheadOrChanges(StringBuilder message, RunnerSourceGitState state)
+    {
+        if (state.AheadBy > 0)
+        {
+            message.Append(" The clone is ahead of ")
+                .Append(state.HasTrackingBranch ? "origin" : state.ComparedRef)
+                .Append(" by ")
+                .Append(state.AheadBy)
+                .Append(state.AheadBy == 1 ? " commit." : " commits.");
+        }
+
+        if (state.HasLocalChanges)
+        {
+            message.Append(" The clone has local changes in the working tree.");
+        }
+
+        if (state.AheadBy > 0 || state.HasLocalChanges)
+        {
+            message.Append(" The runner may have been built from origin, and rebuilding the runner from this clone would include the local commits or changes.");
+        }
+    }
+
+    /// <summary>Reads the local HEAD commit, the tracking branch (or the origin/main fallback), the behind/ahead counts and whether the working tree has local changes.</summary>
     internal static RunnerSourceGitState ProbeGitState(string repositoryRoot)
     {
         var head = RunGit(repositoryRoot, ["rev-parse", "--short", "HEAD"]);
@@ -250,7 +348,12 @@ internal static class RunnerSourceStamp
             localCommit = null;
         }
 
+        var branch = RunGit(repositoryRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+        var isDetachedHead = branch.ExitCode == 0
+            && string.Equals(FirstOutputLine(branch.StdOut), "HEAD", StringComparison.Ordinal);
+
         var upstreamRef = "origin/main";
+        var hasTrackingBranch = false;
         var upstream = RunGit(repositoryRoot, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
         if (upstream.ExitCode == 0)
         {
@@ -258,17 +361,40 @@ internal static class RunnerSourceStamp
             if (!string.IsNullOrWhiteSpace(name))
             {
                 upstreamRef = name;
+                hasTrackingBranch = true;
             }
         }
 
+        bool? behindOrigin = null;
+        var behindCount = 0;
         var behind = RunGit(repositoryRoot, ["rev-list", "--count", $"HEAD..{upstreamRef}"]);
-        if (behind.ExitCode != 0
-            || !int.TryParse(FirstOutputLine(behind.StdOut), out var behindCount))
+        if (behind.ExitCode == 0
+            && int.TryParse(FirstOutputLine(behind.StdOut), out var parsedBehind))
         {
-            return new RunnerSourceGitState(localCommit, null, 0);
+            behindOrigin = parsedBehind > 0;
+            behindCount = parsedBehind;
         }
 
-        return new RunnerSourceGitState(localCommit, behindCount > 0, behindCount);
+        var aheadCount = 0;
+        var ahead = RunGit(repositoryRoot, ["rev-list", "--count", $"{upstreamRef}..HEAD"]);
+        if (ahead.ExitCode == 0
+            && int.TryParse(FirstOutputLine(ahead.StdOut), out var parsedAhead))
+        {
+            aheadCount = parsedAhead;
+        }
+
+        var status = RunGit(repositoryRoot, ["status", "--porcelain"]);
+        var hasLocalChanges = status.ExitCode == 0 && !string.IsNullOrWhiteSpace(status.StdOut);
+
+        return new RunnerSourceGitState(
+            localCommit,
+            behindOrigin,
+            behindCount,
+            isDetachedHead,
+            hasTrackingBranch,
+            aheadCount,
+            hasLocalChanges,
+            upstreamRef);
     }
 
     private static ProcessResult RunGit(string repositoryRoot, IReadOnlyList<string> arguments)
