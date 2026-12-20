@@ -19,11 +19,19 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 - **Parallel Pester suites.** `scripts/omp/run-script-tests.ps1` partitions the
   inventoried suites longest-first across 3 hidden, non-interactive child
-  `powershell.exe` processes by default (`-MaxParallel 3`; `-MaxParallel 1`
-  runs sequentially in-process). The module-cache restore happens once in the
-  parent before fan-out, every inventory and per-container guard holds over
-  the combined result, and a crashed or killed child fails the gate. The
-  parent prints per-suite seconds and the wall-clock total.
+  processes running under the parent's PowerShell engine by default
+  (`-MaxParallel 3`). `-MaxParallel 1` runs sequentially in-process.
+  The parent restores the module cache once before fan-out. Every inventory
+  and per-container guard holds over the combined result, and a crashed or
+  killed child fails the gate. The parent prints per-suite seconds and the
+  wall-clock total.
+- **Parallel Pester time limit.** `-ChildTimeoutSeconds` sets a wall-clock
+  limit for each child. The default of 1800 s is about 2.6 times the longest
+  estimated child runtime (682 s), matching the 2.6-fold variation observed
+  under load for the slowest suite. The parent writes each child's stdout
+  and stderr to log files as it runs. If a child exceeds the limit, the
+  parent fails the gate with `GATE FAIL` naming the assigned suites, kills
+  the child's entire process tree and prints the last lines logged so far.
 - **Retired web app settings.** Artifact packages can declare intentional
   `appsettings.json` removals in `appsettings.retired-keys.json`. HostAgent keeps
   failing deployments on undeclared losses and uses the declaration only for the
@@ -497,6 +505,11 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Fixed
 
+- **Parallel Pester compatibility and diagnostics.** Children now use the
+  parent's executable (`powershell.exe` for Windows PowerShell 5.1 or `pwsh`
+  for PowerShell 7). Forcing children to run under 5.1 caused suites that
+  require PowerShell 7 to fail. The gate now prints the last lines of a
+  failed child's logs so the error is visible in the gate output.
 - **Sentinel boot-time warning documented.** The operator guide and the
   architecture overview now document Application event 11 (Warning) from
   `OMP.HostAgent.Sentinel`: when Sentinel cannot read the Windows boot time it
