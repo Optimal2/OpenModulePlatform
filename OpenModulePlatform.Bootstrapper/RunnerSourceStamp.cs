@@ -234,9 +234,13 @@ internal static class RunnerSourceStamp
             .Append(string.IsNullOrWhiteSpace(state.LocalCommit) ? "unknown" : state.LocalCommit)
             .Append('.');
 
-        if (skippedRefresh)
+        if (skippedRefresh && state.BehindOrigin is not null)
         {
             message.Append(" Origin was not fetched because --skip-refresh was given, so the behind answer below is as of the last fetch.");
+        }
+        else if (skippedRefresh)
+        {
+            message.Append(" Origin was not fetched because --skip-refresh was given, so the freshness of the clone could not be re-checked.");
         }
 
         if (state.BehindOrigin == true)
@@ -250,11 +254,17 @@ internal static class RunnerSourceStamp
 
             message.Append('.');
             AppendNoPullExplanation(message, state);
+            AppendLocalAheadOrChanges(message, state);
+            if (state.AheadBy > 0 || state.HasLocalChanges)
+            {
+                message.Append(" The clone also has local commits or changes that must be integrated first: a pull will merge or rebase local commits, and uncommitted changes must be committed or set aside first.");
+            }
+
             if (skippedRefresh)
             {
                 message.Append(" Run again without --skip-refresh to fetch origin and update the sources, then retry.");
             }
-            else if (state.HasTrackingBranch && !state.IsDetachedHead)
+            else if (state.HasTrackingBranch && !state.IsDetachedHead && state.AheadBy == 0 && !state.HasLocalChanges)
             {
                 message.Append(" Run \"git pull\" in ")
                     .Append(repositoryRoot)
@@ -274,7 +284,9 @@ internal static class RunnerSourceStamp
         }
         else
         {
-            message.Append(" Whether the clone is behind origin could not be determined.");
+            message.Append(" Whether the clone is behind origin could not be determined, so the comparison with ")
+                .Append(state.ComparedRef)
+                .Append(" could not be made.");
         }
 
         AppendNoPullExplanation(message, state);
@@ -297,9 +309,19 @@ internal static class RunnerSourceStamp
     {
         if (!state.HasTrackingBranch)
         {
-            message.Append(" The clone has no tracking branch, so it was compared with ")
-                .Append(state.ComparedRef)
-                .Append(" and cannot be updated in place;");
+            if (state.BehindOrigin is null)
+            {
+                message.Append(" The clone has no tracking branch, so the comparison with ")
+                    .Append(state.ComparedRef)
+                    .Append(" could not be made and it cannot be updated in place;");
+            }
+            else
+            {
+                message.Append(" The clone has no tracking branch, so it was compared with ")
+                    .Append(state.ComparedRef)
+                    .Append(" and cannot be updated in place;");
+            }
+
             message.Append(state.IsDetachedHead
                 ? " it is in detached HEAD: check out a branch that tracks origin first."
                 : " attach an upstream branch or update the sources explicitly first.");

@@ -197,6 +197,97 @@ public sealed class RunnerSourceStampTests : IDisposable
     }
 
     [Fact]
+    public void ABehindCloneThatIsAlsoAheadNamesBothAndDoesNotOfferAPlainPull()
+    {
+        ForceMismatch();
+
+        var result = RunnerSourceStamp.Evaluate(
+            _runner,
+            _packageRoot,
+            _repository,
+            _ => new RunnerSourceGitState("8bc56b4", true, 2, false, true, 3));
+
+        Assert.True(result.Refuse);
+        Assert.Contains("behind origin", result.Message, StringComparison.Ordinal);
+        Assert.Contains("ahead of origin by 3 commits", result.Message, StringComparison.Ordinal);
+        Assert.Contains("must be integrated first", result.Message, StringComparison.Ordinal);
+        Assert.Contains("merge or rebase", result.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("git pull", result.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("older", result.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("update-installer-runner-only.ps1", result.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ABehindCloneWithLocalChangesNamesThemAndDoesNotOfferAPlainPull()
+    {
+        ForceMismatch();
+
+        var result = RunnerSourceStamp.Evaluate(
+            _runner,
+            _packageRoot,
+            _repository,
+            _ => new RunnerSourceGitState("8bc56b4", true, 2, false, true, 0, true));
+
+        Assert.True(result.Refuse);
+        Assert.Contains("behind origin", result.Message, StringComparison.Ordinal);
+        Assert.Contains("local changes", result.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("must be integrated first", result.Message, StringComparison.Ordinal);
+        Assert.Contains("committed or set aside", result.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("git pull", result.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("older", result.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("update-installer-runner-only.ps1", result.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AnUnknownBehindStateWithoutATrackingBranchClaimsNoComparison()
+    {
+        ForceMismatch();
+
+        var result = RunnerSourceStamp.Evaluate(
+            _runner,
+            _packageRoot,
+            _repository,
+            _ => new RunnerSourceGitState("8bc56b4", null, 0, false, false, 0, false, "origin/main"));
+
+        Assert.True(result.Refuse);
+        Assert.Contains("could not be determined", result.Message, StringComparison.Ordinal);
+        Assert.Contains("origin/main", result.Message, StringComparison.Ordinal);
+        Assert.Contains("could not be made", result.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("was compared with", result.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("behind answer", result.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("older", result.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("update-installer-runner-only.ps1", result.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AnUnknownBehindStateWithSkipRefreshNamesNoBehindAnswer()
+    {
+        ForceMismatch();
+
+        var updateCalls = 0;
+        var result = RunnerSourceStamp.RefreshSourcesAndEvaluate(
+            _runner,
+            _packageRoot,
+            _repository,
+            skipRefresh: true,
+            _ =>
+            {
+                updateCalls++;
+                return 0;
+            },
+            _ => { },
+            _ => new RunnerSourceGitState("8bc56b4", null));
+
+        Assert.Equal(0, updateCalls);
+        Assert.True(result.Refuse);
+        Assert.Contains("was not fetched", result.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("behind answer", result.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("was compared with", result.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("older", result.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("update-installer-runner-only.ps1", result.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void WithSkipRefreshABehindCloneSaysTheAnswerIsStale()
     {
         WriteRunnerSources("// v2");
@@ -223,6 +314,8 @@ public sealed class RunnerSourceStampTests : IDisposable
         Assert.Contains("was not fetched", result.Message, StringComparison.Ordinal);
         Assert.Contains("as of the last fetch", result.Message, StringComparison.Ordinal);
         Assert.Contains("behind origin", result.Message, StringComparison.Ordinal);
+        Assert.Contains("without --skip-refresh", result.Message, StringComparison.Ordinal);
+        Assert.Contains("update-installer-runner-only.ps1", result.Message, StringComparison.Ordinal);
         Assert.True(
             result.Message.IndexOf("without --skip-refresh", StringComparison.Ordinal)
             < result.Message.IndexOf("update-installer-runner-only.ps1", StringComparison.Ordinal),
@@ -255,6 +348,8 @@ public sealed class RunnerSourceStampTests : IDisposable
         Assert.Contains("was not fetched", result.Message, StringComparison.Ordinal);
         Assert.Contains("as of the last fetch", result.Message, StringComparison.Ordinal);
         Assert.Contains("not behind origin", result.Message, StringComparison.Ordinal);
+        Assert.Contains("without --skip-refresh", result.Message, StringComparison.Ordinal);
+        Assert.Contains("update-installer-runner-only.ps1", result.Message, StringComparison.Ordinal);
         Assert.True(
             result.Message.IndexOf("without --skip-refresh", StringComparison.Ordinal)
             < result.Message.IndexOf("update-installer-runner-only.ps1", StringComparison.Ordinal),
@@ -330,6 +425,8 @@ public sealed class RunnerSourceStampTests : IDisposable
         [
             ("behind with tracking branch", new RunnerSourceGitState("8bc56b4", true, 3), false),
             ("behind with tracking branch and skip-refresh", new RunnerSourceGitState("8bc56b4", true, 3), true),
+            ("behind and ahead with tracking branch", new RunnerSourceGitState("8bc56b4", true, 3, false, true, 1), false),
+            ("behind with local changes and tracking branch", new RunnerSourceGitState("8bc56b4", true, 3, false, true, 0, true), false),
             ("behind without tracking branch", new RunnerSourceGitState("8bc56b4", true, 3, false, false, 0, false, "origin/main"), false),
             ("behind detached HEAD", new RunnerSourceGitState("8bc56b4", true, 1, true, false, 0, false, "origin/main"), false),
             ("not behind up to date", new RunnerSourceGitState("8bc56b4", false), false),
