@@ -5,6 +5,8 @@
 # assertion.
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseCompatibleCommands', '',
     Justification = 'Pester 6 dialect: parameters come from the pinned Pester module, not the inbox 3.4.0 profile.')]
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingInvokeExpression', '',
+    Justification = 'The weight-inventory test evaluates only the AST-selected literal hashtable, never the runner entry point.')]
 param()
 <#
 .SYNOPSIS
@@ -28,6 +30,33 @@ param()
 #>
 
 Set-StrictMode -Version Latest
+
+Describe 'run-script-tests parallel: suite weight inventory' {
+    BeforeAll {
+        . (Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\omp\pester-bootstrap.ps1')
+        $runnerPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\omp\run-script-tests.ps1'
+        $parseErrors = $null
+        $runnerAst = [System.Management.Automation.Language.Parser]::ParseFile($runnerPath, [ref]$null, [ref]$parseErrors)
+        $weightAssignment = $runnerAst.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                $node.Left.Extent.Text -eq '$script:PesterParallelSuiteWeights'
+        }, $true) | Select-Object -First 1
+    }
+
+    It 'Has no weight for a suite missing from the tests inventory' {
+        $parseErrors.Count | Should -Be 0
+        $weightAssignment | Should -Not -BeNullOrEmpty
+        $weights = Invoke-Expression $weightAssignment.Right.Extent.Text
+        $weights.Count | Should -BeGreaterThan 0
+        $inventory = Get-PesterScriptInventory -Path $PSScriptRoot
+        $suiteNames = @($inventory.Files |
+            Where-Object { [System.IO.Path]::GetFileName($_) -like '*.Tests.ps1' } |
+            ForEach-Object { [System.IO.Path]::GetFileName($_) })
+        $missing = @($weights.Keys | Where-Object { $suiteNames -notcontains $_ } | Sort-Object)
+        ($missing -join ', ') | Should -Be ''
+    }
+}
 
 Describe 'run-script-tests parallel: green fixtures' {
     BeforeAll {

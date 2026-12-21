@@ -178,6 +178,10 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   drift assertions in `Validate-SharedScripts` share one guard run. Every test
   keeps its name and asserts the same thing.
 
+- **Recalibrated parallel Pester weights.** The canonical runner now partitions
+  suites by rounded median durations from three measured runs, and a regression
+  test rejects weights for suites missing from the tests inventory.
+
 - **Faster, measurable package refreshes.** `--refresh-and-stage-package` now
   reports UTC start/end and monotonic elapsed-time lines for each step and keeps
   a persisted source hash cache for eligible unsigned refreshes. npm restore is
