@@ -43,43 +43,26 @@ Describe 'pester-bootstrap: empty module cache' {
 
     It 'Restores the pinned Pester into an empty repo-local cache and loads it from there' {
         Skip-UnlessPinnedPesterSeedAvailable
-        $cache = New-TestDirectory
-        try {
-            $result = Invoke-PesterBootstrap -CacheRoot $cache
+        $restore = Get-SharedRestoreFixture
+        $cache = $restore.CacheRoot
+        $result = $restore.Cold
 
-            $result.ExitCode | Should -Be 0
-            $result.Output | Should -Match 'restoring from PSGallery'
-            Test-Path -LiteralPath (Join-Path $cache 'Pester\6.1.0\Pester.psd1') -PathType Leaf | Should -BeTrue
-            $result.Output | Should -Match 'Loaded Pester 6\.1\.0'
-            $result.Output | Should -Match ([regex]::Escape((Join-Path $cache 'Pester\6.1.0')))
-        }
-        finally {
-            Remove-TestDirectory -Path $cache
-        }
+        $result.ExitCode | Should -Be 0
+        $result.Output | Should -Match 'restoring from PSGallery'
+        Test-Path -LiteralPath (Join-Path $cache 'Pester\6.1.0\Pester.psd1') -PathType Leaf | Should -BeTrue
+        $result.Output | Should -Match 'Loaded Pester 6\.1\.0'
+        $result.Output | Should -Match ([regex]::Escape((Join-Path $cache 'Pester\6.1.0')))
     }
 }
 
 Describe 'pester-bootstrap: already-restored module cache' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'PesterBootstrap.TestHelpers.ps1')
-        # Seed the cache with a real restore once; the test then measures the
-        # SECOND invocation, which must be served from the cache alone.
-        $script:WarmCache = $null
-        if (Test-PinnedPesterSeedAvailable) {
-            $script:WarmCache = New-TestDirectory
-            $seed = Invoke-PesterBootstrap -CacheRoot $script:WarmCache
-            if ($seed.ExitCode -ne 0) {
-                throw "Could not seed the warm-cache fixture: $($seed.Output)"
-            }
-        }
-    }
-    AfterAll {
-        Remove-TestDirectory -Path $script:WarmCache
     }
 
     It 'Reuses the cached copy without restoring again' {
         Skip-UnlessPinnedPesterSeedAvailable
-        $result = Invoke-PesterBootstrap -CacheRoot $script:WarmCache
+        $result = (Get-SharedRestoreFixture).Warm
 
         $result.ExitCode | Should -Be 0
         $result.Output | Should -Match 'found in the repository-local cache'
@@ -92,27 +75,26 @@ Describe 'pester-bootstrap: a different global Pester version' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'PesterBootstrap.TestHelpers.ps1')
     }
+    AfterAll {
+        Remove-SharedRestoreFixture
+    }
 
     It 'Loads the repo-local pin, not a globally installed Pester of another version' {
         Skip-UnlessPinnedPesterSeedAvailable
         $otherVersions = @(Get-Module -ListAvailable Pester | Where-Object { $_.Version -ne [Version]'6.1.0' })
-        $cache = New-TestDirectory
-        try {
-            $result = Invoke-PesterBootstrap -CacheRoot $cache
+        $restore = Get-SharedRestoreFixture
+        $cache = $restore.CacheRoot
+        $result = $restore.Cold
 
-            $result.ExitCode | Should -Be 0
-            # The loaded module must come from the cache, never from a global
-            # module root such as Program Files or the user's Documents.
-            $result.Output | Should -Match 'Loaded Pester 6\.1\.0'
-            $result.Output | Should -Match ([regex]::Escape((Join-Path $cache 'Pester\6.1.0')))
-            if ($otherVersions.Count -gt 0) {
-                # A divergent global Pester really is visible on this machine
-                # (Windows carries 3.4.0 inbox): prove the pin still won.
-                $result.Output | Should -Not -Match 'Loaded Pester 3\.'
-            }
-        }
-        finally {
-            Remove-TestDirectory -Path $cache
+        $result.ExitCode | Should -Be 0
+        # The loaded module must come from the cache, never from a global
+        # module root such as Program Files or the user's Documents.
+        $result.Output | Should -Match 'Loaded Pester 6\.1\.0'
+        $result.Output | Should -Match ([regex]::Escape((Join-Path $cache 'Pester\6.1.0')))
+        if ($otherVersions.Count -gt 0) {
+            # A divergent global Pester really is visible on this machine
+            # (Windows carries 3.4.0 inbox): prove the pin still won.
+            $result.Output | Should -Not -Match 'Loaded Pester 3\.'
         }
     }
 }
@@ -156,19 +138,13 @@ Describe 'run-script-tests: suite inventory guards' {
     It 'Fails red when a suite is renamed away from *.Tests.ps1' {
         Skip-UnlessPinnedPesterSeedAvailable
         # Renamed.Test.ps1 matches no discovery glob: without an inventory of
-        # every script in the tests tree it silently stops running.
-        $testsDir = New-SuiteFixture -Files @{
-            'Good.Tests.ps1'   = $script:PassingSuiteBody
-            'Renamed.Test.ps1' = $script:PassingSuiteBody
-        }
-        try {
-            $result = Invoke-RunnerAgainst -TestsPath $testsDir
-            $result.ExitCode | Should -Be 1
-            $result.Output | Should -Match 'Renamed\.Test\.ps1'
-        }
-        finally {
-            Remove-TestDirectory -Path $testsDir
-        }
+        # every script in the tests tree it silently stops running. The shared
+        # launch has one visible and one hidden copy; requiring both proves
+        # that neither inventory path can carry the other's assertion.
+        $result = Get-SharedRenamedRunnerResult
+        $result.ExitCode | Should -Be 1
+        $result.Output | Should -Match 'Renamed\.Test\.ps1'
+        $result.Output | Should -Match 'GATE FAIL: 2 script\(s\)'
     }
 
     It 'Fails red when one suite runs zero tests next to a passing one' {
@@ -193,34 +169,16 @@ Describe 'run-script-tests: suite inventory guards' {
         Skip-UnlessPinnedPesterSeedAvailable
         # Pester discovers suites recursively; the inventory must count the
         # same set, or a nested suite either fails a correct run or goes unseen.
-        $testsDir = New-SuiteFixture -Files @{
-            'Good.Tests.ps1'       = $script:PassingSuiteBody
-            'nested/Deep.Tests.ps1' = "Describe 'nested fixture' { It 'runs from a subdirectory' { 1 | Should -Be 1 } }`n"
-        }
-        try {
-            $result = Invoke-RunnerAgainst -TestsPath $testsDir
-            $result.ExitCode | Should -Be 0
-            $result.Output | Should -Match 'Deep\.Tests\.ps1'
-        }
-        finally {
-            Remove-TestDirectory -Path $testsDir
-        }
+        $result = Get-SharedNonGitRunnerResult
+        $result.ExitCode | Should -Be 0
+        $result.Output | Should -Match 'Deep\.Tests\.ps1'
     }
 
     It 'Allows *.TestHelpers.ps1 next to the suites without counting it as a suite' {
         Skip-UnlessPinnedPesterSeedAvailable
-        $testsDir = New-SuiteFixture -Files @{
-            'Good.Tests.ps1'       = "Describe 'with helpers' { BeforeAll { . (Join-Path `$PSScriptRoot 'Good.TestHelpers.ps1') }; It 'uses the helper' { Get-FixtureValue | Should -Be 42 } }`n"
-            'Good.TestHelpers.ps1' = "function Get-FixtureValue { 42 }`n"
-        }
-        try {
-            $result = Invoke-RunnerAgainst -TestsPath $testsDir
-            $result.ExitCode | Should -Be 0
-            $result.Output | Should -Not -Match 'GATE FAIL'
-        }
-        finally {
-            Remove-TestDirectory -Path $testsDir
-        }
+        $result = Get-SharedNonGitRunnerResult
+        $result.ExitCode | Should -Be 0
+        $result.Output | Should -Not -Match 'GATE FAIL'
     }
 }
 
@@ -235,22 +193,10 @@ Describe 'run-script-tests: the inventory counts only files that belong to the r
 
     It 'Ignores scripts under bin/, obj/ and node_modules/ outside git and does not run them' {
         Skip-UnlessPinnedPesterSeedAvailable
-        $testsDir = New-SuiteFixture -Files @{
-            'Good.Tests.ps1'                              = $script:PassingSuiteBody
-            'Ui/bin/Debug/net8.0/playwright.ps1'          = "Write-Output 'generated'`n"
-            'Ui/bin/Debug/net8.0/Copied.Tests.ps1'        = $script:FailingSuiteBody
-            'Ui/obj/Generated.ps1'                        = "Write-Output 'generated'`n"
-            'node_modules/some-package/install.ps1'       = "Write-Output 'dependency'`n"
-        }
-        try {
-            $result = Invoke-RunnerAgainst -TestsPath $testsDir
-            $result.ExitCode | Should -Be 0
-            $result.Output | Should -Not -Match 'GATE FAIL'
-            $result.Output | Should -Not -Match 'Copied\.Tests\.ps1'
-        }
-        finally {
-            Remove-TestDirectory -Path $testsDir
-        }
+        $result = Get-SharedNonGitRunnerResult
+        $result.ExitCode | Should -Be 0
+        $result.Output | Should -Not -Match 'GATE FAIL'
+        $result.Output | Should -Not -Match 'Copied\.Tests\.ps1'
     }
 
     It 'Ignores git-ignored scripts in a git work tree but counts untracked ones' {
@@ -279,36 +225,17 @@ Describe 'run-script-tests: the inventory counts only files that belong to the r
 
     It 'Counts and runs a hidden suite file' {
         Skip-UnlessPinnedPesterSeedAvailable
-        $testsDir = New-SuiteFixture -Files @{
-            'Good.Tests.ps1'   = $script:PassingSuiteBody
-            'Hidden.Tests.ps1' = "Describe 'hidden fixture' { It 'runs although hidden' { 1 | Should -Be 1 } }`n"
-        }
-        try {
-            Set-HiddenFile -Path (Join-Path $testsDir 'Hidden.Tests.ps1')
-            $result = Invoke-RunnerAgainst -TestsPath $testsDir
-            $result.ExitCode | Should -Be 0
-            $result.Output | Should -Match 'Hidden\.Tests\.ps1'
-        }
-        finally {
-            Remove-TestDirectory -Path $testsDir
-        }
+        $result = Get-SharedNonGitRunnerResult
+        $result.ExitCode | Should -Be 0
+        $result.Output | Should -Match 'Hidden\.Tests\.ps1'
     }
 
     It 'Fails red on a hidden script that is neither a suite nor a helper' {
         Skip-UnlessPinnedPesterSeedAvailable
-        $testsDir = New-SuiteFixture -Files @{
-            'Good.Tests.ps1'  = $script:PassingSuiteBody
-            'Renamed.Test.ps1' = $script:PassingSuiteBody
-        }
-        try {
-            Set-HiddenFile -Path (Join-Path $testsDir 'Renamed.Test.ps1')
-            $result = Invoke-RunnerAgainst -TestsPath $testsDir
-            $result.ExitCode | Should -Be 1
-            $result.Output | Should -Match 'Renamed\.Test\.ps1'
-        }
-        finally {
-            Remove-TestDirectory -Path $testsDir
-        }
+        $result = Get-SharedRenamedRunnerResult
+        $result.ExitCode | Should -Be 1
+        $result.Output | Should -Match 'Renamed\.Test\.ps1'
+        $result.Output | Should -Match 'GATE FAIL: 2 script\(s\)'
     }
 }
 
@@ -318,54 +245,33 @@ Describe 'run-script-tests: a suite whose every test is skipped' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'PesterBootstrap.TestHelpers.ps1')
     }
+    AfterAll {
+        Remove-SharedRunnerFixtures
+    }
 
     It 'Fails red when every test in one suite is skipped next to a passing suite' {
         Skip-UnlessPinnedPesterSeedAvailable
-        $testsDir = New-SuiteFixture -Files @{
-            'Good.Tests.ps1'    = $script:PassingSuiteBody
-            'Skipped.Tests.ps1' = $script:SkippedSuiteBody
-        }
-        try {
-            $result = Invoke-RunnerAgainst -TestsPath $testsDir
-            $result.ExitCode | Should -Be 1
-            $result.Output | Should -Match 'GATE FAIL: .*passed no test'
-            $result.Output | Should -Match 'Skipped\.Tests\.ps1'
-        }
-        finally {
-            Remove-TestDirectory -Path $testsDir
-        }
+        $result = Get-SharedSkippedRunnerResult
+        $result.ExitCode | Should -Be 1
+        $result.Output | Should -Match 'GATE FAIL: .*passed no test'
+        $result.Output | Should -Match 'Skipped\.Tests\.ps1'
+        $result.Output | Should -Match 'GATE FAIL: 2 suite file\(s\) passed no test'
     }
 
     It 'Allows an all-skipped suite that declares an explicit exception, with a visible warning' {
         Skip-UnlessPinnedPesterSeedAvailable
-        $testsDir = New-SuiteFixture -Files @{
-            'Good.Tests.ps1'    = $script:PassingSuiteBody
-            'Skipped.Tests.ps1' = "# omp-pester: allow-all-skipped needs a resource this fixture does not have`r`n" + $script:SkippedSuiteBody
-        }
-        try {
-            $result = Invoke-RunnerAgainst -TestsPath $testsDir
-            $result.ExitCode | Should -Be 0
-            $result.Output | Should -Match 'WARNING: .*Skipped\.Tests\.ps1.*needs a resource this fixture does not have'
-        }
-        finally {
-            Remove-TestDirectory -Path $testsDir
-        }
+        $result = Get-SharedNonGitRunnerResult
+        $result.ExitCode | Should -Be 0
+        $result.Output | Should -Match 'WARNING: .*Skipped\.Tests\.ps1.*needs a resource this fixture does not have'
     }
 
     It 'Does not accept an exception without a reason' {
         Skip-UnlessPinnedPesterSeedAvailable
-        $testsDir = New-SuiteFixture -Files @{
-            'Good.Tests.ps1'    = $script:PassingSuiteBody
-            'Skipped.Tests.ps1' = "# omp-pester: allow-all-skipped`n" + $script:SkippedSuiteBody
-        }
-        try {
-            $result = Invoke-RunnerAgainst -TestsPath $testsDir
-            $result.ExitCode | Should -Be 1
-            $result.Output | Should -Match 'Skipped\.Tests\.ps1'
-        }
-        finally {
-            Remove-TestDirectory -Path $testsDir
-        }
+        $result = Get-SharedSkippedRunnerResult
+        $result.ExitCode | Should -Be 1
+        $result.Output | Should -Match 'Skipped\.Tests\.ps1'
+        $result.Output | Should -Match 'GATE FAIL: 2 suite file\(s\) passed no test'
+        $result.Output | Should -Match 'NoReason\.Tests\.ps1 \(skipped: 1, not run: 0\)'
     }
 }
 

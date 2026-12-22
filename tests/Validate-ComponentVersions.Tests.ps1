@@ -1130,17 +1130,21 @@ Describe 'Check 11: single-build reuse on identical trees' {
         # One committed template repo; each It copies it (file copy, no git
         # spawns) and commits only its own delta.
         $script:check11Template = New-Check11BinaryIdentityTemplate
+        $script:check11BuildCache = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-check11-build-cache-' + [Guid]::NewGuid().ToString('N'))
     }
 
     AfterAll {
         Remove-ValidatorTemplate -Template $script:check11Template
+        if (Test-Path -LiteralPath $script:check11BuildCache -PathType Container) {
+            Remove-Item -LiteralPath $script:check11BuildCache -Recurse -Force
+        }
     }
 
     BeforeEach {
         $script:repoRoot = Join-Path ([System.IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
         $script:repo = Copy-Check11Repo -Template $script:check11Template -RootPath $script:repoRoot
         $script:dotnetLog = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-check11-calls-' + [Guid]::NewGuid().ToString('N') + '.log')
-        $script:shimDir = New-DotnetCallCounter -LogPath $script:dotnetLog
+        $script:shimDir = New-DotnetCallCounter -LogPath $script:dotnetLog -CacheRoot $script:check11BuildCache
         $script:savedPath = $env:PATH
         $env:PATH = $script:shimDir + ';' + $env:PATH
     }

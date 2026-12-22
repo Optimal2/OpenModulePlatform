@@ -62,6 +62,27 @@ Describe 'run-script-tests parallel: green fixtures' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'PesterBootstrap.TestHelpers.ps1')
         . (Join-Path $PSScriptRoot 'PesterParallelRunner.TestHelpers.ps1')
+        # One two-child launch supplies the nested, hidden, allowed-skipped and
+        # engine-probe results. The exact two-suite and sequential cases below
+        # keep their own launches because their assertions are incompatible.
+        $script:sharedGreenTestsDir = $null
+        $script:sharedGreenResult = $null
+        if (Test-PinnedPesterSeedAvailable) {
+            $expectedEdition = $PSVersionTable.PSEdition
+            $expectedExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+            $script:sharedGreenTestsDir = New-SuiteFixture -Files @{
+                'Good.Tests.ps1'        = $script:ParallelPassingSuiteBody
+                'nested/Deep.Tests.ps1' = "Describe 'nested fixture' { It 'runs from a subdirectory' { 1 | Should -Be 1 } }`n"
+                'Hidden.Tests.ps1'      = "Describe 'hidden fixture' { It 'runs although hidden' { 1 | Should -Be 1 } }`n"
+                'Skipped.Tests.ps1'     = "# omp-pester: allow-all-skipped needs a resource this fixture does not have`r`n" + $script:ParallelSkippedSuiteBody
+                'Engine.Tests.ps1'      = "Describe 'engine probe' {`n    It 'runs under the parent edition' { `$PSVersionTable.PSEdition | Should -Be '$expectedEdition' }`n    It 'runs as the parent executable' { [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName | Should -Be '$expectedExe' }`n}`n"
+            }
+            Set-HiddenFile -Path (Join-Path $script:sharedGreenTestsDir 'Hidden.Tests.ps1')
+            $script:sharedGreenResult = Invoke-ParallelRunnerAgainst -TestsPath $script:sharedGreenTestsDir -MaxParallel 2
+        }
+    }
+    AfterAll {
+        Remove-TestDirectory -Path $script:sharedGreenTestsDir
     }
 
     It 'Runs two suites in parallel and prints per-suite seconds and totals' {
@@ -85,51 +106,23 @@ Describe 'run-script-tests parallel: green fixtures' {
 
     It 'Runs a nested suite in parallel and counts it' {
         Skip-UnlessPinnedPesterSeedAvailable
-        $testsDir = New-SuiteFixture -Files @{
-            'Good.Tests.ps1'        = $script:ParallelPassingSuiteBody
-            'nested/Deep.Tests.ps1' = "Describe 'nested fixture' { It 'runs from a subdirectory' { 1 | Should -Be 1 } }`n"
-        }
-        try {
-            $result = Invoke-ParallelRunnerAgainst -TestsPath $testsDir -MaxParallel 2
-            $result.ExitCode | Should -Be 0
-            $result.Output | Should -Match 'Deep\.Tests\.ps1'
-        }
-        finally {
-            Remove-TestDirectory -Path $testsDir
-        }
+        $result = $script:sharedGreenResult
+        $result.ExitCode | Should -Be 0
+        $result.Output | Should -Match 'Deep\.Tests\.ps1'
     }
 
     It 'Runs a hidden suite in parallel' {
         Skip-UnlessPinnedPesterSeedAvailable
-        $testsDir = New-SuiteFixture -Files @{
-            'Good.Tests.ps1'   = $script:ParallelPassingSuiteBody
-            'Hidden.Tests.ps1' = "Describe 'hidden fixture' { It 'runs although hidden' { 1 | Should -Be 1 } }`n"
-        }
-        try {
-            Set-HiddenFile -Path (Join-Path $testsDir 'Hidden.Tests.ps1')
-            $result = Invoke-ParallelRunnerAgainst -TestsPath $testsDir -MaxParallel 2
-            $result.ExitCode | Should -Be 0
-            $result.Output | Should -Match 'Hidden\.Tests\.ps1'
-        }
-        finally {
-            Remove-TestDirectory -Path $testsDir
-        }
+        $result = $script:sharedGreenResult
+        $result.ExitCode | Should -Be 0
+        $result.Output | Should -Match 'Hidden\.Tests\.ps1'
     }
 
     It 'Honors an allow-all-skipped exception in parallel with a visible warning' {
         Skip-UnlessPinnedPesterSeedAvailable
-        $testsDir = New-SuiteFixture -Files @{
-            'Good.Tests.ps1'    = $script:ParallelPassingSuiteBody
-            'Skipped.Tests.ps1' = "# omp-pester: allow-all-skipped needs a resource this fixture does not have`r`n" + $script:ParallelSkippedSuiteBody
-        }
-        try {
-            $result = Invoke-ParallelRunnerAgainst -TestsPath $testsDir -MaxParallel 2
-            $result.ExitCode | Should -Be 0
-            $result.Output | Should -Match 'WARNING: .*Skipped\.Tests\.ps1.*needs a resource this fixture does not have'
-        }
-        finally {
-            Remove-TestDirectory -Path $testsDir
-        }
+        $result = $script:sharedGreenResult
+        $result.ExitCode | Should -Be 0
+        $result.Output | Should -Match 'WARNING: .*Skipped\.Tests\.ps1.*needs a resource this fixture does not have'
     }
 
     It 'Runs children under the same engine as the parent' {
@@ -137,20 +130,9 @@ Describe 'run-script-tests parallel: green fixtures' {
         # The probe fixture asserts the parent engine values, so a child on the
         # wrong engine turns its own suite red and this gate with it. Run this
         # proof under powershell.exe and, when installed, under pwsh.
-        $expectedEdition = $PSVersionTable.PSEdition
-        $expectedExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-        $testsDir = New-SuiteFixture -Files @{
-            'Good.Tests.ps1'   = $script:ParallelPassingSuiteBody
-            'Engine.Tests.ps1' = "Describe 'engine probe' {`n    It 'runs under the parent edition' { `$PSVersionTable.PSEdition | Should -Be '$expectedEdition' }`n    It 'runs as the parent executable' { [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName | Should -Be '$expectedExe' }`n}`n"
-        }
-        try {
-            $result = Invoke-ParallelRunnerAgainst -TestsPath $testsDir -MaxParallel 2
-            $result.ExitCode | Should -Be 0
-            $result.Output | Should -Match 'Engine\.Tests\.ps1'
-        }
-        finally {
-            Remove-TestDirectory -Path $testsDir
-        }
+        $result = $script:sharedGreenResult
+        $result.ExitCode | Should -Be 0
+        $result.Output | Should -Match 'Engine\.Tests\.ps1'
     }
 
     It 'Runs sequentially with -MaxParallel 1 and starts no child process' {
@@ -173,23 +155,31 @@ Describe 'run-script-tests parallel: red fixtures' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'PesterBootstrap.TestHelpers.ps1')
         . (Join-Path $PSScriptRoot 'PesterParallelRunner.TestHelpers.ps1')
+        # Parallel merging reports every guard rather than exiting at the first
+        # one, so failure, empty and all-skipped evidence can share one launch.
+        $script:sharedRedTestsDir = $null
+        $script:sharedRedResult = $null
+        if (Test-PinnedPesterSeedAvailable) {
+            $marker = 'OMP-PARALLEL-7f3a9c1e'
+            $script:sharedRedTestsDir = New-SuiteFixture -Files @{
+                'Good.Tests.ps1'    = $script:ParallelPassingSuiteBody
+                'Failing.Tests.ps1' = "Describe 'parallel failure' { It 'fails' { 'actual-$marker' | Should -Be 'expected-$marker' } }`n"
+                'Empty.Tests.ps1'   = "Describe 'emptied' { }`n"
+                'Skipped.Tests.ps1' = $script:ParallelSkippedSuiteBody
+            }
+            $script:sharedRedResult = Invoke-ParallelRunnerAgainst -TestsPath $script:sharedRedTestsDir -MaxParallel 2
+        }
+    }
+    AfterAll {
+        Remove-TestDirectory -Path $script:sharedRedTestsDir
     }
 
     It 'Fails red when one suite fails next to a passing one' {
         Skip-UnlessPinnedPesterSeedAvailable
-        $testsDir = New-SuiteFixture -Files @{
-            'Good.Tests.ps1'    = $script:ParallelPassingSuiteBody
-            'Failing.Tests.ps1' = $script:ParallelFailingSuiteBody
-        }
-        try {
-            $result = Invoke-ParallelRunnerAgainst -TestsPath $testsDir -MaxParallel 2
-            $result.ExitCode | Should -Be 1
-            $result.Output | Should -Match "GATE FAIL: parallel child .*overall Pester result 'Failed', FailedCount 1"
-            $result.Output | Should -Match 'Failing\.Tests\.ps1'
-        }
-        finally {
-            Remove-TestDirectory -Path $testsDir
-        }
+        $result = $script:sharedRedResult
+        $result.ExitCode | Should -Be 1
+        $result.Output | Should -Match "GATE FAIL: parallel child .*overall Pester result 'Failed', FailedCount 1"
+        $result.Output | Should -Match 'Failing\.Tests\.ps1'
     }
 
     It 'Fails red when a child process is killed mid-run' {
@@ -232,36 +222,21 @@ Describe 'run-script-tests parallel: red fixtures' {
 
     It 'Fails red when one suite runs zero tests next to a passing one' {
         Skip-UnlessPinnedPesterSeedAvailable
-        $testsDir = New-SuiteFixture -Files @{
-            'Good.Tests.ps1'  = $script:ParallelPassingSuiteBody
-            'Empty.Tests.ps1' = "Describe 'emptied' { }`n"
-        }
-        try {
-            $result = Invoke-ParallelRunnerAgainst -TestsPath $testsDir -MaxParallel 2
-            $result.ExitCode | Should -Be 1
-            $result.Output | Should -Match 'GATE FAIL'
-            $result.Output | Should -Match 'Empty\.Tests\.ps1'
-        }
-        finally {
-            Remove-TestDirectory -Path $testsDir
-        }
+        $result = $script:sharedRedResult
+        $result.ExitCode | Should -Be 1
+        $result.Output | Should -Match 'GATE FAIL'
+        $result.Output | Should -Match 'Empty\.Tests\.ps1'
+        $result.Output | Should -Match 'GATE FAIL: 1 suite file\(s\) ran zero tests'
     }
 
     It 'Fails red when every test in one suite is skipped next to a passing suite' {
         Skip-UnlessPinnedPesterSeedAvailable
-        $testsDir = New-SuiteFixture -Files @{
-            'Good.Tests.ps1'    = $script:ParallelPassingSuiteBody
-            'Skipped.Tests.ps1' = $script:ParallelSkippedSuiteBody
-        }
-        try {
-            $result = Invoke-ParallelRunnerAgainst -TestsPath $testsDir -MaxParallel 2
-            $result.ExitCode | Should -Be 1
-            $result.Output | Should -Match 'GATE FAIL: .*passed no test'
-            $result.Output | Should -Match 'Skipped\.Tests\.ps1'
-        }
-        finally {
-            Remove-TestDirectory -Path $testsDir
-        }
+        $result = $script:sharedRedResult
+        $result.ExitCode | Should -Be 1
+        $result.Output | Should -Match 'GATE FAIL: .*passed no test'
+        $result.Output | Should -Match 'Skipped\.Tests\.ps1'
+        $result.Output | Should -Match 'GATE FAIL: 3 suite file\(s\) passed no test'
+        $result.Output | Should -Match 'Skipped\.Tests\.ps1 \(skipped: 1, not run: 0\)'
     }
 
     It 'Prints the failing child log content into the parent output' {
@@ -271,19 +246,10 @@ Describe 'run-script-tests parallel: red fixtures' {
         # parent output proves the child log tail was printed, not just the
         # GATE FAIL line pointing at a TEMP file that is gone on CI.
         $marker = 'OMP-PARALLEL-7f3a9c1e'
-        $testsDir = New-SuiteFixture -Files @{
-            'Good.Tests.ps1'    = $script:ParallelPassingSuiteBody
-            'Failing.Tests.ps1' = "Describe 'parallel failure' { It 'fails' { 'actual-$marker' | Should -Be 'expected-$marker' } }`n"
-        }
-        try {
-            $result = Invoke-ParallelRunnerAgainst -TestsPath $testsDir -MaxParallel 2
-            $result.ExitCode | Should -Be 1
-            $result.Output | Should -Match $marker
-            $result.Output | Should -Match '===== child \d+ log '
-        }
-        finally {
-            Remove-TestDirectory -Path $testsDir
-        }
+        $result = $script:sharedRedResult
+        $result.ExitCode | Should -Be 1
+        $result.Output | Should -Match $marker
+        $result.Output | Should -Match '===== child \d+ log '
     }
 
     It 'Fails red when a suite is renamed away from *.Tests.ps1' {

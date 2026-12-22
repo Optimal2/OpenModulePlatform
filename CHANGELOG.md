@@ -184,6 +184,12 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   drift assertions in `Validate-SharedScripts` share one guard run. Every test
   keeps its name and asserts the same thing.
 
+- **Consolidated Pester fixtures.** Bootstrap and parallel-runner tests share
+  compatible child launches and restore fixtures, while Check 11 reuses build
+  output only for byte-identical archived inputs beneath its call-counting test
+  shim. All original test names and assertions remain, with extra guard counts
+  where shared output would otherwise hide a scenario-specific failure.
+
 - **Recalibrated parallel Pester weights.** The canonical runner now partitions
   suites by rounded median durations from three measured runs, and a regression
   test rejects weights for suites missing from the tests inventory.

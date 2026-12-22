@@ -692,19 +692,90 @@ function New-DotnetCallCounter {
     <#
     .SYNOPSIS
     Creates a directory holding a dotnet.cmd shim that appends one line per
-    call to LogPath and then forwards to the real dotnet.exe. Prepend the
-    returned directory to PATH to count how many dotnet builds the validator
-    performs in-process; restore PATH afterwards.
+    validator-requested call to LogPath. The shim forwards changed build inputs
+    to the real dotnet.exe and reuses output only when the archived source bytes
+    and stable build arguments are identical. Prepend the returned directory to
+    PATH; restore PATH afterwards. The call count still proves the validator's
+    one-/two-build branch, while unchanged parent builds avoid repeated compile
+    work across the Check 11 fixtures.
     #>
     param(
-        [Parameter(Mandatory = $true)][string]$LogPath
+        [Parameter(Mandatory = $true)][string]$LogPath,
+        [Parameter(Mandatory = $true)][string]$CacheRoot
     )
 
     $realDotnet = @(Get-Command dotnet -CommandType Application | ForEach-Object { $_.Source } | Where-Object { $_ -like '*.exe' } | Select-Object -First 1)
     if ($realDotnet.Count -eq 0) { throw 'dotnet.exe was not found on PATH; the Check 11 build-count probe needs it.' }
     $shimDir = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-dotnet-shim-' + [Guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory -Path $shimDir -Force
-    $shim = "@echo off`r`necho call>>`"$LogPath`"`r`n`"$($realDotnet[0])`" %*`r`n"
+    $null = New-Item -ItemType Directory -Path $CacheRoot -Force
+    $engineExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+
+    $cacheScript = @'
+$ErrorActionPreference = 'Stop'
+$buildArguments = @($args)
+if ($buildArguments.Count -lt 2 -or [string]$buildArguments[0] -ne 'build') { throw 'The Check 11 dotnet shim expects dotnet build followed by a project path.' }
+$projectPath = [System.IO.Path]::GetFullPath([string]$buildArguments[1])
+$projectDirectory = Split-Path -Parent $projectPath
+$repositoryRoot = Split-Path -Parent $projectDirectory
+$outputRoot = ''
+$stableArguments = @('build')
+for ($i = 2; $i -lt $buildArguments.Count; $i++) {
+    $argument = [string]$buildArguments[$i]
+    if ($argument -eq '-o' -or $argument -eq '--output') {
+        $i++
+        if ($i -ge $buildArguments.Count) { throw 'The Check 11 dotnet shim found an output option without a path.' }
+        $outputRoot = [string]$buildArguments[$i]
+        continue
+    }
+    if ($argument.StartsWith('-p:PathMap=', [System.StringComparison]::OrdinalIgnoreCase)) {
+        continue
+    }
+    $stableArguments += $argument
+}
+if ([string]::IsNullOrWhiteSpace($outputRoot)) { throw 'The Check 11 dotnet shim requires an explicit output root.' }
+
+# Key every archived input byte, not timestamps or GUID-bearing paths. README
+# changes therefore get a real build too, while the identical parent commit is
+# served from the cache across independent validator fixtures.
+$keyMaterial = New-Object System.Text.StringBuilder
+$files = @(Get-ChildItem -LiteralPath $repositoryRoot -Recurse -Force -File | Sort-Object -Property FullName)
+foreach ($file in $files) {
+    $relative = $file.FullName.Substring($repositoryRoot.Length).TrimStart('\', '/').Replace('\', '/')
+    $fileHash = Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256
+    [void]$keyMaterial.Append($relative).Append(':').Append($fileHash.Hash).Append("`n")
+}
+[void]$keyMaterial.Append('ARGS:').Append(($stableArguments -join "`0"))
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $keyBytes = [System.Text.Encoding]::UTF8.GetBytes($keyMaterial.ToString())
+    $contentKey = ([System.BitConverter]::ToString($sha.ComputeHash($keyBytes))).Replace('-', '').ToLowerInvariant()
+}
+finally {
+    $sha.Dispose()
+    $keyMaterial = $null
+}
+$cacheOutput = Join-Path (Join-Path $env:OMP_TEST_DOTNET_CACHE $contentKey) 'output'
+if (Test-Path -LiteralPath (Join-Path $cacheOutput 'OpenModulePlatform.Web.Shared.dll') -PathType Leaf) {
+    $null = New-Item -ItemType Directory -Path $outputRoot -Force
+    Get-ChildItem -LiteralPath $cacheOutput -Force | Copy-Item -Destination $outputRoot -Recurse -Force
+    Write-Host "Check 11 test shim: reusing build output for content key $contentKey"
+    exit 0
+}
+
+& $env:OMP_TEST_REAL_DOTNET @buildArguments
+$buildExitCode = $LASTEXITCODE
+if ($buildExitCode -ne 0) { exit $buildExitCode }
+if (-not (Test-Path -LiteralPath (Join-Path $outputRoot 'OpenModulePlatform.Web.Shared.dll') -PathType Leaf)) {
+    throw 'The real dotnet build did not emit OpenModulePlatform.Web.Shared.dll.'
+}
+$null = New-Item -ItemType Directory -Path $cacheOutput -Force
+Get-ChildItem -LiteralPath $outputRoot -Force | Copy-Item -Destination $cacheOutput -Recurse -Force
+exit 0
+'@
+    $cacheScriptPath = Join-Path $shimDir 'dotnet-cache-shim.ps1'
+    [System.IO.File]::WriteAllText($cacheScriptPath, $cacheScript, [System.Text.UTF8Encoding]::new($false))
+    $shim = "@echo off`r`necho call>>`"$LogPath`"`r`nset `"OMP_TEST_DOTNET_CACHE=$CacheRoot`"`r`nset `"OMP_TEST_REAL_DOTNET=$($realDotnet[0])`"`r`n`"$engineExe`" -NoProfile -NonInteractive -File `"$cacheScriptPath`" %*`r`nexit /b %ERRORLEVEL%`r`n"
     [System.IO.File]::WriteAllText((Join-Path $shimDir 'dotnet.cmd'), $shim, [System.Text.Encoding]::ASCII)
     return $shimDir
 }

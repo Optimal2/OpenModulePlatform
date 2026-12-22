@@ -186,3 +186,110 @@ function Initialize-GitFixture {
 $script:FailingSuiteBody = "Describe 'must not run' { It 'fails' { 1 | Should -Be 2 } }`n"
 # A suite whose only test is skipped.
 $script:SkippedSuiteBody = "Describe 'all skipped' { It 'is skipped' -Skip { 1 | Should -Be 1 } }`n"
+
+function Get-SharedRestoreFixture {
+    <#
+    .SYNOPSIS
+    Runs one cold restore and one warm invocation for the three restore Its.
+    The cold result proves both empty-cache restore and global-version
+    precedence; the warm result proves reuse. The fixture is created lazily so
+    an unavailable offline seed still lets each original skip rule decide.
+    #>
+    $existing = Get-Variable -Name SharedRestoreFixture -Scope Script -ErrorAction SilentlyContinue
+    if ($existing) {
+        return $existing.Value
+    }
+
+    $cache = New-TestDirectory
+    $cold = Invoke-PesterBootstrap -CacheRoot $cache
+    $warm = Invoke-PesterBootstrap -CacheRoot $cache
+    $script:SharedRestoreFixture = [pscustomobject]@{
+        CacheRoot = $cache
+        Cold = $cold
+        Warm = $warm
+    }
+    return $script:SharedRestoreFixture
+}
+
+function Remove-SharedRestoreFixture {
+    $existing = Get-Variable -Name SharedRestoreFixture -Scope Script -ErrorAction SilentlyContinue
+    if ($existing) {
+        Remove-TestDirectory -Path $existing.Value.CacheRoot
+        Remove-Variable -Name SharedRestoreFixture -Scope Script -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-SharedRenamedRunnerResult {
+    # One visible and one hidden renamed suite in the same launch. Both are
+    # required: sharing only the hidden file would no longer prove that an
+    # ordinary visible renamed suite is rejected.
+    $existing = Get-Variable -Name SharedRenamedRunnerFixture -Scope Script -ErrorAction SilentlyContinue
+    if ($existing) {
+        return $existing.Value.Result
+    }
+
+    $testsDir = New-SuiteFixture -Files @{
+        'Good.Tests.ps1'          = $script:PassingSuiteBody
+        'Renamed.Test.ps1'        = $script:PassingSuiteBody
+        'hidden/Renamed.Test.ps1' = $script:PassingSuiteBody
+    }
+    Set-HiddenFile -Path (Join-Path $testsDir 'hidden\Renamed.Test.ps1')
+    $result = Invoke-RunnerAgainst -TestsPath $testsDir
+    $script:SharedRenamedRunnerFixture = [pscustomobject]@{ TestsPath = $testsDir; Result = $result }
+    return $result
+}
+
+function Get-SharedNonGitRunnerResult {
+    # A single green launch carries every compatible non-git inventory shape:
+    # nested suites, helpers, ignored build/dependency folders, a hidden suite
+    # and a reason-bearing all-skipped suite.
+    $existing = Get-Variable -Name SharedNonGitRunnerFixture -Scope Script -ErrorAction SilentlyContinue
+    if ($existing) {
+        return $existing.Value.Result
+    }
+
+    $testsDir = New-SuiteFixture -Files @{
+        'Good.Tests.ps1'                         = "Describe 'with helpers' { BeforeAll { . (Join-Path `$PSScriptRoot 'Good.TestHelpers.ps1') }; It 'uses the helper' { Get-FixtureValue | Should -Be 42 } }`n"
+        'Good.TestHelpers.ps1'                   = "function Get-FixtureValue { 42 }`n"
+        'nested/Deep.Tests.ps1'                  = "Describe 'nested fixture' { It 'runs from a subdirectory' { 1 | Should -Be 1 } }`n"
+        'Ui/bin/Debug/net8.0/playwright.ps1'     = "Write-Output 'generated'`n"
+        'Ui/bin/Debug/net8.0/Copied.Tests.ps1'   = $script:FailingSuiteBody
+        'Ui/obj/Generated.ps1'                   = "Write-Output 'generated'`n"
+        'node_modules/some-package/install.ps1'  = "Write-Output 'dependency'`n"
+        'Hidden.Tests.ps1'                       = "Describe 'hidden fixture' { It 'runs although hidden' { 1 | Should -Be 1 } }`n"
+        'Skipped.Tests.ps1'                      = "# omp-pester: allow-all-skipped needs a resource this fixture does not have`r`n" + $script:SkippedSuiteBody
+    }
+    Set-HiddenFile -Path (Join-Path $testsDir 'Hidden.Tests.ps1')
+    $result = Invoke-RunnerAgainst -TestsPath $testsDir
+    $script:SharedNonGitRunnerFixture = [pscustomobject]@{ TestsPath = $testsDir; Result = $result }
+    return $result
+}
+
+function Get-SharedSkippedRunnerResult {
+    # Empty.Tests.ps1 stays in its own sequential launch: the runner's empty-
+    # container guard exits before the all-skipped guard, so combining them
+    # would hide the two skip assertions. These two skip cases are compatible.
+    $existing = Get-Variable -Name SharedSkippedRunnerFixture -Scope Script -ErrorAction SilentlyContinue
+    if ($existing) {
+        return $existing.Value.Result
+    }
+
+    $testsDir = New-SuiteFixture -Files @{
+        'Good.Tests.ps1'      = $script:PassingSuiteBody
+        'Skipped.Tests.ps1'   = $script:SkippedSuiteBody
+        'NoReason.Tests.ps1'  = "# omp-pester: allow-all-skipped`n" + $script:SkippedSuiteBody
+    }
+    $result = Invoke-RunnerAgainst -TestsPath $testsDir
+    $script:SharedSkippedRunnerFixture = [pscustomobject]@{ TestsPath = $testsDir; Result = $result }
+    return $result
+}
+
+function Remove-SharedRunnerFixtures {
+    foreach ($name in @('SharedRenamedRunnerFixture', 'SharedNonGitRunnerFixture', 'SharedSkippedRunnerFixture')) {
+        $existing = Get-Variable -Name $name -Scope Script -ErrorAction SilentlyContinue
+        if ($existing) {
+            Remove-TestDirectory -Path $existing.Value.TestsPath
+            Remove-Variable -Name $name -Scope Script -ErrorAction SilentlyContinue
+        }
+    }
+}
