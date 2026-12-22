@@ -67,10 +67,19 @@ function Start-DriftStubServer {
                 $status = 404
                 $location = ''
                 $body = 'stub: no route'
+                $hang = $false
                 if ($null -ne $entry) {
                     $status = [int]$entry.status
                     if ($null -ne $entry.location) { $location = [string]$entry.location }
                     if ($null -ne $entry.body) { $body = [string]$entry.body }
+                    if ($null -ne $entry.hang) { $hang = [bool]$entry.hang }
+                }
+                if ($hang) {
+                    # The request was accepted and logged, but no response bytes
+                    # are sent. The timeout test is the last stub-server test;
+                    # AfterAll stops this job and closes the listener.
+                    Start-Sleep -Seconds 120
+                    continue
                 }
                 $response = $context.Response
                 $response.StatusCode = $status

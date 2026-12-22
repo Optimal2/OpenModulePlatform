@@ -40,13 +40,17 @@
 #   200, 301, 302, 401, 403 -> Started. A 3xx here is the login redirect or a
 #     canonical-path redirect, and 401/403 means the pipeline is alive and
 #     demanding authentication: the app started.
+#   404                     -> NotReached (the status code is recorded). The
+#     server answered at the derived base path, but a 404 there does not prove
+#     that the request reached the app. NotReached blocks convergence and the
+#     run exits non-zero.
 #   500-599                 -> NotHealthy (the status code is recorded).
 #   any other HTTP status (other 1xx/3xx/4xx, for example 303, 307, 308, 400,
-#     404, 405) -> Responded (the status code is recorded). The app answered,
-#     so it started; the status is simply outside the started set (an auth app
-#     with no root route answers 400, a gateway that needs a query answers
-#     404). Responded does not block convergence and does not change the exit
-#     code; the human-readable output still lists these apps with their code.
+#     405) -> Responded (the status code is recorded). The app answered, so it
+#     started; the status is simply outside the started set (an auth app with
+#     no root route can answer 400). Responded does not block convergence and
+#     does not change the exit code; the human-readable output still lists
+#     these apps with their code.
 #   no response (connection refused, DNS failure, timeout, TLS failure) or no
 #     resolvable URL -> Unmeasured. Unknown is not healthy: like every other
 #     UNVERIFIABLE row in this script it counts against convergence, and the
@@ -224,15 +228,19 @@ function Join-WebAppProbeUrl {
     return $prefix + '/' + $route
 }
 
-# Classifies one HTTP status code. Returns @{ HealthClass; Unexpected }: codes
-# outside the started set and outside 500-599 (other 1xx/3xx/4xx) are classed
-# Responded with Unexpected = $true: the app answered, so it started, and the
-# unexpected status is recorded (the caller records the code) without blocking
-# convergence.
+# Classifies one HTTP status code. Returns @{ HealthClass; Unexpected }: a 404
+# at the derived base path is NotReached because the server can answer without
+# the request reaching the app. Other codes outside the started set and outside
+# 500-599 (other 1xx/3xx/4xx) are classed Responded with Unexpected = $true: the
+# app answered, so it started, and the unexpected status is recorded without
+# blocking convergence.
 function Get-WebAppHealthClass {
     param([int]$StatusCode)
     if ($StatusCode -in @(200, 301, 302, 401, 403)) {
         return [pscustomobject]@{ HealthClass = 'Started'; Unexpected = $false }
+    }
+    if ($StatusCode -eq 404) {
+        return [pscustomobject]@{ HealthClass = 'NotReached'; Unexpected = $true }
     }
     if ($StatusCode -ge 500 -and $StatusCode -le 599) {
         return [pscustomobject]@{ HealthClass = 'NotHealthy'; Unexpected = $false }
@@ -266,6 +274,7 @@ function Invoke-WebAppProbe {
             $classification = Get-WebAppHealthClass -StatusCode $code
             $reason = if ($classification.HealthClass -eq 'Started') { '' }
                 elseif ($classification.HealthClass -eq 'Responded') { 'Responded with an unexpected status; the app answered, so it started.' }
+                elseif ($classification.HealthClass -eq 'NotReached') { 'The derived base path returned 404; the app was not reached.' }
                 else { 'Server error.' }
             return [pscustomobject]@{
                 HttpStatusCode = $code
@@ -351,9 +360,10 @@ function Get-DriftExitCode {
 
 # Folds web health into the convergence verdict. Started and Responded change
 # nothing (the app answered; Responded only means the status is outside the
-# started set and is still listed in the output); NotHealthy fails with the
-# recorded code; Unmeasured fails as unknown (UNVERIFIABLE philosophy: a gate
-# that cannot reach an app must not pass it).
+# started set and is still listed in the output); NotReached fails with the 404
+# code because the derived base path did not prove that the app was reached;
+# NotHealthy fails with the recorded code; Unmeasured fails as unknown
+# (UNVERIFIABLE philosophy: a gate that cannot reach an app must not pass it).
 # Returns @{ Converged; Notes }.
 function Merge-WebAppHealth {
     param(
@@ -368,7 +378,11 @@ function Merge-WebAppHealth {
             continue
         }
         $merged = $false
-        if ($entry.HealthClass -eq 'NotHealthy') {
+        if ($entry.HealthClass -eq 'NotReached') {
+            $mergedNotes += ("{0}: web app '{1}' was not reached at its derived base path (HTTP {2}) -- the response does not prove that the app started." -f `
+                $entry.HostKey, $entry.AppInstanceKey, $entry.HttpStatusCode)
+        }
+        elseif ($entry.HealthClass -eq 'NotHealthy') {
             $suffix = if ($entry.Reason) { ' ' + $entry.Reason } else { '' }
             $mergedNotes += ("{0}: web app '{1}' is not healthy (HTTP {2}.{3})" -f `
                 $entry.HostKey, $entry.AppInstanceKey, $entry.HttpStatusCode, $suffix)

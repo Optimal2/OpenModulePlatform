@@ -89,8 +89,14 @@ Describe 'drift web health: URL resolution and status classification' {
         $classification.HealthClass | Should -Be 'NotHealthy'
     }
 
+    It 'Classifies 404 on the derived base path as NotReached' {
+        $classification = Get-WebAppHealthClass -StatusCode 404
+        $classification.HealthClass | Should -Be 'NotReached'
+        $classification.Unexpected | Should -Be $true
+    }
+
     It 'Classifies <Code> outside the started set as Responded' -TestCases @(
-        @{ Code = 303 }, @{ Code = 307 }, @{ Code = 308 }, @{ Code = 400 }, @{ Code = 404 }, @{ Code = 405 }
+        @{ Code = 303 }, @{ Code = 307 }, @{ Code = 308 }, @{ Code = 400 }, @{ Code = 405 }
     ) {
         param($Code)
         $classification = Get-WebAppHealthClass -StatusCode $Code
@@ -108,12 +114,23 @@ Describe 'drift web health: URL resolution and status classification' {
 
     It 'Merges Responded as converged and keeps the exit code at 0' {
         $entries = @(
-            [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'a'; HealthClass = 'Responded'; HttpStatusCode = 404; Reason = 'Responded with an unexpected status; the app answered, so it started.' }
+            [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'a'; HealthClass = 'Responded'; HttpStatusCode = 400; Reason = 'Responded with an unexpected status; the app answered, so it started.' }
         )
         $merged = Merge-WebAppHealth -Converged $true -Notes @() -WebHealth $entries
         $merged.Converged | Should -Be $true
         @($merged.Notes).Count | Should -Be 0
         Get-DriftExitCode -Converged $merged.Converged | Should -Be 0
+    }
+
+    It 'Merges NotReached as not converged and records the 404 code' {
+        $entries = @(
+            [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'a'; HealthClass = 'NotReached'; HttpStatusCode = 404; Reason = 'The derived base path returned 404; the app was not reached.' }
+        )
+        $merged = Merge-WebAppHealth -Converged $true -Notes @() -WebHealth $entries
+        $merged.Converged | Should -Be $false
+        $merged.Notes -join "`n" | Should -Match 'HTTP 404'
+        $merged.Notes -join "`n" | Should -Match 'not reached'
+        Get-DriftExitCode -Converged $merged.Converged | Should -Be 2
     }
 
     It 'Lists Responded apps with their HTTP code in the human-readable output' {
@@ -129,12 +146,12 @@ Describe 'drift web health: URL resolution and status classification' {
             WorkerIssues = @()
             WebHealth = @(
                 [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'app-ok'; HealthClass = 'Started'; HttpStatusCode = 200; Reason = '' }
-                [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'app-missing'; HealthClass = 'Responded'; HttpStatusCode = 404; Reason = 'Responded with an unexpected status; the app answered, so it started.' }
+                [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'app-badreq'; HealthClass = 'Responded'; HttpStatusCode = 400; Reason = 'Responded with an unexpected status; the app answered, so it started.' }
             )
         }
         $output = (& { Write-Snapshot -Snapshot $snapshot } 6>&1 | Out-String)
         $output | Should -Match 'Responded apps'
-        $output | Should -Match "stub: web app 'app-missing' responded with HTTP 404"
+        $output | Should -Match "stub: web app 'app-badreq' responded with HTTP 400"
     }
 
     It 'Merges NotHealthy as not converged and records the code' {
@@ -183,6 +200,7 @@ Describe 'drift web health: HTTP probe against a stub server' {
             down      = @{ status = 503; body = 'unavailable' }
             badreq    = @{ status = 400; body = 'bad request' }
             missing   = @{ status = 404; body = 'no such page' }
+            timeout   = @{ status = 200; body = 'never sent'; hang = $true }
         }
         $script:stubJob = Start-DriftStubServer -Port $script:port `
             -RoutesJson ($routes | ConvertTo-Json -Depth 4 -Compress) `
@@ -244,19 +262,30 @@ Describe 'drift web health: HTTP probe against a stub server' {
         $probe.HttpStatusCode | Should -Be 503
     }
 
-    It 'Probes 404 and 400 as Responded and keeps the run converged (exit 0)' {
+    It 'Probes 404 on the derived base path as NotReached and blocks convergence (exit 2)' {
         $rows = @(
             [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'app-missing'; BaseUrl = ''; RoutePath = 'missing'; PublicUrl = ''; InstallationName = '' }
+        )
+        $health = @(Get-WebAppHealth -ProbeRows $rows -TimeoutSeconds 10 -BaseUrlOverride $script:base)
+        $health.Count | Should -Be 1
+        $health[0].HealthClass | Should -Be 'NotReached'
+        $health[0].HttpStatusCode | Should -Be 404
+        $health[0].Reason | Should -Match 'not reached'
+        $merged = Merge-WebAppHealth -Converged $true -Notes @() -WebHealth $health
+        $merged.Converged | Should -Be $false
+        $merged.Notes -join "`n" | Should -Match 'HTTP 404'
+        Get-DriftExitCode -Converged $merged.Converged | Should -Be 2
+    }
+
+    It 'Probes 400 as Responded and keeps the run converged (exit 0)' {
+        $rows = @(
             [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'app-badreq'; BaseUrl = ''; RoutePath = 'badreq'; PublicUrl = ''; InstallationName = '' }
         )
         $health = @(Get-WebAppHealth -ProbeRows $rows -TimeoutSeconds 10 -BaseUrlOverride $script:base)
-        $health.Count | Should -Be 2
+        $health.Count | Should -Be 1
         $health[0].HealthClass | Should -Be 'Responded'
-        $health[0].HttpStatusCode | Should -Be 404
+        $health[0].HttpStatusCode | Should -Be 400
         $health[0].Reason | Should -Match 'Responded with an unexpected status'
-        $health[1].HealthClass | Should -Be 'Responded'
-        $health[1].HttpStatusCode | Should -Be 400
-        $health[1].Reason | Should -Match 'Responded with an unexpected status'
         $merged = Merge-WebAppHealth -Converged $true -Notes @() -WebHealth $health
         $merged.Converged | Should -Be $true
         @($merged.Notes).Count | Should -Be 0
@@ -264,9 +293,9 @@ Describe 'drift web health: HTTP probe against a stub server' {
     }
 
     It 'Records an unexpected status as Responded with a fixed reason' {
-        $probe = Invoke-WebAppProbe -Url ('{0}/missing' -f $script:base) -TimeoutSeconds 10
+        $probe = Invoke-WebAppProbe -Url ('{0}/badreq' -f $script:base) -TimeoutSeconds 10
         $probe.HealthClass | Should -Be 'Responded'
-        $probe.HttpStatusCode | Should -Be 404
+        $probe.HttpStatusCode | Should -Be 400
         $probe.Reason | Should -Be 'Responded with an unexpected status; the app answered, so it started.'
     }
 
@@ -280,6 +309,22 @@ Describe 'drift web health: HTTP probe against a stub server' {
         $health[0].HttpStatusCode | Should -BeNullOrEmpty
         $merged = Merge-WebAppHealth -Converged $true -Notes @() -WebHealth $health
         $merged.Converged | Should -Be $false
+        Get-DriftExitCode -Converged $merged.Converged | Should -Be 2
+    }
+
+    It 'Times out a listener that accepts but never answers as Unmeasured, never healthy' {
+        $rows = @(
+            [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'app-timeout'; BaseUrl = ''; RoutePath = 'timeout'; PublicUrl = ''; InstallationName = '' }
+        )
+        $health = @(Get-WebAppHealth -ProbeRows $rows -TimeoutSeconds 1 -BaseUrlOverride $script:base)
+        $health.Count | Should -Be 1
+        $health[0].HealthClass | Should -Be 'Unmeasured'
+        $health[0].HttpStatusCode | Should -BeNullOrEmpty
+        $health[0].Reason | Should -Be 'No response within the probe timeout.'
+        Get-DriftStubLog -LogFile $script:logFile | Should -Contain '/timeout'
+        $merged = Merge-WebAppHealth -Converged $true -Notes @() -WebHealth $health
+        $merged.Converged | Should -Be $false
+        $merged.Notes -join "`n" | Should -Match 'unknown is not healthy'
         Get-DriftExitCode -Converged $merged.Converged | Should -Be 2
     }
 }

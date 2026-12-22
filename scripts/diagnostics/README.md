@@ -9,19 +9,21 @@ version picture has been read, it requests each desired web app instance's
 base path once with a single GET and classifies the HTTP status:
 
 - `200`, `301`, `302`, `401`, `403` -> `Started`
+- `404` -> `NotReached` (the status code is recorded). The server answered at
+  the derived base path, but the response does not prove that the request
+  reached the app; for example, the app may actually live at another path.
 - `500`-`599` -> `NotHealthy` (the status code is recorded)
 - no response (connection refused, DNS failure, timeout, TLS failure) or no
   resolvable URL -> `Unmeasured`
 - any other HTTP status (other 1xx/3xx/4xx, for example `303`, `307`, `308`,
-  `400`, `404`, `405`) -> `Responded` (the status code is recorded). The app
-  answered, so it started; the status is outside the started set but does not
-  block convergence and does not change the exit code. The human-readable
-  output lists these apps with their HTTP code so an operator can still see
-  them.
+  `400`, `405`) -> `Responded` (the status code is recorded). The app answered,
+  so it started; the status is outside the started set but does not block
+  convergence and does not change the exit code. The human-readable output
+  lists these apps with their HTTP code so an operator can still see them.
 
-`NotHealthy` and `Unmeasured` count against convergence: the run exits
-non-zero, following the script's UNVERIFIABLE philosophy (a gate that cannot
-reach an app must not certify it). `Started` and `Responded` do not block
+`NotReached`, `NotHealthy` and `Unmeasured` count against convergence: the run
+exits non-zero, following the script's UNVERIFIABLE philosophy (a gate that
+cannot reach an app must not certify it). `Started` and `Responded` do not block
 convergence. The probe follows no redirects, sends no credentials, keeps no
 cookies, and never prints setting values or URLs -- the snapshot carries only
 host key, app instance key, status class, HTTP code, and a fixed-sentence
