@@ -731,6 +731,11 @@ for ($i = 2; $i -lt $buildArguments.Count; $i++) {
     if ($argument.StartsWith('-p:PathMap=', [System.StringComparison]::OrdinalIgnoreCase)) {
         continue
     }
+    if ($argument -eq '-p' -and ($i + 1) -lt $buildArguments.Count -and
+        [string]$buildArguments[$i + 1] -like 'PathMap=*') {
+        $i++
+        continue
+    }
     $stableArguments += $argument
 }
 if ([string]::IsNullOrWhiteSpace($outputRoot)) { throw 'The Check 11 dotnet shim requires an explicit output root.' }
