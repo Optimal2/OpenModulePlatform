@@ -17,6 +17,12 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Added
 
+- **Opt-in To/Today action in the shared range picker.** A host with
+  `data-omp-daterange` can set `data-to-today="true"` to show a localized Today
+  button beside the To field. It changes only the to-date draft, respects the
+  configured calendar and range limits, and leaves hosts without the attribute
+  unchanged.
+
 - **Parallel Pester suites.** `scripts/omp/run-script-tests.ps1` partitions the
   inventoried suites longest-first across 3 hidden, non-interactive child
   processes running under the parent's PowerShell engine by default

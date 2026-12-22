@@ -202,6 +202,10 @@ or input over OMP's own UTC data.
   Empty `omp-calendar-time-zone` content counts as absent and produces no
   warning of its own; an invalid identifier fails explicitly like the other
   sources. Without the tag, every page behaves exactly as before.
+  A range-picker host can opt into `data-to-today="true"` to add a Today button
+  beside the To field. It changes only the to-date draft, uses this calendar
+  zone and the host's `data-min`/`data-max` limits, and applies through the
+  panel's normal Confirm action.
   Do not overwrite `omp-time-zone` to change the picker's calendar: that also
   moves `formatUtc` output, so client-refreshed timestamps would disagree with
   server-rendered ones on the same page.

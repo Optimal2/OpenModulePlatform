@@ -508,6 +508,20 @@
     gap: 8px;
 }
 
+/* Opt-in data-to-today puts a small action beside the To field. The wrapper
+   exists only for hosts that ask for it, leaving every other layout intact. */
+.omp-daterange-panel__to-field {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.omp-daterange-panel__to-today {
+    flex: 0 0 auto;
+    margin: 0;
+    white-space: nowrap;
+}
+
 .omp-daterange-panel__row .omp-datetime__input {
     width: 150px;
 }

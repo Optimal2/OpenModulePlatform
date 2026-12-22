@@ -423,7 +423,7 @@ try {
                     if (Test-Path -LiteralPath $uiResults) {
                         Remove-Item -LiteralPath $uiResults -Recurse -Force
                     }
-                    $uiFilter = 'FullyQualifiedName~ModuleFragmentAuthorizationTests|FullyQualifiedName~ContentEditorRoundTripTests|FullyQualifiedName~ContextGuardModuleTests'
+                    $uiFilter = 'FullyQualifiedName~ModuleFragmentAuthorizationTests|FullyQualifiedName~ContentEditorRoundTripTests|FullyQualifiedName~ContextGuardModuleTests|FullyQualifiedName~RangePickerToTodayTests'
                     dotnet test $uiProject --configuration Release --nologo -v q --no-build -nodeReuse:false -p:UseSharedCompilation=false --filter $uiFilter --logger 'trx;LogFileName=BrowserUi.trx' --results-directory $uiResults
                     if ($LASTEXITCODE -ne 0) { throw "Browser UI tests failed ($LASTEXITCODE)" }
                     & (Join-Path $repoRoot 'scripts\omp\assert-tests-executed.ps1') -ResultsDirectory $uiResults -SuiteName 'Browser UI' -ShowSkipReasons -RequirePerFile -MinimumTrxFiles 1 -RequireTestClassPrefix 'OpenModulePlatform.UiTests.ContextGuardModuleTests' -MinimumClassExecuted 17

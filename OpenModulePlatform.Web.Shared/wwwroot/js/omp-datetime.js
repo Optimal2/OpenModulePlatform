@@ -10,8 +10,8 @@
     "use strict";
 
     var texts = (document.documentElement.lang || "").toLowerCase().indexOf("sv") === 0
-        ? { time: "Tid", clear: "Rensa", reset: "Återställ", now: "Nu", today: "Idag", week: "v.", open: "Öppna kalendern", close: "Stäng kalendern", year: "åååå", presets: "Snabbalternativ", confirm: "Tillämpa", cancel: "Avbryt", dayBack: "En dag tidigare", dayForward: "En dag senare", unsaved: "Du har osparade ändringar.", save: "Spara", discard: "Spara inte", keepEditing: "Fortsätt redigera", timeDone: "Klar" }
-        : { time: "Time", clear: "Clear", reset: "Reset", now: "Now", today: "Today", week: "wk", open: "Open the calendar", close: "Close the calendar", year: "yyyy", presets: "Quick picks", confirm: "Apply", cancel: "Cancel", dayBack: "One day earlier", dayForward: "One day later", unsaved: "You have unsaved changes.", save: "Save", discard: "Don't save", keepEditing: "Continue editing", timeDone: "Done" };
+        ? { time: "Tid", clear: "Rensa", reset: "Återställ", now: "Nu", today: "Idag", toToday: "I dag", toTodayAria: "Sätt slutdatum till i dag", week: "v.", open: "Öppna kalendern", close: "Stäng kalendern", year: "åååå", presets: "Snabbalternativ", confirm: "Tillämpa", cancel: "Avbryt", dayBack: "En dag tidigare", dayForward: "En dag senare", unsaved: "Du har osparade ändringar.", save: "Spara", discard: "Spara inte", keepEditing: "Fortsätt redigera", timeDone: "Klar" }
+        : { time: "Time", clear: "Clear", reset: "Reset", now: "Now", today: "Today", toToday: "Today", toTodayAria: "Set end date to today", week: "wk", open: "Open the calendar", close: "Close the calendar", year: "yyyy", presets: "Quick picks", confirm: "Apply", cancel: "Cancel", dayBack: "One day earlier", dayForward: "One day later", unsaved: "You have unsaved changes.", save: "Save", discard: "Don't save", keepEditing: "Continue editing", timeDone: "Done" };
 
     // The year placeholder follows the page language; its four letters keep
     // the slot positions identical across languages. Segments are digit-index
@@ -795,6 +795,9 @@
     // two-click logic (first click starts, second ends) stands.
     // data-apply-text and
     // data-cancel-text name the two buttons (Apply/Cancel by default).
+    // data-to-today="true" adds an opt-in Today button beside the To field.
+    // It changes only the to-date draft (respecting data-min/data-max), never
+    // the from-date; Confirm applies it like any other field edit.
     // data-precision="minute" gives the two fields a time as well (the
     // datetime mask, values yyyy-mm-ddThh:mm): quick picks and calendar
     // clicks set whole days, 00:00 to 23:59, and the time is typed or, while
@@ -1217,6 +1220,39 @@
             // day with minute precision: 00:00 for the start, 23:59 for the end.
             var fromInput = makeRow(container.getAttribute("data-from-text") || names.from, dayValue(dayOf(seedFrom), seedFrom, "00:00"), "00:00");
             var toInput = makeRow(container.getAttribute("data-to-text") || names.to, dayValue(dayOf(seedTo), seedTo, "23:59"), "23:59");
+
+            // An opted-in host gets a separate To-only Today action. Like a
+            // typed edit or a nudge it changes the draft, not the host values;
+            // Confirm keeps the existing cap and reversed-range behaviour.
+            if (container.getAttribute("data-to-today") === "true") {
+                var toTodayButton = document.createElement("button");
+                toTodayButton.type = "button";
+                toTodayButton.className = "omp-datetime-panel__action omp-daterange-panel__to-today";
+                toTodayButton.textContent = texts.toToday;
+                toTodayButton.setAttribute("aria-label", texts.toTodayAria);
+                toTodayButton.addEventListener("click", function () {
+                    var iso = todayIsoNow();
+                    var cap = maxIso();
+                    var floor = minIso();
+                    if (cap && iso > cap) { iso = cap; }
+                    if (floor && iso < floor) { iso = floor; }
+                    setFieldDate(toInput, dayValue(iso, state(toInput).hidden.value, "23:59"));
+                    cal.pendingStart = null;
+                    cal.hoverIso = null;
+                    cal.year = +iso.slice(0, 4);
+                    cal.month = +iso.slice(5, 7);
+                    renderRangeCalendar();
+                    disarm();
+                    edited();
+                });
+                var toField = toInput.closest(".omp-datetime");
+                var toRow = toInput.closest(".omp-daterange-panel__row");
+                var toFieldWithToday = document.createElement("div");
+                toFieldWithToday.className = "omp-daterange-panel__to-field";
+                toRow.insertBefore(toFieldWithToday, toField);
+                toFieldWithToday.appendChild(toField);
+                toFieldWithToday.appendChild(toTodayButton);
+            }
 
             // --- shared range calendar: click start, click end ------------
             var calHost = document.createElement("div");
