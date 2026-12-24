@@ -12,7 +12,7 @@
     <PackageVersion Include="Microsoft.Data.SqlClient" Version="7.1.2" />
     <PackageVersion Include="Microsoft.SqlServer.TransactSql.ScriptDom" Version="180.154.0" />
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
-    <PackageVersion Include="Microsoft.Playwright" Version="1.65.2" />
+    <PackageVersion Include="Microsoft.Playwright" Version="1.66.1" />
     <PackageVersion Include="Microsoft.Extensions.Configuration.Abstractions" Version="10.0.16" />
     <PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.16" />
     <PackageVersion Include="Microsoft.Extensions.Hosting" Version="10.0.16" />
@@ -21,8 +21,8 @@
     <PackageVersion Include="Microsoft.Extensions.Http" Version="10.0.16" />
     <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.16" />
     <PackageVersion Include="Microsoft.Extensions.Options" Version="10.0.16" />
-    <PackageVersion Include="HtmlSanitizer" Version="11.0.88" />
-    <PackageVersion Include="Markdig" Version="1.6.0" />
+    <PackageVersion Include="HtmlSanitizer" Version="11.0.103" />
+    <PackageVersion Include="Markdig" Version="1.8.0" />
     <!--
       Roslyn/SDK coupling (verified 2026-08-31):
       global.json pins SDK 10.0.404, which ships Roslyn 5.9.
@@ -38,10 +38,10 @@
       Microsoft.CodeAnalysis.Analyzers (RS rule analyzers, PrivateAssets=all)
       is build-time-only and version-independent; it may float freely.
     -->
-    <PackageVersion Include="Microsoft.CodeAnalysis.Analyzers" Version="5.12.0" />
+    <PackageVersion Include="Microsoft.CodeAnalysis.Analyzers" Version="5.13.0" />
     <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.9.0" />
     <PackageVersion Include="Microsoft.CodeAnalysis.CSharp.Analyzer.Testing" Version="1.1.4" />
-    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp.Workspaces" Version="5.12.0" />
+    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp.Workspaces" Version="5.13.0" />
     <PackageVersion Include="NLog.Database" Version="6.2.2" />
     <PackageVersion Include="NLog.Extensions.Hosting" Version="6.3.0" />
     <PackageVersion Include="NLog.Web.AspNetCore" Version="6.3.0" />
