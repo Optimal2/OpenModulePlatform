@@ -92,6 +92,7 @@ WHERE OBJECT_ID(required.SchemaName + N'.' + required.TableName, N'U') IS NULL;
         (N'omp', N'Apps', N'AllowMultipleActiveInstances'),
         (N'omp', N'ModuleDefinitionArtifactCompatibility', N'RelativePathTemplate'),
         (N'omp', N'AppInstances', N'TargetHostTemplateId'),
+        (N'omp', N'AppInstances', N'SourceTemplateAppInstanceId'),
         -- R12-F2. The runtime witness for what a worker is ACTUALLY running. Declared here
         -- because this probe is what the module-definition heal path calls when the package
         -- version is not newer than the installed one (R12-G3): a column that is not named

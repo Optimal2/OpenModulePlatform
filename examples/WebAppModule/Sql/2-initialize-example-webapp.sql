@@ -70,7 +70,8 @@ BEGIN
         ModuleType = N'WebAppModule',
         SchemaName = N'omp_example_webapp',
         Description = N'Web-only example app for OpenModulePlatform',
-        IsEnabled = 1,
+        -- IsEnabled is seeded on INSERT only, here and in the updates below; a
+        -- re-run must not turn on what an operator has turned off.
         SortOrder = 300,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleKey = N'example_webapp';
@@ -103,7 +104,6 @@ BEGIN
     SET DisplayName = N'Example WebApp',
         AppType = N'WebApp',
         Description = N'Web app definition for the web-only example module',
-        IsEnabled = 1,
         SortOrder = 300,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleId = @WebModuleId AND AppKey = N'example_webapp_webapp';
@@ -193,7 +193,6 @@ BEGIN
         ModuleInstanceKey = N'example_webapp',
         DisplayName = N'Example WebApp',
         Description = N'Web-only example module instance',
-        IsEnabled = 1,
         SortOrder = 300,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleInstanceId = @WebModuleInstanceId;
@@ -284,11 +283,10 @@ BEGIN
         AppInstanceKey = N'example_webapp_webapp',
         DisplayName = N'Example WebApp',
         Description = N'Primary web app instance for the example WebAppModule',
-        RoutePath = N'ExampleWebAppModule',
-        InstallationName = N'webapp',
-        IsEnabled = 1,
-        IsAllowed = 1,
-        DesiredState = 1,
+        RoutePath = COALESCE(NULLIF(RoutePath, N''), N'ExampleWebAppModule'),
+        InstallationName = COALESCE(NULLIF(InstallationName, N''), N'webapp'),
+        -- IsEnabled/IsAllowed/DesiredState are seeded on INSERT only; a re-run
+        -- must not start an app instance an operator has stopped.
         SortOrder = 300,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE AppInstanceId = @WebAppInstanceId;

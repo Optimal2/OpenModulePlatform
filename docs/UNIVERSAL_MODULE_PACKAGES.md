@@ -308,6 +308,12 @@ widgets from the current OMP installation. Widget runtime data is exported under
 `widget-data/` as a zip whose inner manifest remaps source `binaryDataId` values
 to the target installation during import.
 
+An export with artifacts fails and names every artifact that is in use or selected
+but has no files in the artifact store; import its package again, or export the
+modules without artifacts. Historical versions without files are left out and named
+in the Portal log. The import/export page also names them the next time it is loaded
+after the export; a long list is cut off there.
+
 Portal exposes the package builder as a normal localized admin page at
 `/admin/universalpackagebuilder`. The standalone tool at
 `tools/universal-package-builder/index.html` creates the same zip format
@@ -424,8 +430,9 @@ Public repositories should not store customer-specific profile files. The
 private installer repository can keep those profiles and pass them to the same
 exporter so every repository follows the same packaging model.
 
-The host profile can carry module-specific segments. Top-level file lists apply
-to the current repository export; `modules.<moduleKey>` applies only when the
+The host profile must contain `targetHostProfile`, unless you pass
+`-TargetHostProfile`; otherwise the export fails. It can also carry
+module-specific segments. Top-level file lists apply to the current repository export; `modules.<moduleKey>` applies only when the
 repository owns that module key:
 
 ```json
@@ -590,12 +597,21 @@ Writer coverage:
 
 4. Leave **Quick import** enabled (default) for normal catch-up. Quick import
    skips objects whose package version is not newer than the version already in
-   the database.
+   the database. An equal artifact version is still completed when configuration
+   rows from its package are missing, so a packaged row that was deleted on
+   purpose is added again; disable the row instead.
 
-5. Disable **Quick import** when you need to:
-   - replace an existing config overlay or host configuration,
-   - roll back a dashboard widget, or
-   - repair an artifact whose version did not change but whose content did.
+5. Disable **Quick import** and turn on the matching replacement option when you
+   need to:
+   - replace an existing config overlay or host configuration: **Replace existing
+     host configs and overlays with same key and version**,
+   - roll back a dashboard widget: **Replace existing dashboard widgets for
+     rollback or repair**, or
+   - repair an artifact whose version did not change but whose content did:
+     **Replace existing artifacts with same identity**.
+
+   The replacement options are off by default and have no effect while Quick
+   import is enabled.
 
 6. Review the status banner for counts and first failures; expand
    **Import details** for the full row list.
@@ -653,14 +669,16 @@ its normalization and render path; until then every importer rejects or skips it
 
 ## Migration Policy
 
-The old object formats remain readable during the transition:
+Two older object formats can still be uploaded on their own through Portal's
+low-level administration pages:
 
-- standalone module definition JSON files
-- standalone artifact package zips
-- legacy module package zips
-- host configuration packages
-- config overlay packages
-- dashboard widget JSON packages
+- standalone module definition JSON files (`/admin/moduledefinitionupload`)
+- standalone artifact package zips (`/admin/artifactupload`)
+
+Portal and HostAgent import host configurations, config overlays, dashboard
+widgets, and widget runtime data only as items inside a universal module package.
+Legacy module package zips are not accepted, and the HostAgent import folder
+accepts only universal module packages.
 
 New tooling should prefer universal module packages for exchange between
 repositories, the HostAgent import folder, Portal import, and installation

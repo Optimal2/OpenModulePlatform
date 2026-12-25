@@ -225,17 +225,26 @@ For a manifest envelope:
 - each declared `configurationFiles` entry is read as UTF-8 text
 - `relativePath` becomes the deployed file path relative to the artifact root,
   except for the web app retirement declaration described below
-- the imported files replace the artifact's current
-  `omp.ArtifactConfigurationFiles` rows; the packaged content is also stored as
+- the imported files replace the artifact's package-delivered
+  `omp.ArtifactConfigurationFiles` rows (rows with a `PackageFileContent`
+  baseline); rows without a baseline that the package does not ship, such as
+  operator-created files, are kept. The packaged content is also stored as
   the row's pristine `PackageFileContent` baseline
 - importing the same artifact identity with the same payload hash is still
   allowed to update configuration-file rows from the package; the immutable
   artifact payload is left unchanged. Rows whose packaged content is unchanged
   against the stored baseline keep their operator-edited `FileContent` and
-  `IsEnabled` values instead of being overwritten
+  `IsEnabled` values instead of being overwritten. A row without a baseline also
+  keeps both values and gets the packaged content as its baseline, so any
+  difference counts as an operator edit from then on. If the packaged file has
+  changed against the baseline, the package file wins, also over an operator
+  edit, and the row is enabled. The import result names the rows that were kept
+  without a baseline and the operator edits that the package replaced
 - when a new artifact version is registered with packaged configuration files,
-  import runs a three-way carry-forward against the latest previous artifact in
-  the same app/package-type/target slot: if the previous row was
+  import runs a three-way carry-forward against the artifact that the
+  installation currently uses in the same app/package-type/target slot (or, if no
+  such artifact has configuration rows, against the newest operator-edited row per
+  file among all previous enabled versions): if the previous row was
   operator-edited and the packaged file is unchanged against that row's
   baseline, the operator content follows the new version automatically. If the
   packaged file changed over an operator edit, the package file wins and the
@@ -263,7 +272,7 @@ are rejected.
 
 To declare settings intentionally removed from `appsettings.json`, add a
 `configurationFiles` entry with `relativePath` set to
-`appsettings.retired-keys.json` and `sourcePath` pointing to the UTF-8 declaration
+`appsettings.retired-keys.json` and `source` pointing to the UTF-8 declaration
 in the package envelope, outside the payload. The following declaration retires
 a section and a single key.
 

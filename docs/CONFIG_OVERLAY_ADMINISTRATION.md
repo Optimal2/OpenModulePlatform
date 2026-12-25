@@ -1,7 +1,7 @@
 # Administer configuration overlays
 
-Open **System > Installation > Configuration overlays**, or follow the
-Configuration overlays link on Hosts or Import/export. The page route is
+Open **Configuration overlays** in the **Admin quick links** box, or follow the
+Configuration overlays link on Hosts or System > Import/export. The page route is
 `/admin/configoverlays`; `?id=<document-id>` opens an authorized editor.
 Every handler requires the existing Portal administration permission and
 mutations use the normal Razor Pages antiforgery mechanism.

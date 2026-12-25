@@ -20,8 +20,9 @@
     opinion, 2026-10-08). Then enumerates committed scripts via `git
     ls-files` and analyzes them with scripts/omp/PSScriptAnalyzerSettings.psd1.
 
-    Exits 1 when any diagnostic of Severity Error or Warning is found, so the
-    script can be used as a local grind and as a CI gate.
+    Exits 1 when any diagnostic of Severity Error or Warning is found, or when
+    a file has a syntax error, so the script can be used as a local grind and
+    as a CI gate.
 
 .EXAMPLE
     pwsh -File scripts/omp/run-script-analyzer.ps1
@@ -177,8 +178,36 @@ foreach ($file in $files) {
     $diagnostics += @(Invoke-ScriptAnalyzer -Path $file -Settings $settingsPath)
 }
 
+# PSScriptAnalyzer gives syntax errors a severity of their own (ParseError),
+# which the Error/Warning selection in the settings file leaves out, so every
+# file is parsed here. ParseInput, not ParseFile: Windows PowerShell 5.1 reads
+# a file without a BOM as ANSI, which can break valid UTF-8 text.
+$syntaxErrors = @()
+foreach ($file in $files) {
+    $tokens = $null
+    $parseErrors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseInput(
+        [System.IO.File]::ReadAllText($file), [ref]$tokens, [ref]$parseErrors)
+    foreach ($parseError in @($parseErrors)) {
+        $syntaxErrors += [pscustomobject]@{
+            Path    = $file
+            Line    = $parseError.Extent.StartLineNumber
+            Column  = $parseError.Extent.StartColumnNumber
+            Message = $parseError.Message
+        }
+    }
+}
+
 # --- Report -----------------------------------------------------------------
 $gating = @($diagnostics | Where-Object { $_.Severity -in @('Error', 'Warning') })
+
+foreach ($syntaxError in $syntaxErrors) {
+    Write-Host ("ParseError: {0}:{1}:{2} {3}" -f `
+        $syntaxError.Path, `
+        $syntaxError.Line, `
+        $syntaxError.Column, `
+        $syntaxError.Message)
+}
 
 foreach ($diagnostic in $gating) {
     Write-Host ("{0}: {1}:{2}:{3} [{4}] {5}" -f `
@@ -191,12 +220,13 @@ foreach ($diagnostic in $gating) {
 }
 
 Write-Host ''
-Write-Host ("Diagnostics: {0} total, {1} error(s), {2} warning(s)." -f `
+Write-Host ("Diagnostics: {0} total, {1} error(s), {2} warning(s). Syntax errors: {3}." -f `
     $diagnostics.Count, `
     @($gating | Where-Object { $_.Severity -eq 'Error' }).Count, `
-    @($gating | Where-Object { $_.Severity -eq 'Warning' }).Count)
+    @($gating | Where-Object { $_.Severity -eq 'Warning' }).Count, `
+    $syntaxErrors.Count)
 
-if ($gating.Count -gt 0) {
+if ($gating.Count -gt 0 -or $syntaxErrors.Count -gt 0) {
     Write-Host 'Script analyzer grind FAILED. Fix the diagnostics or suppress them with a documented justification.'
     exit 1
 }

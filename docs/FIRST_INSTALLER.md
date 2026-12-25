@@ -19,6 +19,7 @@ The executable runs from an installer package folder:
   OpenModulePlatform.Installer.exe
   hosts\<profile>\bootstrap.json   one or more prepared host profiles
   prereqs\dotnet-hosting-<ver>-win.exe   the hosting bundle for the artifacts' runtime major
+  payload\...                      HostAgent package the profile references
   data\global\...                  artifact payload (as delivered)
 ```
 
@@ -48,9 +49,11 @@ The prerequisite panel shows one green/red line per requirement:
 - IIS web server role; plus Windows Authentication when the profile deploys the
   authentication application, and WebSocket Protocol when it deploys a Blazor
   Server application.
-- ASP.NET Core shared runtime for the artifacts' exact runtime major (read from
-  the payload's `*.runtimeconfig.json` files; .NET never rolls forward across
-  major versions, so only the required major counts) and the
+- ASP.NET Core shared runtime for the required runtime major: the highest major
+  named by unpacked `*.runtimeconfig.json` files under the payload root,
+  otherwise the built-in default 10. Zip packages are not opened, so a package
+  whose payload is only zip files always uses the default. .NET never rolls
+  forward across major versions, so only the required major counts. Also the
   AspNetCoreModuleV2 IIS registration.
 - For an `https` binding with `iisBindingCertificateThumbprint` set: the
   certificate must exist in `LocalMachine\My` **with a private key**. Red

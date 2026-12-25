@@ -23,10 +23,15 @@ their own module sql folders.
 
 Reseed safety: this script is also re-executed by repair/heal runs against
 installations that are already in operation. It must therefore never resurrect
-rows an operator has retired (disabled hosts and deactivated assignments). The
-default mode below keeps every such write insert-only with respect to operator
-state; @AllowBootstrapReseed = 1 is the explicit, logged escape hatch for a
-deliberate manual reseed.
+rows an operator has retired (disabled hosts, deactivated assignments, and
+removed PortalAdmins principals) and never reset operator-edited settings (the
+default instance's name, description and template, and the placement, routing,
+paths and desired state of the core template app instances). The default mode
+below keeps every such write insert-only with respect to operator state.
+Display names, descriptions and sort order of shipped templates, modules, apps
+and template rows are product metadata and are refreshed on every run.
+@AllowBootstrapReseed = 1 is the explicit, logged escape hatch for a deliberate
+manual reseed.
 */
 USE [OpenModulePlatform];
 GO
@@ -97,95 +102,118 @@ END
 -- CK_omp_RolePrincipals_NoBootstrapPlaceholders so this sentinel cannot be
 -- persisted if a different deployment path bypasses the initialization guard.
 
--- Keep bootstrap principal type normalization here even though the setup script
--- also migrates stored legacy values. This script is often patched and executed
--- independently by installers, so it must validate its own input.
-SET @BootstrapPortalAdminPrincipalType =
-    CASE UPPER(LTRIM(RTRIM(@BootstrapPortalAdminPrincipalType)))
-        WHEN N'USER' THEN N'ADUser'
-        WHEN N'ADUSER' THEN N'ADUser'
-        WHEN N'ADGROUP' THEN N'ADGroup'
-        ELSE @BootstrapPortalAdminPrincipalType
-    END;
+-- The bootstrap principal is only needed while PortalAdmins is empty. Later runs
+-- must neither grant the role again to a principal an administrator has removed
+-- nor validate the value: HostAgent and Portal imports reuse a stored principal,
+-- which can be an OMP user id or a SID instead of a Windows account name.
+-- DOMAIN\UserOrGroup is the value of the shipped sample profiles. It names no
+-- account, so an install that ran with it still accepts the corrected profile.
+DECLARE @SeedBootstrapPortalAdmin bit = 1;
 
-IF @BootstrapPortalAdminPrincipalType NOT IN (N'ADUser', N'ADGroup')
+IF @AllowBootstrapReseed = 0
+   AND EXISTS
+   (
+       SELECT 1
+       FROM omp.RolePrincipals rp
+       INNER JOIN omp.Roles r ON r.RoleId = rp.RoleId
+       WHERE r.Name = N'PortalAdmins'
+         AND rp.Principal <> N'DOMAIN\UserOrGroup'
+   )
 BEGIN
-    THROW 51003, 'Set @BootstrapPortalAdminPrincipalType to N''ADUser'' for a Windows user or N''ADGroup'' for a Windows group.', 1;
+    SET @SeedBootstrapPortalAdmin = 0;
 END
 
--- Keep this validation intentionally Windows-principal oriented. The bootstrap
--- principal is seeded into AD-backed RBAC and should be either DOMAIN\Name or
--- UPN form; customer-specific installers patch this literal before execution.
-IF @BootstrapPortalAdminPrincipal <> LTRIM(RTRIM(@BootstrapPortalAdminPrincipal))
+IF @SeedBootstrapPortalAdmin = 1
 BEGIN
-    THROW 51004, 'Bootstrap principal must not contain leading or trailing whitespace.', 1;
+    -- Keep bootstrap principal type normalization here even though the setup script
+    -- also migrates stored legacy values. This script is often patched and executed
+    -- independently by installers, so it must validate its own input.
+    SET @BootstrapPortalAdminPrincipalType =
+        CASE UPPER(LTRIM(RTRIM(@BootstrapPortalAdminPrincipalType)))
+            WHEN N'USER' THEN N'ADUser'
+            WHEN N'ADUSER' THEN N'ADUser'
+            WHEN N'ADGROUP' THEN N'ADGroup'
+            ELSE @BootstrapPortalAdminPrincipalType
+        END;
+
+    IF @BootstrapPortalAdminPrincipalType NOT IN (N'ADUser', N'ADGroup')
+    BEGIN
+        THROW 51003, 'Set @BootstrapPortalAdminPrincipalType to N''ADUser'' for a Windows user or N''ADGroup'' for a Windows group.', 1;
+    END
+
+    -- Keep this validation intentionally Windows-principal oriented. The bootstrap
+    -- principal is seeded into AD-backed RBAC and should be either DOMAIN\Name or
+    -- UPN form; customer-specific installers patch this literal before execution.
+    IF @BootstrapPortalAdminPrincipal <> LTRIM(RTRIM(@BootstrapPortalAdminPrincipal))
+    BEGIN
+        THROW 51004, 'Bootstrap principal must not contain leading or trailing whitespace.', 1;
+    END
+
+    -- Disallow characters that are invalid in Windows/AD account names or risky in
+    -- deployment logs/scripts. Newlines are handled here instead of the trim check
+    -- above because LTRIM/RTRIM are kept for compatibility-style edge trimming.
+    -- Bootstrap accepts only DOMAIN\Name or user@domain.
+    DECLARE @BootstrapPrincipalInvalidCharacters TABLE (Value nvarchar(1) NOT NULL);
+    INSERT INTO @BootstrapPrincipalInvalidCharacters(Value)
+    VALUES(N''''), (N'"'), (N'<'), (N'>'), (N'|'), (N'?'), (N'*'), (N';'), (NCHAR(10)), (NCHAR(13));
+
+    IF EXISTS
+    (
+        SELECT 1
+        FROM @BootstrapPrincipalInvalidCharacters invalid
+        WHERE CHARINDEX(invalid.Value, @BootstrapPortalAdminPrincipal) > 0
+    )
+    BEGIN
+        THROW 51005, 'Bootstrap principal contains characters that are not valid for AD bootstrap values.', 1;
+    END
+
+    DECLARE @BootstrapPrincipalSlashPosition int = CHARINDEX(N'\', @BootstrapPortalAdminPrincipal);
+    DECLARE @BootstrapPrincipalAtPosition int = CHARINDEX(N'@', @BootstrapPortalAdminPrincipal);
+    DECLARE @BootstrapPrincipalSecondSlashPosition int = 0;
+    DECLARE @BootstrapPrincipalSecondAtPosition int = 0;
+
+    IF @BootstrapPrincipalSlashPosition > 0
+    BEGIN
+        SET @BootstrapPrincipalSecondSlashPosition = CHARINDEX(N'\', @BootstrapPortalAdminPrincipal, @BootstrapPrincipalSlashPosition + 1);
+    END
+
+    IF @BootstrapPrincipalAtPosition > 0
+    BEGIN
+        SET @BootstrapPrincipalSecondAtPosition = CHARINDEX(N'@', @BootstrapPortalAdminPrincipal, @BootstrapPrincipalAtPosition + 1);
+    END
+
+    IF @BootstrapPrincipalSlashPosition > 0 AND @BootstrapPrincipalAtPosition > 0
+    BEGIN
+        THROW 51009, 'Bootstrap principal must use either DOMAIN\Name or user@domain form, not both.', 1;
+    END
+
+    IF @BootstrapPrincipalSecondSlashPosition > 0
+    BEGIN
+        THROW 51010, 'Bootstrap principal DOMAIN\Name form must contain exactly one backslash.', 1;
+    END
+
+    IF @BootstrapPrincipalSecondAtPosition > 0
+    BEGIN
+        THROW 51011, 'Bootstrap principal UPN form must contain exactly one at sign.', 1;
+    END
+
+    IF @BootstrapPrincipalSlashPosition = 0 AND @BootstrapPrincipalAtPosition = 0
+    BEGIN
+        THROW 51006, 'Bootstrap principal must use DOMAIN\Name or user@domain form.', 1;
+    END
+
+    IF @BootstrapPrincipalSlashPosition > 0
+        AND (@BootstrapPrincipalSlashPosition = 1 OR @BootstrapPrincipalSlashPosition = LEN(@BootstrapPortalAdminPrincipal))
+    BEGIN
+        THROW 51007, 'Bootstrap principal DOMAIN\Name form is incomplete.', 1;
+    END
+
+    IF @BootstrapPrincipalAtPosition > 0
+        AND (@BootstrapPrincipalAtPosition = 1 OR @BootstrapPrincipalAtPosition = LEN(@BootstrapPortalAdminPrincipal))
+    BEGIN
+        THROW 51008, 'Bootstrap principal UPN form is incomplete.', 1;
+    END
 END
-
--- Disallow characters that are invalid in Windows/AD account names or risky in
--- deployment logs/scripts. Newlines are handled here instead of the trim check
--- above because LTRIM/RTRIM are kept for compatibility-style edge trimming.
--- Bootstrap accepts only DOMAIN\Name or user@domain.
-DECLARE @BootstrapPrincipalInvalidCharacters TABLE (Value nvarchar(1) NOT NULL);
-INSERT INTO @BootstrapPrincipalInvalidCharacters(Value)
-VALUES(N''''), (N'"'), (N'<'), (N'>'), (N'|'), (N'?'), (N'*'), (N';'), (NCHAR(10)), (NCHAR(13));
-
-IF EXISTS
-(
-    SELECT 1
-    FROM @BootstrapPrincipalInvalidCharacters invalid
-    WHERE CHARINDEX(invalid.Value, @BootstrapPortalAdminPrincipal) > 0
-)
-BEGIN
-    THROW 51005, 'Bootstrap principal contains characters that are not valid for AD bootstrap values.', 1;
-END
-
-DECLARE @BootstrapPrincipalSlashPosition int = CHARINDEX(N'\', @BootstrapPortalAdminPrincipal);
-DECLARE @BootstrapPrincipalAtPosition int = CHARINDEX(N'@', @BootstrapPortalAdminPrincipal);
-DECLARE @BootstrapPrincipalSecondSlashPosition int = 0;
-DECLARE @BootstrapPrincipalSecondAtPosition int = 0;
-
-IF @BootstrapPrincipalSlashPosition > 0
-BEGIN
-    SET @BootstrapPrincipalSecondSlashPosition = CHARINDEX(N'\', @BootstrapPortalAdminPrincipal, @BootstrapPrincipalSlashPosition + 1);
-END
-
-IF @BootstrapPrincipalAtPosition > 0
-BEGIN
-    SET @BootstrapPrincipalSecondAtPosition = CHARINDEX(N'@', @BootstrapPortalAdminPrincipal, @BootstrapPrincipalAtPosition + 1);
-END
-
-IF @BootstrapPrincipalSlashPosition > 0 AND @BootstrapPrincipalAtPosition > 0
-BEGIN
-    THROW 51009, 'Bootstrap principal must use either DOMAIN\Name or user@domain form, not both.', 1;
-END
-
-IF @BootstrapPrincipalSecondSlashPosition > 0
-BEGIN
-    THROW 51010, 'Bootstrap principal DOMAIN\Name form must contain exactly one backslash.', 1;
-END
-
-IF @BootstrapPrincipalSecondAtPosition > 0
-BEGIN
-    THROW 51011, 'Bootstrap principal UPN form must contain exactly one at sign.', 1;
-END
-
-IF @BootstrapPrincipalSlashPosition = 0 AND @BootstrapPrincipalAtPosition = 0
-BEGIN
-    THROW 51006, 'Bootstrap principal must use DOMAIN\Name or user@domain form.', 1;
-END
-
-IF @BootstrapPrincipalSlashPosition > 0
-    AND (@BootstrapPrincipalSlashPosition = 1 OR @BootstrapPrincipalSlashPosition = LEN(@BootstrapPortalAdminPrincipal))
-BEGIN
-    THROW 51007, 'Bootstrap principal DOMAIN\Name form is incomplete.', 1;
-END
-
-IF @BootstrapPrincipalAtPosition > 0
-    AND (@BootstrapPrincipalAtPosition = 1 OR @BootstrapPrincipalAtPosition = LEN(@BootstrapPortalAdminPrincipal))
-BEGIN
-    THROW 51008, 'Bootstrap principal UPN form is incomplete.', 1;
-END
-
 
 IF NOT EXISTS (SELECT 1 FROM omp.InstanceTemplates WHERE TemplateKey = N'default')
 BEGIN
@@ -286,13 +314,15 @@ BEGIN
 END
 ELSE
 BEGIN
+    -- Reseed safety: the name, description, template and enabled flag of the
+    -- default instance are operator decisions; only an explicit reseed override
+    -- resets them. A missing template is still filled in because the module
+    -- initialization scripts require the default instance to have one.
     UPDATE omp.Instances
     SET InstanceKey = N'default',
-        DisplayName = N'Default Instance',
-        Description = N'Default OMP instance seeded by the install script',
-        InstanceTemplateId = @DefaultInstanceTemplateId,
-        -- Reseed safety: a disabled default instance is an operator decision;
-        -- only an explicit reseed override may re-enable it.
+        DisplayName = CASE WHEN @AllowBootstrapReseed = 1 THEN N'Default Instance' ELSE DisplayName END,
+        Description = CASE WHEN @AllowBootstrapReseed = 1 THEN N'Default OMP instance seeded by the install script' ELSE Description END,
+        InstanceTemplateId = CASE WHEN @AllowBootstrapReseed = 1 OR InstanceTemplateId IS NULL THEN @DefaultInstanceTemplateId ELSE InstanceTemplateId END,
         IsEnabled = CASE WHEN @AllowBootstrapReseed = 1 THEN CONVERT(bit, 1) ELSE IsEnabled END,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE InstanceId = @DefaultInstanceId;
@@ -351,12 +381,15 @@ END
 
 IF @SeedDefaultHost = 1 AND @DefaultHostId IS NULL
 BEGIN
-    IF @AllowBootstrapReseed = 0
+    IF @DefaultHostKey = N'sample-host'
+       AND @AllowBootstrapReseed = 0
        AND EXISTS (SELECT 1 FROM omp.Hosts WHERE InstanceId = @DefaultInstanceId)
     BEGIN
         -- Fail-closed: host rows exist but all are disabled. The script cannot
         -- tell a fresh install apart from an operational install whose hosts
         -- were retired on purpose, so it refuses to recreate the placeholder.
+        -- A configured host key names a real host and is registered below even
+        -- when the instance already has other hosts.
         PRINT N'OMP core seed: the default instance already has host rows but none are enabled; refusing to recreate the ''' + @DefaultHostKey + N''' placeholder host. Re-enable a real host instead, or rerun with @AllowBootstrapReseed = 1 for a deliberate reseed.';
     END
     ELSE
@@ -553,16 +586,19 @@ BEGIN
     ON target.InstanceTemplateModuleInstanceId = source.InstanceTemplateModuleInstanceId
     AND target.AppInstanceKey = source.AppInstanceKey
     WHEN MATCHED THEN
-        UPDATE SET InstanceTemplateHostId = source.InstanceTemplateHostId,
-                   TargetHostTemplateId = source.TargetHostTemplateId,
+        -- Reseed safety: placement, routing, install location and desired state
+        -- are editable in the Portal and are copied to the runtime app
+        -- instances, so only an explicit reseed override resets them.
+        UPDATE SET InstanceTemplateHostId = CASE WHEN @AllowBootstrapReseed = 1 THEN source.InstanceTemplateHostId ELSE target.InstanceTemplateHostId END,
+                   TargetHostTemplateId = CASE WHEN @AllowBootstrapReseed = 1 THEN source.TargetHostTemplateId ELSE target.TargetHostTemplateId END,
                    AppId = source.AppId,
                    DisplayName = source.DisplayName,
                    Description = source.Description,
-                   RoutePath = source.RoutePath,
-                   PublicUrl = source.PublicUrl,
-                   InstallPath = source.InstallPath,
-                   InstallationName = source.InstallationName,
-                   DesiredState = source.DesiredState,
+                   RoutePath = CASE WHEN @AllowBootstrapReseed = 1 THEN source.RoutePath ELSE target.RoutePath END,
+                   PublicUrl = CASE WHEN @AllowBootstrapReseed = 1 THEN source.PublicUrl ELSE target.PublicUrl END,
+                   InstallPath = CASE WHEN @AllowBootstrapReseed = 1 THEN source.InstallPath ELSE target.InstallPath END,
+                   InstallationName = CASE WHEN @AllowBootstrapReseed = 1 THEN source.InstallationName ELSE target.InstallationName END,
+                   DesiredState = CASE WHEN @AllowBootstrapReseed = 1 THEN source.DesiredState ELSE target.DesiredState END,
                    SortOrder = source.SortOrder,
                    IsEnabled = CASE WHEN @AllowBootstrapReseed = 1 THEN source.IsEnabled ELSE target.IsEnabled END,
                    IsAllowed = CASE WHEN @AllowBootstrapReseed = 1 THEN source.IsAllowed ELSE target.IsAllowed END,
@@ -734,9 +770,11 @@ Examples:
 - PrincipalType N'ADUser' with principal DOMAIN\your.user
 - PrincipalType N'ADGroup' with principal DOMAIN\OMP Portal Admins
 
-The local installer can add more principals after this script runs. This script
-inserts the configured principal if it is missing and intentionally does not
-overwrite existing bootstrap principals.
+The configured principal is inserted only while PortalAdmins has no principals
+other than the DOMAIN\UserOrGroup value of the shipped sample profiles. On an
+installation that already has administrators, add or replace them in the Portal,
+or rerun a manually edited copy with @AllowBootstrapReseed = 1 if no listed
+administrator can sign in.
 
 Do not pass the principal through sqlcmd -v. SQLCMD variables are textual
 substitution before T-SQL parsing, so values containing SQL metacharacters cannot
@@ -747,7 +785,11 @@ literal above.
 -- Repeat the legacy User -> ADUser migration here instead of relying on a shared
 -- stored procedure. The setup script may be run before programmable objects
 -- exist, and installers sometimes rerun only this initialization script after an
--- older deployment.
+-- older deployment. The type is a variable because HostAgent and Portal imports
+-- replace literal ADUser comparisons in this script with the type of the stored
+-- administrator, while this migration always targets ADUser.
+DECLARE @MigratedLegacyPrincipalType nvarchar(50) = N'ADUser';
+
 DELETE legacy
 FROM omp.RolePrincipals legacy
 WHERE legacy.PrincipalType = N'User'
@@ -756,12 +798,12 @@ WHERE legacy.PrincipalType = N'User'
       SELECT 1
       FROM omp.RolePrincipals currentPrincipal
       WHERE currentPrincipal.RoleId = legacy.RoleId
-        AND currentPrincipal.PrincipalType = N'ADUser'
+        AND currentPrincipal.PrincipalType = @MigratedLegacyPrincipalType
         AND currentPrincipal.Principal = legacy.Principal
   );
 
 UPDATE omp.RolePrincipals
-SET PrincipalType = N'ADUser'
+SET PrincipalType = @MigratedLegacyPrincipalType
 WHERE PrincipalType = N'User';
 
 IF NOT EXISTS
@@ -773,7 +815,16 @@ IF NOT EXISTS
       AND Principal = @BootstrapPortalAdminPrincipal
 )
 BEGIN
-    INSERT INTO omp.RolePrincipals(RoleId, PrincipalType, Principal)
-    VALUES(@PortalAdminsRoleId, @BootstrapPortalAdminPrincipalType, @BootstrapPortalAdminPrincipal);
+    IF @SeedBootstrapPortalAdmin = 1
+    BEGIN
+        INSERT INTO omp.RolePrincipals(RoleId, PrincipalType, Principal)
+        VALUES(@PortalAdminsRoleId, @BootstrapPortalAdminPrincipalType, @BootstrapPortalAdminPrincipal);
+
+        PRINT N'OMP core seed: added ' + @BootstrapPortalAdminPrincipalType + N' ''' + @BootstrapPortalAdminPrincipal + N''' to PortalAdmins.';
+    END
+    ELSE
+    BEGIN
+        PRINT N'OMP core seed: PortalAdmins already has principals; the configured bootstrap principal was not added. Manage administrators in the Portal, or rerun with @AllowBootstrapReseed = 1 to add it.';
+    END
 END
 GO

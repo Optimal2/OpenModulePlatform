@@ -15,6 +15,9 @@ namespace OpenModulePlatform.Portal.Pages.Admin;
 /// </summary>
 public sealed class ModuleDefinitionsModel : OmpPortalPageModel
 {
+    // The status message travels in the TempData cookie, so its length is limited.
+    private const int MaxStatusMessageLength = 1800;
+
     private readonly OmpAdminRepository _repo;
     private readonly PortableModulePackageService _packages;
 
@@ -249,6 +252,12 @@ public sealed class ModuleDefinitionsModel : OmpPortalPageModel
             result.ImportedArtifactCount,
             result.FailedArtifactCount);
 
+        // Before the artifact details, so a long list of them cannot push the warnings out.
+        foreach (var warning in result.Warnings.Where(static warning => !string.IsNullOrWhiteSpace(warning)))
+        {
+            message += " " + warning;
+        }
+
         var detailRows = result.Artifacts
             .Where(static item =>
                 string.Equals(item.Status, "Failed", StringComparison.OrdinalIgnoreCase)
@@ -262,7 +271,9 @@ public sealed class ModuleDefinitionsModel : OmpPortalPageModel
             message += " " + T("Artifact import details:") + " " + string.Join(" | ", detailRows);
         }
 
-        return message;
+        return message.Length <= MaxStatusMessageLength
+            ? message
+            : message[..(MaxStatusMessageLength - 3)] + "...";
     }
 
     private static PortableModulePackageImportOptions CreateDefaultImportOptions()

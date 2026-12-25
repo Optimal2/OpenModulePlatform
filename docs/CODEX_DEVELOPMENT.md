@@ -204,8 +204,10 @@ For a publish-only pass:
 .\publish-all.ps1 -Configuration Release -OutputRoot "<omp-root>\Publish\OMP" -Restore -CleanOutput
 ```
 
-Use destructive options such as `-DropDatabase`, `-ClearDatabaseObjects`, or
-`-RemoveRuntimeFiles` only when explicitly requested.
+Use destructive options only when explicitly requested: the bootstrapper's
+`--uninstall`, `--remove-runtime-files` and `--remove-database-objects` (the last
+two are valid only with `--uninstall`), and `-RemoveRuntimeFiles` on the packaged
+`uninstall-hostagent-first.ps1`.
 
 ## SQL Bootstrap Notes
 

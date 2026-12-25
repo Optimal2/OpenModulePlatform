@@ -728,6 +728,68 @@ function Test-SharedProjectFileIsDocumentationOnly {
     return -not ($normalized -match '(^|/)wwwroot/')
 }
 
+function Get-OutOfProjectIncludePaths {
+    <#
+    .SYNOPSIS
+    Returns the repository-relative files and folders that a project includes as
+    Content, None, Compile or EmbeddedResource from outside its own folder. A
+    wildcard include returns the folder in front of the first wildcard. Paths
+    outside the repository are Check 14's jurisdiction and are left out.
+    ProjectPath is a .csproj file or a project folder; a folder without a
+    project file returns nothing.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$ProjectPath,
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot
+    )
+
+    $csproj = Resolve-RepositoryPath -Path $ProjectPath -BasePath $RepositoryRoot
+    if (Test-Path -LiteralPath $csproj -PathType Container) {
+        $foundCsproj = @(Get-ChildItem -LiteralPath $csproj -Filter '*.csproj' -File -ErrorAction SilentlyContinue)
+        if ($foundCsproj.Count -eq 0) {
+            return @()
+        }
+        $csproj = $foundCsproj[0].FullName
+    }
+    if (-not (Test-Path -LiteralPath $csproj -PathType Leaf)) {
+        return @()
+    }
+
+    $csprojDirectory = Split-Path -Parent $csproj
+    $csprojText = [string](Get-Content -LiteralPath $csproj -Raw -Encoding UTF8)
+    $rootPrefix = [System.IO.Path]::GetFullPath($RepositoryRoot).TrimEnd('\', '/') + '\'
+    $paths = [System.Collections.Generic.List[string]]::new()
+    foreach ($includeMatch in [System.Text.RegularExpressions.Regex]::Matches($csprojText, '<(?:Content|None|Compile|EmbeddedResource)\s+[^>]*?Include="([^"]+)"')) {
+        foreach ($includeValue in ($includeMatch.Groups[1].Value -split ';')) {
+            $include = $includeValue.Trim()
+            if (-not $include.StartsWith('..', [StringComparison]::Ordinal) -or $include.Contains('$')) {
+                continue
+            }
+
+            $wildcardAt = $include.IndexOfAny([char[]]@('*', '?'))
+            if ($wildcardAt -ge 0) {
+                $include = $include.Substring(0, $include.LastIndexOfAny([char[]]@('\', '/'), $wildcardAt) + 1)
+            }
+
+            # Not tested for existence: a deleted linked file is a change as well.
+            $fullInclude = [System.IO.Path]::GetFullPath((Join-Path $csprojDirectory $include)).TrimEnd('\', '/') + '\'
+            if (-not $fullInclude.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                continue
+            }
+
+            $relativeInclude = $fullInclude.Substring($rootPrefix.Length).TrimEnd('\')
+            if ($relativeInclude -eq '') {
+                $relativeInclude = '.'
+            }
+            if (-not $paths.Contains($relativeInclude)) {
+                [void]$paths.Add($relativeInclude)
+            }
+        }
+    }
+
+    return $paths.ToArray()
+}
+
 # ---------------------------------------------------------------------------
 # Check 7: Shared project cascade version bumps.
 # ---------------------------------------------------------------------------
@@ -752,15 +814,28 @@ if ($sharedProjects.Count -gt 0 -and $baseRefAvailable) {
         }
 
         $changedFiles = Get-GitChangedFiles -RepositoryRoot $repositoryRoot -BaseRef $baseRef -Path $diffPath -Errors $errors -CheckDescription "Check 7 (shared project cascade) for '$projectPath'"
-        if ($null -eq $changedFiles -or [string]::IsNullOrWhiteSpace($changedFiles)) {
+
+        # Files the shared project links from outside its folder are compiled into
+        # every consumer too. They are named build items, so the documentation-only
+        # exemption below never applies to them.
+        $linkedFilesChanged = $false
+        foreach ($linkedPath in @(Get-OutOfProjectIncludePaths -ProjectPath $projectPath -RepositoryRoot $repositoryRoot)) {
+            $linkedChanges = Get-GitChangedFiles -RepositoryRoot $repositoryRoot -BaseRef $baseRef -Path $linkedPath -Errors $errors -CheckDescription "Check 7 (shared project cascade) for '$projectPath'"
+            if (-not [string]::IsNullOrWhiteSpace($linkedChanges)) {
+                $linkedFilesChanged = $true
+                break
+            }
+        }
+
+        if ([string]::IsNullOrWhiteSpace($changedFiles) -and -not $linkedFilesChanged) {
             continue
         }
 
         # Documentation-only change: no consumer artifact changes, so no bump is
         # required (see "Check 7 documentation-only exemption" above).
-        $changedFileList = @(($changedFiles -split "`r?`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' } | Sort-Object -Unique)
+        $changedFileList = @(([string]$changedFiles -split "`r?`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' } | Sort-Object -Unique)
         $buildRelevantFiles = @($changedFileList | Where-Object { -not (Test-SharedProjectFileIsDocumentationOnly -RelativePath $_) })
-        if ($buildRelevantFiles.Count -eq 0) {
+        if ($buildRelevantFiles.Count -eq 0 -and -not $linkedFilesChanged) {
             $markdownBuildItem = Test-SharedProjectBuildsMarkdown -RepositoryRoot $repositoryRoot -ProjectDirectory $diffPath
             if ($null -eq $markdownBuildItem) {
                 Write-Host "Check 7: shared project '$projectPath' changed only in documentation outside the build output ($($changedFileList -join ', ')); no consumer bump required."
@@ -1180,8 +1255,7 @@ else {
         $isNewFile = [string]::IsNullOrWhiteSpace($baseText)
 
         $headNormalized = ConvertTo-NormalizedSql -SqlText $headText
-        # A file that does not exist at the base ref has no text to normalize or
-        # hash; the mandatory string parameters below reject an empty string.
+        # A file that does not exist at the base ref has no text to normalize or hash.
         $baseNormalized = if ($isNewFile) { '' } else { ConvertTo-NormalizedSql -SqlText $baseText }
 
         $headHash = Get-Sha256Hex -Text $headNormalized
@@ -1482,6 +1556,11 @@ foreach ($manifestDefinition in @($manifest.moduleDefinitions)) {
         # raw disk text, or the declared-form-normalized form.
         $sha256Matches = $false
         foreach ($shaCandidateText in @($embeddedText, $portableText, $normalizedDiskText)) {
+            # Missing or undecodable embedded content is empty and has no hash to compare.
+            if ([string]::IsNullOrEmpty($shaCandidateText)) {
+                continue
+            }
+
             if ([string]::Equals($actualSha256, (Get-Sha256Hex -Text $shaCandidateText), [StringComparison]::Ordinal)) {
                 $sha256Matches = $true
                 break
@@ -1781,9 +1860,13 @@ else {
             }
 
             $relRefDir = $refDir.Substring($repositoryRoot.Length).TrimStart('\', '/')
-            $changedFiles = Get-GitChangedFiles -RepositoryRoot $repositoryRoot -BaseRef $baseRef -Path $relRefDir -Errors $errors -CheckDescription "The referenced-project change check for '$relRefDir'"
-            if ($null -ne $changedFiles -and -not [string]::IsNullOrWhiteSpace($changedFiles)) {
-                [void]$changedRefDirs.Add($relRefDir)
+            # A referenced project also compiles the files it links from outside its folder.
+            foreach ($refWatchPath in @(@($relRefDir) + @(Get-OutOfProjectIncludePaths -ProjectPath $refDir -RepositoryRoot $repositoryRoot))) {
+                $changedFiles = Get-GitChangedFiles -RepositoryRoot $repositoryRoot -BaseRef $baseRef -Path $refWatchPath -Errors $errors -CheckDescription "The referenced-project change check for '$relRefDir'"
+                if ($null -ne $changedFiles -and -not [string]::IsNullOrWhiteSpace($changedFiles)) {
+                    [void]$changedRefDirs.Add($relRefDir)
+                    break
+                }
             }
         }
 
@@ -1875,7 +1958,7 @@ else {
 #   csproj includes ..\tools\universal-package-builder\** into wwwroot. Those
 #   bytes shape the artifact exactly like own source, so this check also
 #   watches every out-of-project Content/None/Compile/EmbeddedResource
-#   include directory that lives inside this repository.
+#   include, a single file or a directory, that lives inside this repository.
 # ---------------------------------------------------------------------------
 $lockstepCheckCount = 0
 $lockstepErrorCount = 0
@@ -1913,49 +1996,17 @@ else {
         [void]$watchPaths.Add($diffPath)
 
         # Watch out-of-project payload inputs as well (see the block comment).
-        $componentCsproj = $null
-        $projectFullPath = Resolve-RepositoryPath -Path $projectPath -BasePath $repositoryRoot
-        if (Test-Path -LiteralPath $projectFullPath -PathType Leaf) {
-            $componentCsproj = $projectFullPath
-        }
-        elseif (Test-Path -LiteralPath $projectFullPath -PathType Container) {
-            $foundCsproj = @(Get-ChildItem -LiteralPath $projectFullPath -Filter '*.csproj' -File -ErrorAction SilentlyContinue)
-            if ($foundCsproj.Count -gt 0) {
-                $componentCsproj = $foundCsproj[0].FullName
+        foreach ($includePath in @(Get-OutOfProjectIncludePaths -ProjectPath $projectPath -RepositoryRoot $repositoryRoot)) {
+            if (-not $watchPaths.Contains($includePath)) {
+                [void]$watchPaths.Add($includePath)
             }
         }
 
-        if ($null -ne $componentCsproj) {
-            $componentCsprojDir = Split-Path -Parent $componentCsproj
-            $componentCsprojText = Get-Content -LiteralPath $componentCsproj -Raw -Encoding UTF8
-            foreach ($includeMatch in [System.Text.RegularExpressions.Regex]::Matches($componentCsprojText, '<(?:Content|None|Compile|EmbeddedResource)\s+[^>]*?Include="([^"]+)"')) {
-                $includeValue = $includeMatch.Groups[1].Value
-                if (-not $includeValue.StartsWith('..') -or $includeValue.Contains('$')) {
-                    continue
-                }
-
-                $includeDir = $includeValue
-                $wildcardAt = $includeDir.IndexOf('*')
-                if ($wildcardAt -ge 0) {
-                    $includeDir = $includeDir.Substring(0, $wildcardAt)
-                }
-
-                $resolvedInclude = [System.IO.Path]::GetFullPath((Join-Path $componentCsprojDir $includeDir))
-                if (-not (Test-Path -LiteralPath $resolvedInclude -PathType Container)) {
-                    continue
-                }
-                if (-not $resolvedInclude.StartsWith($repositoryRoot, [StringComparison]::OrdinalIgnoreCase)) {
-                    continue # outside this repository: Check 14's jurisdiction, not this check's
-                }
-
-                $relativeInclude = $resolvedInclude.Substring($repositoryRoot.Length).TrimStart('\', '/')
-                if (-not $watchPaths.Contains($relativeInclude)) {
-                    [void]$watchPaths.Add($relativeInclude)
-                }
-            }
-        }
-
-        $changedFilesText = ''
+        # Markdown in the project folder but outside wwwroot never reaches the
+        # published payload, so a docs-only change must not force a version bump.
+        # Markdown UNDER wwwroot is payload (dotnet publish copies wwwroot verbatim),
+        # and so is everything the project includes from outside its folder.
+        $changedFiles = [System.Collections.Generic.List[string]]::new()
         $changedFilesFailed = $false
         foreach ($watchPath in $watchPaths) {
             $watchChanges = Get-GitChangedFiles -RepositoryRoot $repositoryRoot -BaseRef $baseRef -Path $watchPath -Errors $errors -CheckDescription "The LOCKSTEP check (Check 13) for '$componentKey'"
@@ -1963,23 +2014,19 @@ else {
                 $changedFilesFailed = $true
                 break
             }
-            if (-not [string]::IsNullOrWhiteSpace($watchChanges)) {
-                $changedFilesText = ($changedFilesText + "`n" + $watchChanges).Trim()
+            foreach ($changedFile in @($watchChanges -split "`n")) {
+                $isUnpublishedMarkdown = $watchPath -eq $diffPath -and
+                    $changedFile.Trim().EndsWith('.md', [StringComparison]::OrdinalIgnoreCase) -and
+                    $changedFile -notmatch '[\\/]wwwroot[\\/]'
+                if (-not [string]::IsNullOrWhiteSpace($changedFile) -and -not $isUnpublishedMarkdown) {
+                    $changedFiles.Add($changedFile)
+                }
             }
         }
         if ($changedFilesFailed) {
             continue
         }
 
-        # Markdown outside wwwroot never reaches the published payload, so a
-        # docs-only change must not force a version bump. Markdown UNDER
-        # wwwroot is payload (dotnet publish copies wwwroot verbatim) and does.
-        $changedFiles = @($changedFilesText -split "`n" | Where-Object {
-            -not [string]::IsNullOrWhiteSpace($_) -and -not (
-                $_.Trim().EndsWith('.md', [StringComparison]::OrdinalIgnoreCase) -and
-                $_ -notmatch '[\\/]wwwroot[\\/]'
-            )
-        })
         if ($changedFiles.Count -eq 0) {
             continue
         }

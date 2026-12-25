@@ -101,6 +101,10 @@
         var d = st.digits;
         if (d.every(function (ch) { return ch === ""; })) { return ""; }
         if (d.some(function (ch) { return ch === ""; })) { return null; }
+        if (st.mode !== "date") {
+            var clock = st.mode === "time" ? 0 : 8;
+            if (+(d[clock] + d[clock + 1]) > 23 || +(d[clock + 2] + d[clock + 3]) > 59) { return null; }
+        }
         if (st.mode === "time") { return d[0] + d[1] + ":" + d[2] + d[3]; }
         var date = d[0] + d[1] + d[2] + d[3] + "-" + d[4] + d[5] + "-" + d[6] + d[7];
         var year = +(d[0] + d[1] + d[2] + d[3]);
@@ -176,8 +180,15 @@
         if (event.key >= "0" && event.key <= "9") {
             event.preventDefault();
             if (slotAllows(st, st.cursor, +event.key)) {
+                // The highlighted segment is replaced, so its old digits go
+                // when its first one is typed. After the last segment is
+                // complete the cursor returns to its start for the same reason.
+                var typed = segmentAt(st, st.cursor);
+                if (st.cursor === typed[0]) {
+                    for (var k = typed[0] + 1; k <= typed[1]; k++) { st.digits[k] = ""; }
+                }
                 st.digits[st.cursor] = event.key;
-                st.cursor = Math.min(st.cursor + 1, st.template.slots.length - 1);
+                st.cursor = st.cursor < st.template.slots.length - 1 ? st.cursor + 1 : typed[0];
                 if (st.digits.every(function (ch) { return ch !== ""; })) { commit(st); } else { render(st); }
                 highlight(st);
             }
@@ -228,13 +239,26 @@
         }
         if (event.key === "Escape") { digitsFromCanonical(st, st.hidden.value); st.cursor = 0; render(st); closePanel(); return; }
         if (event.key === "Tab" || event.key === "Enter") {
-            if (event.key === "Enter") { commit(st); }
+            if (event.key === "Enter") { padSegments(st); commit(st); }
             return;
         }
         if (event.key.length === 1 && !event.ctrlKey && !event.metaKey) { event.preventDefault(); }
     }
 
+    // A single digit in a two-digit part is that number: 2 becomes 02.
+    function padSegments(st) {
+        st.template.segments.forEach(function (segment) {
+            if (segment[1] - segment[0] === 1 && st.digits[segment[0]] !== "" && st.digits[segment[1]] === "") {
+                st.digits[segment[1]] = st.digits[segment[0]];
+                st.digits[segment[0]] = "0";
+                // The part is complete, so the next digit starts it over.
+                if (st.cursor === segment[1]) { st.cursor = segment[0]; }
+            }
+        });
+    }
+
     function onBlurCommit(st) {
+        padSegments(st);
         // A field with a default time (the period popup's minute-precision
         // rows) takes it when the day is typed and the time left empty.
         fillDefaultTime(st);
@@ -1598,6 +1622,7 @@
                 // before anything is read.
                 [fromInput, toInput].forEach(function (input) {
                     var st = state(input);
+                    padSegments(st);
                     fillDefaultTime(st);
                     if (canonicalFromDigits(st) !== null) { commit(st); }
                 });

@@ -62,7 +62,7 @@ function Get-OptionalPropertyValue {
 }
 
 function Get-Sha256Hex {
-    param([Parameter(Mandatory = $true)][string]$Text)
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text)
 
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
     $sha256 = [System.Security.Cryptography.SHA256]::Create()
@@ -76,7 +76,7 @@ function Get-Sha256Hex {
 }
 
 function ConvertTo-PortableModuleDefinitionSql {
-    param([Parameter(Mandatory = $true)][string]$SqlText)
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$SqlText)
 
     # Embedded module-definition SQL runs on the already-selected target
     # database. Keep this normalization in sync with scripts/dev/embed-module-definition-sql.ps1.

@@ -53,9 +53,15 @@ matching concrete `omp.ModuleInstances`/`omp.AppInstances` rows when the
 installation profile, a desired module instance, or a desired app row is
 disabled. The match follows the same key chain the Portal uses to recognize
 template-managed rows, so hand-created runtime rows whose keys do not exist in
-the installation profile are never touched. Removing a desired row does not
-remove or disable the concrete rows it once produced; re-enabling a desired row
-re-enables the concrete rows on the next materialization run.
+the installation profile are never touched. Re-enabling a desired row re-enables
+the concrete rows on the next materialization run.
+
+Deleting a desired app row, or changing its key or the key of its desired module
+instance, also turns off the concrete `omp.AppInstances` row on the next run. The
+row is not deleted. It is then a hand-managed row that an operator can enable
+again. This works through the desired app row recorded in
+`SourceTemplateAppInstanceId`. Module instances have no such record: a concrete
+module instance stays enabled when its desired row is deleted.
 
 ## Implemented Baseline
 
@@ -80,9 +86,7 @@ can target an `IISHost` role while service apps and workers target a
 1. Improve Portal drift/status views so operators can see desired versus
    observed artifact, IIS, service, and worker state in one place.
 2. Add friendlier Portal controls for HostAgent self-upgrade rollout policy.
-3. Make origin tracking between desired topology rows and materialized runtime
-   rows explicit in the database.
-4. Revisit multiple installation profiles only when there is a concrete need to
+3. Revisit multiple installation profiles only when there is a concrete need to
    run several independent OMP installations in one database/runtime set.
 
 ## Script Boundary

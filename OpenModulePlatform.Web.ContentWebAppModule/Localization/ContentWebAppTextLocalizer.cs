@@ -23,6 +23,7 @@ public static class ContentWebAppTextLocalizer
         {
             "A content page with the same slug already exists for this app instance." => localizer["A content page with the same slug already exists for this app instance."],
             "The content page no longer exists." => localizer["The content page no longer exists."],
+            "This content page was changed by someone else since you opened it. Your changes were not saved. Copy your changes, reload the page and try again." => localizer["This content page was changed by someone else since you opened it. Your changes were not saved. Copy your changes, reload the page and try again."],
             _ => null
         };
 

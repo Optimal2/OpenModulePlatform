@@ -394,6 +394,32 @@ internal static class ModuleDefinitionSqlOwnership
             ExplicitVisit((AlterTableStatement)node);
         }
 
+        // The text guards that run after this rule refuse every direct DROP TABLE and
+        // TRUNCATE TABLE, whatever the table, but they blank string literals first and
+        // so never see one inside dynamic SQL. Only that form is reported here.
+        public override void ExplicitVisit(DropTableStatement node)
+        {
+            if (origin is not null)
+            {
+                foreach (var name in node.Objects) CheckName(name, node);
+            }
+            base.ExplicitVisit(node);
+        }
+
+        public override void ExplicitVisit(TruncateTableStatement node)
+        {
+            if (origin is not null) CheckName(node.TableName, node);
+            base.ExplicitVisit(node);
+        }
+
+        // Transferring a table to another schema takes it away from the platform just as
+        // a rename does, and no text guard covers it.
+        public override void ExplicitVisit(AlterSchemaStatement node)
+        {
+            CheckName(node.ObjectName, node);
+            base.ExplicitVisit(node);
+        }
+
         public override void ExplicitVisit(InsertStatement node)
         {
             CheckTarget(node.InsertSpecification.Target, null, node.WithCtesAndXmlNamespaces, node);

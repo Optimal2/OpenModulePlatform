@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Management;
 using System.Runtime.Versioning;
+using System.Security.Cryptography;
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OpenModulePlatform.Artifacts;
@@ -20,6 +22,10 @@ public sealed class ServiceAppDeploymentService
     private readonly IWindowsServiceControl _serviceControl;
     private readonly IServiceProcessRuntimeProbe _processRuntimeProbe;
     private static readonly TimeSpan StartAttemptResetWindow = TimeSpan.FromMinutes(30);
+
+    // One window for the whole directory, so many locked files cannot add up to a long outage.
+    private static readonly TimeSpan RuntimeLocalFileCopyRetryWindow = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan RuntimeLocalFileCopyRetryDelay = TimeSpan.FromMilliseconds(500);
     private readonly ConcurrentDictionary<string, StartAttemptState> _consecutiveStartAttemptsByServiceName = new(StringComparer.OrdinalIgnoreCase);
 
     // Configuration preparation can replace a literal ConnectionStrings:OmpDb on each deploy pass.
@@ -134,6 +140,9 @@ public sealed class ServiceAppDeploymentService
         // installed -- and keep running -- forever. Remove what the platform itself
         // recorded deploying, under the same two-layer discipline as the maintenance
         // cleanup: a decision-time check and a re-validated guard at the deletion point.
+        // Blocked instances (IsAllowed = 0) are absent as well. One that is otherwise wanted
+        // is reported with DesiredState 2, so its service is stopped and its installation is
+        // retained.
         await RemoveDisabledServiceAppServicesAsync(
             hostKey,
             settings,
@@ -364,7 +373,8 @@ public sealed class ServiceAppDeploymentService
                 targetPath,
                 deployment,
                 desiredOverlayInventoryFiles,
-                overlayPayload);
+                overlayPayload,
+                configurationFiles);
             overlayRemovalWarning = overlayRemovalPlan.Warning;
 
             // Already-applied is evaluated before the deployment lock, matching the web app
@@ -571,13 +581,12 @@ public sealed class ServiceAppDeploymentService
             {
                 try
                 {
-                    CleanUpRenamedService(renameCleanup.OldServiceName, oldDirectoryToDelete);
+                    _serviceControl.DeleteService(renameCleanup.OldServiceName);
                     _logger.LogInformation(
-                        "Cleaned up renamed service app runtime. AppInstanceId={AppInstanceId}, OldServiceName={OldServiceName}, OldTargetPath={OldTargetPath}, DeletedOldDirectory={DeletedOldDirectory}, NewServiceName={NewServiceName}, NewTargetPath={NewTargetPath}",
+                        "Removed the old Windows service of a renamed service app. AppInstanceId={AppInstanceId}, OldServiceName={OldServiceName}, OldTargetPath={OldTargetPath}, NewServiceName={NewServiceName}, NewTargetPath={NewTargetPath}",
                         deployment.AppInstanceId,
                         renameCleanup.OldServiceName,
                         renameCleanup.OldTargetPath,
-                        oldDirectoryToDelete is not null,
                         serviceName,
                         targetPath);
                 }
@@ -610,6 +619,43 @@ public sealed class ServiceAppDeploymentService
                         renameCleanup.OldServiceName,
                         renameCleanup.OldTargetPath,
                         directoryOwnershipObjection);
+                }
+
+                if (oldDirectoryToDelete is not null && Directory.Exists(oldDirectoryToDelete))
+                {
+                    // Files the deployment writes itself, and overlay files it would have removed
+                    // from the old directory, must not follow the app to the new one.
+                    var oldOverlayPlan = AppliedOverlayFileReconciler.Plan(
+                        overlayStateRoot,
+                        oldDirectoryToDelete,
+                        deployment,
+                        desiredOverlayInventoryFiles,
+                        overlayPayload);
+                    var managedPaths = configurationFiles
+                        .Select(static file => file.RelativePath)
+                        .Concat(oldOverlayPlan.RemoveEntries.Select(static entry => entry.RelativePath))
+                        .Concat(oldOverlayPlan.RestoreEntries.Select(static entry => entry.RelativePath))
+                        .Select(static path => AppliedOverlayFileReconciler.NormalizeRelative(path))
+                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+                    var preserveWarning = CopyRuntimeLocalFiles(
+                        oldDirectoryToDelete,
+                        targetPath,
+                        settings.ServiceAppDeploymentExcludedEntries,
+                        managedPaths,
+                        cancellationToken);
+                    if (preserveWarning is not null)
+                    {
+                        // The old directory still holds the only copy of something.
+                        oldDirectoryToDelete = null;
+                        deploySetWarning = CombineWarnings(deploySetWarning, preserveWarning);
+                        _logger.LogWarning(
+                            "Runtime-local files of a renamed service app were not all copied; the old directory is kept. AppInstanceId={AppInstanceId}, OldTargetPath={OldTargetPath}, NewTargetPath={NewTargetPath}, Warning={Warning}",
+                            deployment.AppInstanceId,
+                            renameCleanup.OldTargetPath,
+                            targetPath,
+                            preserveWarning);
+                    }
                 }
             }
             else if (renameCleanup.OldServiceName is not null)
@@ -673,7 +719,8 @@ public sealed class ServiceAppDeploymentService
                 deployment,
                 serviceName,
                 serviceIdentity,
-                cancellationToken);
+                keepsCurrentAccountOnFailure: serviceStopped || IsServiceRunning(serviceName),
+                cancellationToken: cancellationToken);
 
             if (settings.StartServiceAfterServiceAppDeployment)
             {
@@ -689,6 +736,13 @@ public sealed class ServiceAppDeploymentService
             if (deploymentCycle.IsCoordinated && !IsServiceRunning(serviceName))
                 throw new InvalidOperationException($"Deployment health check failed: service '{serviceName}' is not Running.");
             deploymentHealthy = true;
+
+            if (oldDirectoryToDelete is not null)
+            {
+                deploySetWarning = CombineWarnings(
+                    deploySetWarning,
+                    RetireRenamedDirectory(settings, deployment, oldDirectoryToDelete, serviceName, cancellationToken));
+            }
 
             if (!string.IsNullOrWhiteSpace(postDeployIdentityCheck.WarningMessage))
             {
@@ -821,7 +875,8 @@ public sealed class ServiceAppDeploymentService
             deployment,
             serviceName,
             serviceIdentity,
-            cancellationToken);
+            keepsCurrentAccountOnFailure: true,
+            cancellationToken: cancellationToken);
         // Publishing Warning here degraded the row out of the already-applied
         // fast path (IsAlreadyApplied requires Succeeded), so the next cycle ran a
         // full redeploy -- stopping and restarting the Windows service -- and the
@@ -898,7 +953,8 @@ public sealed class ServiceAppDeploymentService
 
     /// <summary>
     /// Removes the Windows services of service-app instances that have been switched off
-    /// (IsEnabled = 0 or DesiredState = 0). DesiredState = 2 stops but retains the service.
+    /// (IsEnabled = 0 or DesiredState = 0). DesiredState = 2 stops but retains the service;
+    /// an otherwise wanted instance that is blocked (IsAllowed = 0) is reported that way.
     /// The desired-set query excludes them, so the
     /// deploy loop above never sees them again: the service stayed installed -- and kept
     /// running -- indefinitely, and a manual <c>sc delete</c> was re-created by
@@ -1169,7 +1225,8 @@ public sealed class ServiceAppDeploymentService
     private static string DescribeDisabledReason(DisabledServiceAppServiceDescriptor candidate)
         => !candidate.IsEnabled
             ? (candidate.DesiredState == 0 ? "IsEnabled=0, DesiredState=0" : "IsEnabled=0")
-            : "DesiredState=0";
+            // An instance that was moved to another host is read as desired state 0 as well.
+            : "DesiredState=0, or the instance is no longer assigned to this host";
 
     private static string NormalizeDirectoryPath(string path)
         => Path.GetFullPath(path)
@@ -1463,24 +1520,238 @@ public sealed class ServiceAppDeploymentService
     }
 
     /// <summary>
-    /// Removes the old Windows service, and deletes the old directory only when the caller
-    /// passes one -- a null <paramref name="oldTargetPathToDelete"/> means the path guards
-    /// refused the files, not the service (R12-A1).
+    /// Copies the entries an ordinary upgrade preserves (local settings, logs, App_Data) from
+    /// the directory a renamed service app leaves to the one it moves to. Returns a warning
+    /// naming what was not copied, or <c>null</c> when the old directory holds nothing unique.
     /// </summary>
-    private void CleanUpRenamedService(string oldServiceName, string? oldTargetPathToDelete)
+    /// <remarks>
+    /// Never overwrites a file in the new directory and never follows a reparse point. A
+    /// failure is reported instead of thrown: the old service is already removed, so the
+    /// deployment has to continue.
+    /// </remarks>
+    private static string? CopyRuntimeLocalFiles(
+        string oldDirectory,
+        string newDirectory,
+        IReadOnlyCollection<string> preservedEntries,
+        IReadOnlySet<string> managedPaths,
+        CancellationToken cancellationToken)
     {
-        _serviceControl.DeleteService(oldServiceName);
-
-        // Whether the old path is safe to delete is decided in one place -- rename
-        // evaluation plus the directory-ownership objection above -- and this method is
-        // only reached with a non-null path once both have said yes. The ordinal string
-        // comparison that used to stand here compared unnormalised paths and could not tell
-        // 'C:\a\b' from 'C:\a\.\b', so it looked like a second line of defence without
-        // being one (R7-D5).
-        if (!string.IsNullOrWhiteSpace(oldTargetPathToDelete) && Directory.Exists(oldTargetPathToDelete))
+        var notCopied = new List<string>();
+        var retryUntilUtc = DateTime.UtcNow + RuntimeLocalFileCopyRetryWindow;
+        try
         {
-            Directory.Delete(oldTargetPathToDelete, recursive: true);
+            OmpReparsePointGuard.EnsureNotReparsePoint(oldDirectory, "Renamed service app directory");
+
+            var pending = new Stack<string>();
+            pending.Push(oldDirectory);
+            while (pending.TryPop(out var directory))
+            {
+                foreach (var entry in new DirectoryInfo(directory).EnumerateFileSystemInfos())
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var isDirectory = entry.Attributes.HasFlag(FileAttributes.Directory);
+                    var isReparsePoint = entry.Attributes.HasFlag(FileAttributes.ReparsePoint);
+                    if (isDirectory && !isReparsePoint)
+                    {
+                        pending.Push(entry.FullName);
+                    }
+
+                    var relativePath = Path.GetRelativePath(oldDirectory, entry.FullName);
+                    if (!IsPreservedEntry(relativePath, preservedEntries)
+                        || OverlayReservedPaths.IsReserved(relativePath)
+                        || managedPaths.Contains(AppliedOverlayFileReconciler.NormalizeRelative(relativePath)))
+                    {
+                        continue;
+                    }
+
+                    if (isReparsePoint
+                        || !TryCopyRuntimeLocalEntry(entry, isDirectory, newDirectory, relativePath, retryUntilUtc, cancellationToken))
+                    {
+                        notCopied.Add(relativePath);
+                    }
+                }
+            }
         }
+        catch (Exception ex) when (IsExpectedDeploymentFailure(ex))
+        {
+            return $"The local files in the previous directory '{oldDirectory}' could not all be read ({ex.Message}). The directory was kept; copy the missing files to '{newDirectory}' manually.";
+        }
+
+        if (notCopied.Count == 0)
+        {
+            return null;
+        }
+
+        const int NamedLimit = 5;
+        var named = string.Join(", ", notCopied.Take(NamedLimit));
+        if (notCopied.Count > NamedLimit)
+        {
+            named += $" (and {notCopied.Count - NamedLimit} more)";
+        }
+
+        return $"Local files in the previous directory '{oldDirectory}' were not copied to '{newDirectory}' because they are links, are locked or already exist there with other content: {named}. The previous directory was kept.";
+    }
+
+    private static bool TryCopyRuntimeLocalEntry(
+        FileSystemInfo entry,
+        bool isDirectory,
+        string newDirectory,
+        string relativePath,
+        DateTime retryUntilUtc,
+        CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            try
+            {
+                var target = DeploymentPath.CombineUnderRoot(newDirectory, relativePath, "Runtime-local file path");
+                OmpReparsePointGuard.EnsureNoReparsePointInPath(target, newDirectory, "Runtime-local file path");
+                if (isDirectory)
+                {
+                    Directory.CreateDirectory(target);
+                    return true;
+                }
+
+                var existing = new FileInfo(target);
+                if (existing.Exists)
+                {
+                    // File.Copy keeps the last-write time, so an interrupted deployment that
+                    // is repeated recognizes its own copies.
+                    var source = new FileInfo(entry.FullName);
+                    return existing.Length == source.Length
+                        && existing.LastWriteTimeUtc == source.LastWriteTimeUtc;
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(entry.FullName, target, overwrite: false);
+                return true;
+            }
+            catch (Exception ex) when (DateTime.UtcNow < retryUntilUtc && ex is IOException or UnauthorizedAccessException)
+            {
+                // The process of a service that just stopped can hold its files a moment longer.
+                if (cancellationToken.WaitHandle.WaitOne(RuntimeLocalFileCopyRetryDelay))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+            }
+            catch (Exception ex) when (IsExpectedDeploymentFailure(ex))
+            {
+                return false;
+            }
+        }
+    }
+
+    // Must match what ArtifactDirectoryMirror leaves alone in a deployment target.
+    private static bool IsPreservedEntry(string relativePath, IReadOnlyCollection<string> preservedEntries)
+    {
+        var normalized = relativePath.Replace('\\', '/').Trim('/');
+        var firstSegment = normalized.Split('/')[0];
+        var fileName = Path.GetFileName(normalized);
+        foreach (var entry in preservedEntries)
+        {
+            if (string.IsNullOrWhiteSpace(entry))
+            {
+                continue;
+            }
+
+            var pattern = entry.Replace('\\', '/').Trim('/');
+            if (pattern.EndsWith("/*", StringComparison.Ordinal))
+            {
+                pattern = pattern[..^2];
+            }
+
+            if (string.Equals(firstSegment, pattern, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(normalized, pattern, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            var wildcardParts = pattern.Split('*', 2);
+            if (wildcardParts.Length == 2
+                && fileName.StartsWith(wildcardParts[0], StringComparison.OrdinalIgnoreCase)
+                && fileName.EndsWith(wildcardParts[1], StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Moves the directory a renamed service app has left to the maintenance quarantine, or
+    /// deletes it when the quarantine is switched off. Returns a warning when the directory
+    /// is still there: the renamed app already runs, so housekeeping must not fail it.
+    /// </summary>
+    /// <remarks>
+    /// Whether the directory may be removed at all is decided by the caller: rename evaluation
+    /// plus the directory-ownership objection.
+    /// </remarks>
+    private string? RetireRenamedDirectory(
+        HostAgentSettings settings,
+        ServiceAppDeploymentDescriptor deployment,
+        string oldDirectory,
+        string newServiceName,
+        CancellationToken cancellationToken)
+    {
+        if (!Directory.Exists(oldDirectory))
+        {
+            return null;
+        }
+
+        string failure;
+        try
+        {
+            if (!settings.MaintenanceQuarantine.IsEnabled)
+            {
+                DirectoryDeletion.DeleteWithRetry(oldDirectory, cancellationToken);
+                _logger.LogInformation(
+                    "Deleted the previous directory of a renamed service app. AppInstanceId={AppInstanceId}, OldTargetPath={OldTargetPath}",
+                    deployment.AppInstanceId,
+                    oldDirectory);
+                return null;
+            }
+
+            var quarantineRoot = MaintenanceQuarantine.ResolveRootFor(settings, oldDirectory)
+                ?? MaintenanceQuarantine.ResolveRoot(settings);
+            if (quarantineRoot is null)
+            {
+                failure = "No maintenance quarantine root could be resolved.";
+            }
+            else if (MaintenanceQuarantine.TryMoveToQuarantine(
+                quarantineRoot,
+                oldDirectory,
+                maintenanceFindingId: 0,
+                $"Service app instance {deployment.AppInstanceId:D} was renamed to '{newServiceName}'",
+                DateTime.UtcNow,
+                cancellationToken,
+                out var destination,
+                out var refusal,
+                out _))
+            {
+                _logger.LogInformation(
+                    "Moved the previous directory of a renamed service app to the maintenance quarantine. AppInstanceId={AppInstanceId}, OldTargetPath={OldTargetPath}, QuarantinePath={QuarantinePath}",
+                    deployment.AppInstanceId,
+                    oldDirectory,
+                    destination);
+                return null;
+            }
+            else
+            {
+                failure = refusal;
+            }
+        }
+        catch (Exception ex) when (IsExpectedDeploymentFailure(ex))
+        {
+            failure = ex.Message;
+        }
+
+        _logger.LogWarning(
+            "The previous directory of a renamed service app could not be removed and was left in place. AppInstanceId={AppInstanceId}, OldTargetPath={OldTargetPath}, Reason={Reason}",
+            deployment.AppInstanceId,
+            oldDirectory,
+            failure);
+        return $"The previous directory '{oldDirectory}' of the renamed service app could not be removed and was left in place: {failure}";
     }
 
     private void EnsureWindowsService(
@@ -1516,8 +1787,8 @@ public sealed class ServiceAppDeploymentService
 
     /// <summary>
     /// True when <see cref="EnsureServiceIdentity"/> would change the service logon
-    /// account on this cycle: a configured desired identity, an existing service whose
-    /// account differs, and an automation mode that allows the repair.
+    /// account on this cycle: a configured desired identity with the password it needs, an
+    /// existing service whose account differs, and an automation mode that allows the repair.
     /// </summary>
     private bool IdentityRepairWouldApply(
         HostAgentSettings settings,
@@ -1525,7 +1796,7 @@ public sealed class ServiceAppDeploymentService
         string serviceName,
         ServiceAppIdentityResolution desiredIdentity)
     {
-        if (!desiredIdentity.IsConfigured)
+        if (!desiredIdentity.IsConfigured || LacksRequiredPassword(desiredIdentity))
         {
             return false;
         }
@@ -1545,11 +1816,16 @@ public sealed class ServiceAppDeploymentService
     // Synchronous on purpose: every step is a blocking SCM call. It used to be declared async
     // with nothing to await, and its token was never observed, so a shutdown arriving mid-cycle
     // could still rewrite a service logon account.
+    //
+    // keepsCurrentAccountOnFailure must be false for a service that has not run yet: it is
+    // registered as LocalSystem and must not be started with more rights than configured. A
+    // service under any other account has had an account applied and always keeps it.
     private ServiceIdentityCheckResult EnsureServiceIdentity(
         HostAgentSettings settings,
         ServiceAppDeploymentDescriptor deployment,
         string serviceName,
         ServiceAppIdentityResolution desiredIdentity,
+        bool keepsCurrentAccountOnFailure,
         CancellationToken cancellationToken)
     {
         var automationMode = NormalizeAutomationMode(settings.CredentialStore.AutomationMode);
@@ -1615,24 +1891,45 @@ public sealed class ServiceAppDeploymentService
 
         if (canApply)
         {
-            if (RequiresPassword(desiredIdentity.UserName) && string.IsNullOrWhiteSpace(desiredIdentity.Password))
-            {
-                throw new InvalidOperationException(
-                    $"Windows service '{serviceName}' must run as '{desiredIdentity.UserName}', but HostAgent has no stored password for that account.");
-            }
-
             if (!OperatingSystem.IsWindows())
             {
                 throw new InvalidOperationException("Service app identity repair requires Windows service management.");
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            ApplyDesiredServiceIdentity(settings, serviceName, desiredIdentity);
-            var updatedIdentity = GetServiceStartName(serviceName);
-            if (!AccountsEqual(updatedIdentity, desiredIdentity.UserName))
+            string updatedIdentity;
+            try
             {
-                throw new InvalidOperationException(
-                    $"Windows service '{serviceName}' was configured to run as '{desiredIdentity.UserName}', but Windows still reports '{updatedIdentity}'.");
+                updatedIdentity = ChangeServiceAccount(settings, serviceName, desiredIdentity);
+            }
+            catch (Exception ex) when ((keepsCurrentAccountOnFailure || !AccountsEqual(actualIdentity, "LocalSystem"))
+                && IsExpectedDeploymentFailure(ex)
+                && !AccountsEqual(GetServiceStartName(serviceName), desiredIdentity.UserName))
+            {
+                // Failing the deployment here would take the row off the already-applied fast
+                // path and restart a working service every cycle until the credential is fixed.
+                _logger.LogWarning(
+                    ex,
+                    "Service app identity repair failed; the service keeps its current account. AppInstanceId={AppInstanceId}, ServiceName={ServiceName}, DesiredIdentity={DesiredIdentity}, ActualIdentity={ActualIdentity}",
+                    deployment.AppInstanceId,
+                    serviceName,
+                    NormalizeAccountForAudit(desiredIdentity.UserName),
+                    NormalizeAccountForAudit(actualIdentity));
+
+                return new ServiceIdentityCheckResult(
+                    automationMode,
+                    desiredIdentity.UserName,
+                    actualIdentity,
+                    HostAppIdentityCheckStatuses.ManualActionRequired,
+                    $"{ex.Message} The service keeps its current account '{actualIdentity}' until the configured service identity is corrected.",
+                    Applied: false,
+                    ClearRepairRequest: false);
+            }
+
+            if (IsServiceRunning(serviceName))
+            {
+                StopServiceIfRunning(serviceName, settings.ServiceAppStopTimeoutSeconds);
+                StartServiceIfStopped(serviceName, settings.ServiceAppStartTimeoutSeconds);
             }
 
             _logger.LogInformation(
@@ -1703,22 +2000,23 @@ public sealed class ServiceAppDeploymentService
             return resolvedOverride;
         }
 
-        var usesSelfUpgradeFallback =
-            (string.IsNullOrWhiteSpace(settings.ServiceAppUserName)
-                && !string.IsNullOrWhiteSpace(settings.SelfUpgrade.ServiceAccountName))
-            || (string.IsNullOrWhiteSpace(settings.ServiceAppPassword)
-                && !string.IsNullOrWhiteSpace(settings.SelfUpgrade.ServiceAccountPassword))
-            || (string.IsNullOrWhiteSpace(settings.ServiceAppPasswordCredentialKey)
-                && !string.IsNullOrWhiteSpace(settings.SelfUpgrade.ServiceAccountPasswordCredentialKey));
+        var usesSelfUpgradeAccount = UsesSelfUpgradeAccount(settings);
+        var usesSelfUpgradeFallback = usesSelfUpgradeAccount
+            && ((string.IsNullOrWhiteSpace(settings.ServiceAppUserName)
+                    && !string.IsNullOrWhiteSpace(settings.SelfUpgrade.ServiceAccountName))
+                || (string.IsNullOrWhiteSpace(settings.ServiceAppPassword)
+                    && !string.IsNullOrWhiteSpace(settings.SelfUpgrade.ServiceAccountPassword))
+                || (string.IsNullOrWhiteSpace(settings.ServiceAppPasswordCredentialKey)
+                    && !string.IsNullOrWhiteSpace(settings.SelfUpgrade.ServiceAccountPasswordCredentialKey)));
         var defaultIdentity = new HostAgentServiceAppIdentitySettings
         {
             UserName = string.IsNullOrWhiteSpace(settings.ServiceAppUserName)
                 ? settings.SelfUpgrade.ServiceAccountName
                 : settings.ServiceAppUserName,
-            Password = string.IsNullOrWhiteSpace(settings.ServiceAppPassword)
+            Password = usesSelfUpgradeAccount && string.IsNullOrWhiteSpace(settings.ServiceAppPassword)
                 ? settings.SelfUpgrade.ServiceAccountPassword
                 : settings.ServiceAppPassword,
-            PasswordCredentialKey = string.IsNullOrWhiteSpace(settings.ServiceAppPasswordCredentialKey)
+            PasswordCredentialKey = usesSelfUpgradeAccount && string.IsNullOrWhiteSpace(settings.ServiceAppPasswordCredentialKey)
                 ? settings.SelfUpgrade.ServiceAccountPasswordCredentialKey
                 : settings.ServiceAppPasswordCredentialKey
         };
@@ -1740,7 +2038,18 @@ public sealed class ServiceAppDeploymentService
         var password = identity.Password;
         if (!string.IsNullOrWhiteSpace(identity.PasswordCredentialKey))
         {
-            var credential = await _credentialStore.TryReadCredentialAsync(identity.PasswordCredentialKey, cancellationToken);
+            HostAgentPlainTextCredential? credential;
+            try
+            {
+                credential = await _credentialStore.TryReadCredentialAsync(identity.PasswordCredentialKey, cancellationToken);
+            }
+            catch (Exception ex) when (ex is CryptographicException or FormatException or ArgumentException or JsonException)
+            {
+                throw new InvalidOperationException(
+                    $"Service app credential '{identity.PasswordCredentialKey}' ({source}) could not be read or decrypted from the HostAgent credential store. Store it again on this host with an account and protection scope the HostAgent service can decrypt.",
+                    ex);
+            }
+
             if (credential is null)
             {
                 // A configured key that does not resolve is a broken configuration, the same
@@ -1861,22 +2170,23 @@ public sealed class ServiceAppDeploymentService
             identityCheck.Status,
             identityCheck.ClearRepairRequest);
 
+    /// <summary>
+    /// Changes the registered logon account and returns the account Windows then reports.
+    /// </summary>
+    /// <remarks>
+    /// Does not stop the service: Windows accepts the change while it runs and applies it at
+    /// the next start, so a rejected account costs no downtime.
+    /// </remarks>
     [SupportedOSPlatform("windows")]
-    private void ApplyDesiredServiceIdentity(
+    private string ChangeServiceAccount(
         HostAgentSettings settings,
         string serviceName,
         ServiceAppIdentityResolution desiredIdentity)
     {
-        var actualIdentity = _serviceControl.GetServiceStartName(serviceName);
-        if (actualIdentity is null || AccountsEqual(actualIdentity, desiredIdentity.UserName))
+        if (LacksRequiredPassword(desiredIdentity))
         {
-            return;
-        }
-
-        var wasRunning = IsServiceRunning(serviceName);
-        if (wasRunning)
-        {
-            StopServiceIfRunning(serviceName, settings.ServiceAppStopTimeoutSeconds);
+            throw new InvalidOperationException(
+                $"Windows service '{serviceName}' must run as '{desiredIdentity.UserName}', but HostAgent has no stored password for that account.");
         }
 
         var serviceStartName = NormalizeAccountForSc(desiredIdentity.UserName);
@@ -1886,10 +2196,14 @@ public sealed class ServiceAppDeploymentService
         _serviceControl.ChangeServiceStartAccount(
             serviceName, serviceStartName, serviceStartPassword, settings.UseDelayedAutoStartForCustomAccounts);
 
-        if (wasRunning)
+        var updatedIdentity = GetServiceStartName(serviceName);
+        if (!AccountsEqual(updatedIdentity, desiredIdentity.UserName))
         {
-            StartServiceIfStopped(serviceName, settings.ServiceAppStartTimeoutSeconds);
+            throw new InvalidOperationException(
+                $"Windows service '{serviceName}' was configured to run as '{desiredIdentity.UserName}', but Windows still reports '{updatedIdentity}'.");
         }
+
+        return updatedIdentity;
     }
 
     private bool StopServiceIfRunning(string serviceName, int timeoutSeconds)
@@ -1987,6 +2301,16 @@ public sealed class ServiceAppDeploymentService
         => _serviceControl.GetServiceStartName(serviceName)
             ?? throw new InvalidOperationException($"Windows service '{serviceName}' was not found.");
 
+    /// <summary>
+    /// True when service apps run under the self-upgrade account: either no account is
+    /// configured for them or it is the same one. Only then do the password and credential
+    /// key of the self-upgrade account apply to them.
+    /// </summary>
+    internal static bool UsesSelfUpgradeAccount(HostAgentSettings settings)
+        => string.IsNullOrWhiteSpace(settings.ServiceAppUserName)
+            || (!string.IsNullOrWhiteSpace(settings.SelfUpgrade.ServiceAccountName)
+                && AccountsEqual(settings.ServiceAppUserName, settings.SelfUpgrade.ServiceAccountName));
+
     private static bool AccountsEqual(string actual, string desired)
     {
         var desiredCandidates = NormalizeAccountCandidates(desired);
@@ -2001,23 +2325,19 @@ public sealed class ServiceAppDeploymentService
     private static string NormalizeAccountForComparison(string value)
     {
         var normalized = value.Trim();
-        if (normalized.Equals("LocalSystem", StringComparison.OrdinalIgnoreCase)
-            || normalized.Equals("NT AUTHORITY\\SYSTEM", StringComparison.OrdinalIgnoreCase)
-            || normalized.Equals(".\\LocalSystem", StringComparison.OrdinalIgnoreCase))
-        {
-            return "LocalSystem";
-        }
 
-        if (normalized.Equals("LocalService", StringComparison.OrdinalIgnoreCase)
-            || normalized.Equals("NT AUTHORITY\\LocalService", StringComparison.OrdinalIgnoreCase))
+        // The same spellings as ServiceStartModePolicy.IsBuiltInAccount. Windows displays
+        // these accounts with a space, but the service control manager reports them without.
+        switch (normalized.ToUpperInvariant())
         {
-            return "NT AUTHORITY\\LocalService";
-        }
-
-        if (normalized.Equals("NetworkService", StringComparison.OrdinalIgnoreCase)
-            || normalized.Equals("NT AUTHORITY\\NetworkService", StringComparison.OrdinalIgnoreCase))
-        {
-            return "NT AUTHORITY\\NetworkService";
+            case "LOCALSYSTEM" or ".\\LOCALSYSTEM" or "NT AUTHORITY\\SYSTEM":
+                return "LocalSystem";
+            case "LOCALSERVICE" or ".\\LOCALSERVICE" or "LOCAL SERVICE"
+                or "NT AUTHORITY\\LOCALSERVICE" or "NT AUTHORITY\\LOCAL SERVICE":
+                return "NT AUTHORITY\\LocalService";
+            case "NETWORKSERVICE" or ".\\NETWORKSERVICE" or "NETWORK SERVICE"
+                or "NT AUTHORITY\\NETWORKSERVICE" or "NT AUTHORITY\\NETWORK SERVICE":
+                return "NT AUTHORITY\\NetworkService";
         }
 
         if (normalized.StartsWith(".\\", StringComparison.Ordinal))
@@ -2119,12 +2439,10 @@ public sealed class ServiceAppDeploymentService
     }
 
     private static bool RequiresPassword(string userName)
-    {
-        var normalized = NormalizeAccountForComparison(userName);
-        return !normalized.Equals("LocalSystem", StringComparison.OrdinalIgnoreCase)
-            && !normalized.Equals("NT AUTHORITY\\LocalService", StringComparison.OrdinalIgnoreCase)
-            && !normalized.Equals("NT AUTHORITY\\NetworkService", StringComparison.OrdinalIgnoreCase);
-    }
+        => !ServiceStartModePolicy.IsBuiltInAccount(userName);
+
+    private static bool LacksRequiredPassword(ServiceAppIdentityResolution identity)
+        => RequiresPassword(identity.UserName) && string.IsNullOrWhiteSpace(identity.Password);
 
     private static string NormalizeAutomationMode(string automationMode)
     {

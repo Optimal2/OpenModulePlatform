@@ -148,9 +148,10 @@ explicit or existing versions. Use it for all routine bumps:
 ```
 
 `scripts/bump-component-version.ps1` is deprecated and kept only for backward
-compatibility. It bumps component versions but does not bump repositoryVersion,
-module-definition versions, or compatibleArtifacts.maxVersion, so a normal run
-leaves the repository in a half-bumped state. Do not use it for releases.
+compatibility. It refuses to run without `-AllowDeprecated`. With that switch it
+bumps component versions but not module-definition versions or
+compatibleArtifacts.maxVersion, and normally not repositoryVersion, which leaves
+the repository in a half-bumped state. Do not use it for releases.
 
 ## Local paths
 

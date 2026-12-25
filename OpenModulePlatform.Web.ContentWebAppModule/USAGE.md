@@ -30,6 +30,9 @@ Choose the page content type before editing the body:
   saves Markdown. The visual tab writes back to the stored body only when the
   page was actually edited in it. Editing a Markdown page in the visual tab can
   normalize its formatting, for example rewriting `_text_` as `*text*`.
+  A Markdown page that contains raw HTML tags or comments opens on the source
+  tab with a warning when the visual editor would lose any of them. The same
+  check runs when you switch to the visual tab.
 - `html` opens on the HTML-source tab. A visual tab is offered only when the
   page survives a visual-editor round trip unchanged, compared as parsed DOM
   with whitespace-only differences ignored. An empty page counts as surviving
@@ -67,6 +70,9 @@ comes back as:
 
 Every parameter after the first is then lost. A page that uses any of these
 constructs does not survive the round trip, so it is edited in the source tab.
+For a Markdown page the check covers its raw HTML tags and comments. Markdown
+without raw HTML, including autolinks such as `<https://example.test/>`, still
+opens on the visual tab.
 
 HTML is trusted editor content and is rendered without sanitization. That
 statement is about rendering, not about the visual editor: the two are separate
@@ -108,6 +114,17 @@ The built-in routes normally map to these permission intents:
 - `/content/admin`: edit and administer content pages.
 - `server_report`: read access to the content page still controls whether the
   report can be rendered.
+
+An editor who cannot manage all content can add a report to a page, directly,
+through a shortcode, or through an HTML file, only when one of the editor's
+roles can read an enabled `server_report` page for that report. Reading the
+report through a shortcode on another page does not count. Reports that are
+already on the page can stay. The report picker lists only the reports the
+editor can use.
+
+A save is refused when the page was saved, enabled, or disabled after you
+opened it. The form keeps your text: copy it, reload the page, and make the
+change again.
 
 Roles, role membership, and app-instance permissions are managed in the Portal
 admin UI and seeded by the OMP SQL/install scripts. See
@@ -285,13 +302,15 @@ For an app-artifact packaged report, include the JSON file under:
 ContentReports
 ```
 
-Then publish/install the suite or deploy the app artifact so the file is copied
-to the matching runtime folder:
+Then deploy the app artifact. HostAgent copies the packaged `ContentReports`
+folder to the matching runtime folder:
 
 ```text
-C:\OMP\WebApps\content\App_Data\ContentReports
 C:\OMP\WebApps\content\ContentReports
 ```
+
+HostAgent never copies `App_Data` from an artifact. Place files in the runtime
+`App_Data\ContentReports` folder directly or through a HostAgent file mirror.
 
 For a quick runtime-only test, place the JSON file directly under:
 
@@ -299,7 +318,7 @@ For a quick runtime-only test, place the JSON file directly under:
 C:\OMP\WebApps\content\App_Data\ContentReports
 ```
 
-Runtime-only files can be changed without rebuilding the module, but they may be overwritten by the next publish/install if they are not also present in the source/package.
+Runtime-only files can be changed without rebuilding the module. HostAgent artifact deployments leave `App_Data` untouched, but a HostAgent file mirror configured for the folder can overwrite or remove them.
 
 ## Report JSON Format
 
@@ -543,11 +562,11 @@ The current module status:
 
 When adding a new report that must survive future publishes:
 
-1. Add the JSON file under `OpenModulePlatform.Web.ContentWebAppModule/App_Data/ContentReports`.
+1. Add the JSON file under `OpenModulePlatform.Web.ContentWebAppModule/ContentReports` (HostAgent does not copy `App_Data` from an artifact).
 2. Add any extra database names to the host-specific artifact configuration overlay.
 3. Add the same config shape to `scripts/deployment/hostagent-first.config.sample.psd1` when the new option should be documented for future environments.
 4. Run the HostAgent-first installer or let HostAgent rematerialize the app.
-5. Verify the file exists under `C:\OMP\WebApps\content\App_Data\ContentReports`.
+5. Verify the file exists under `C:\OMP\WebApps\content\ContentReports`.
 6. Verify the runtime allowlist in `C:\OMP\WebApps\content\appsettings.Production.json`.
 7. Open the content page or embedded shortcode page in the browser.
 

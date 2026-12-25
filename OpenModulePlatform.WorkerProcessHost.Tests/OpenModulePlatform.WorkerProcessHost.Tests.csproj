@@ -25,6 +25,12 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Shared test support, linked rather than copied (see tests/shared). -->
+    <Compile Include="..\tests\shared\WindowsFactAttribute.cs" Link="TestSupport\WindowsFactAttribute.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Using Include="Xunit" />
+    <Using Include="OpenModulePlatform.TestSupport" />
   </ItemGroup>
 </Project>

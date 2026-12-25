@@ -407,6 +407,9 @@ public sealed class BannersModel : OmpPortalPageModel
             .Where(roleId => roleId.HasValue)
             .Select(roleId => roleId!.Value)
             .ToList();
+        // A banner without targets lost its roles; only a stored global target may preselect global.
+        var isGlobal = row.Targets.Any(
+            target => string.Equals(target.TargetType, BannerService.TargetGlobal, StringComparison.OrdinalIgnoreCase));
 
         return new InputModel
         {
@@ -419,7 +422,7 @@ public sealed class BannersModel : OmpPortalPageModel
             ExpiresAt = row.ExpiresAtUtc is { } expires ? _time.ToDisplayTime(expires).DateTime : null,
             StartsAtOccurrence = StoredOccurrence(row.StartsAtUtc),
             ExpiresAtOccurrence = StoredOccurrence(row.ExpiresAtUtc),
-            TargetMode = roleIds.Count > 0 ? TargetModeRoles : TargetModeGlobal,
+            TargetMode = isGlobal ? TargetModeGlobal : TargetModeRoles,
             SelectedRoleIds = roleIds
         };
     }

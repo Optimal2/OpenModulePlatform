@@ -54,6 +54,10 @@ public sealed class ModulePackageImportModel : OmpPortalPageModel
     private readonly IStringLocalizer<PortalResource> _portalLocalizer;
     private readonly ActivityLogWriter _activityLog;
 
+    // An import that has started runs to its end even if the browser disconnects: stopping
+    // halfway would leave a package partly imported. Only an application shutdown stops it.
+    private readonly CancellationToken _importToken;
+
     public ModulePackageImportModel(
         IOptions<WebAppOptions> options,
         RbacService rbac,
@@ -64,7 +68,8 @@ public sealed class ModulePackageImportModel : OmpPortalPageModel
         PortalDeploymentLockService deploymentLocks,
         IMemoryCache cache,
         IStringLocalizer<PortalResource> portalLocalizer,
-        ActivityLogWriter activityLog)
+        ActivityLogWriter activityLog,
+        IHostApplicationLifetime? applicationLifetime = null)
         : base(options, rbac)
     {
         _repo = repo;
@@ -75,6 +80,7 @@ public sealed class ModulePackageImportModel : OmpPortalPageModel
         _cache = cache;
         _portalLocalizer = portalLocalizer;
         _activityLog = activityLog;
+        _importToken = applicationLifetime?.ApplicationStopping ?? CancellationToken.None;
     }
 
     [BindProperty]
@@ -83,7 +89,7 @@ public sealed class ModulePackageImportModel : OmpPortalPageModel
     [BindProperty]
     public UniversalStagedImportInputModel UniversalStagedInput { get; set; } = new();
 
-    [BindProperty(SupportsGet = true)]
+    [BindProperty]
     public UniversalExportInputModel UniversalExportInput { get; set; } = new();
 
     [BindProperty(SupportsGet = true)]
@@ -258,23 +264,52 @@ public sealed class ModulePackageImportModel : OmpPortalPageModel
             foreach (var file in files)
             {
                 sourceName = file.FileName;
-                var result = await _packages.ImportUniversalPackageUploadAsync(
-                    file,
-                    CreateOptions(UniversalUploadInput),
-                    !UniversalUploadInput.QuickImport && UniversalUploadInput.ReplaceExistingConfigObjects,
-                    ct);
+                UniversalPackageImportResult result;
+                try
+                {
+                    result = await _packages.ImportUniversalPackageUploadAsync(
+                        file,
+                        CreateOptions(UniversalUploadInput),
+                        !UniversalUploadInput.QuickImport && UniversalUploadInput.ReplaceExistingConfigObjects,
+                        _importToken);
+                }
+                catch (Exception ex) when (files.Count > 1
+                    && ex is IOException or InvalidDataException or InvalidOperationException or JsonException or SqlException or UnauthorizedAccessException)
+                {
+                    // One unusable file must not hide the results of the others.
+                    await WriteUniversalImportFailedEventAsync(file.FileName, ex, CancellationToken.None);
+                    results.Add(new UniversalPackageImportResult(
+                        file.FileName,
+                        null,
+                        null,
+                        null,
+                        [
+                            new UniversalPackageImportItemResult(
+                                "unknown",
+                                file.FileName,
+                                "Failed",
+                                PortalTextLocalizer.Display(PortalLocalizer, ex.Message))
+                        ]));
+                    continue;
+                }
+
                 results.Add(result);
-                await WriteUniversalImportEventAsync(result, ct);
+                await WriteUniversalImportEventAsync(result, CancellationToken.None);
             }
 
             return ShowUniversalImportResults(results, UniversalUploadInput.QuickImport);
+        }
+        catch (OperationCanceledException ex) when (sourceName is not null)
+        {
+            await WriteUniversalImportFailedEventAsync(sourceName, ex, CancellationToken.None);
+            throw;
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException or JsonException or SqlException or UnauthorizedAccessException)
         {
             if (sourceName is not null)
             {
                 // Only an attempt on an actual file is an event; "no file selected" is not.
-                await WriteUniversalImportFailedEventAsync(sourceName, ex, ct);
+                await WriteUniversalImportFailedEventAsync(sourceName, ex, CancellationToken.None);
             }
 
             ActivePanel = "import-universal";
@@ -381,25 +416,32 @@ public sealed class ModulePackageImportModel : OmpPortalPageModel
         }
 
         SetTitles("Import/export");
+        var importStarted = false;
         try
         {
             await using var deploymentLock = await _deploymentLocks.AcquireUniversalImportLockAsync(
                 User.Identity?.Name,
                 ct);
 
+            importStarted = true;
             var result = await _packages.ImportStagedUniversalPackageAsync(
                 UniversalStagedInput.Token,
                 UniversalStagedInput.SelectedItemPaths,
                 CreateOptions(UniversalStagedInput),
                 !UniversalStagedInput.QuickImport && UniversalStagedInput.ReplaceExistingConfigObjects,
-                ct);
+                _importToken);
 
-            await WriteUniversalImportEventAsync(result, ct);
+            await WriteUniversalImportEventAsync(result, CancellationToken.None);
             return ShowUniversalImportResults([result], UniversalStagedInput.QuickImport);
+        }
+        catch (OperationCanceledException ex) when (importStarted)
+        {
+            await WriteUniversalImportFailedEventAsync(null, ex, CancellationToken.None);
+            throw;
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException or JsonException or SqlException or UnauthorizedAccessException)
         {
-            await WriteUniversalImportFailedEventAsync(null, ex, ct);
+            await WriteUniversalImportFailedEventAsync(null, ex, CancellationToken.None);
             ActivePanel = "import-universal";
             ModelState.AddModelError(string.Empty, PortalTextLocalizer.Display(PortalLocalizer, ex.Message));
             await LoadAsync(ct);
@@ -506,7 +548,7 @@ public sealed class ModulePackageImportModel : OmpPortalPageModel
         return LegacyPortableFormatDisabled();
     }
 
-    public async Task<IActionResult> OnGetExportUniversal(CancellationToken ct)
+    public async Task<IActionResult> OnPostExportUniversal(CancellationToken ct)
     {
         var guard = await RequirePortalAdminAsync(ct);
         if (guard is not null)
@@ -520,13 +562,34 @@ public sealed class ModulePackageImportModel : OmpPortalPageModel
                 UniversalExportInput.ToRequest(),
                 ct);
             Response.OnCompleted(DeleteTemporaryExportFileOnCompleted, result.PackagePath);
+            if (result.OmittedArtifacts.Count > 0)
+            {
+                // The response is the file itself, so the text shows on the next page load.
+                StatusMessage = BuildOmittedArtifactsStatus(result.OmittedArtifacts);
+            }
 
             return PhysicalFile(result.PackagePath, "application/zip", result.FileName);
         }
         catch (InvalidOperationException ex)
         {
-            return BadRequest(PortalTextLocalizer.Display(PortalLocalizer, ex.Message));
+            SetTitles("Import/export");
+            ActivePanel = "export-universal";
+            ModelState.AddModelError(string.Empty, PortalTextLocalizer.Display(PortalLocalizer, ex.Message));
+            await LoadAsync(ct);
+            return Page();
         }
+    }
+
+    internal string BuildOmittedArtifactsStatus(IReadOnlyList<string> omittedArtifacts)
+    {
+        var message = string.Format(
+            CultureInfo.CurrentCulture,
+            P("The last export left out {0} historical artifact version(s) because their files are missing from the artifact store: {1}."),
+            omittedArtifacts.Count,
+            string.Join("; ", omittedArtifacts));
+        return message.Length <= MaxStatusMessageLength
+            ? message
+            : message[..(MaxStatusMessageLength - 3)] + "...";
     }
 
     public async Task<IActionResult> OnGetExportHostConfiguration(int documentId, CancellationToken ct)

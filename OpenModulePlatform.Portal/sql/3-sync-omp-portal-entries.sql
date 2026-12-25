@@ -1,11 +1,14 @@
 -- File: OpenModulePlatform.Portal/sql/3-sync-omp-portal-entries.sql
 /*
-Synchronizes Portal entry rows from the currently registered OMP app instances.
+Adds missing Portal entry rows for the currently registered OMP app instances.
 
 HostAgent-first packages initialize several modules after the Portal schema has
 already been created. Keeping this as a separate, idempotent final step ensures
-that every enabled Portal/WebApp app instance is visible in the Portal menu
+that every enabled Portal/WebApp app instance gets a Portal entry
 without requiring each module script to know about Portal internals.
+
+Existing rows belong to the administrator and are left unchanged. The reset
+action on the Portal entries page restores the default values.
 */
 USE [OpenModulePlatform];
 GO
@@ -30,14 +33,6 @@ GO
 MERGE omp_portal.portal_entries AS target
 USING app_entries AS source
     ON target.entry_key = source.entry_key
-WHEN MATCHED THEN
-    UPDATE SET display_name = source.display_name,
-               description = source.description,
-               target_entry_key = source.target_entry_key,
-               source_app_instance_id = source.source_app_instance_id,
-               is_enabled = 1,
-               default_sort_order = source.default_sort_order,
-               updated_at = SYSUTCDATETIME()
 WHEN NOT MATCHED BY TARGET THEN
     INSERT(entry_key, display_name, description, target_entry_key, source_app_instance_id, is_enabled, default_sort_order)
     VALUES(source.entry_key, source.display_name, source.description, source.target_entry_key, source.source_app_instance_id, 1, source.default_sort_order);
@@ -95,16 +90,6 @@ child_entries AS
 MERGE omp_portal.portal_entries AS target
 USING child_entries AS source
     ON target.entry_key = source.entry_key
-WHEN MATCHED THEN
-    UPDATE SET parent_entry_id = source.parent_entry_id,
-               display_name = source.display_name,
-               description = source.description,
-               target_url = source.target_url,
-               target_entry_key = NULL,
-               source_app_instance_id = NULL,
-               is_enabled = 1,
-               default_sort_order = source.default_sort_order,
-               updated_at = SYSUTCDATETIME()
 WHEN NOT MATCHED BY TARGET THEN
     INSERT(entry_key, parent_entry_id, display_name, description, target_url, is_enabled, default_sort_order)
     VALUES(source.entry_key, source.parent_entry_id, source.display_name, source.description, source.target_url, 1, source.default_sort_order);

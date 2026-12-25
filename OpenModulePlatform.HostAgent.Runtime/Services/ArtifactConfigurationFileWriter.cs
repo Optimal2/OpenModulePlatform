@@ -357,6 +357,15 @@ internal static class ArtifactConfigurationFileWriter
                     ApplicationName = "OpenModulePlatform",
                     DataProtectionKeyPath = dataProtectionKeyPath
                 },
+                // Top bars connect to the Portal's hub, so a hosted web app reaches them only
+                // through the outbox that the Portal dispatches.
+                PushEvents = new
+                {
+                    Producers = new
+                    {
+                        UseOutboxForNotificationStateChanges = true
+                    }
+                },
                 Logging = new
                 {
                     LogLevel = new Dictionary<string, string>
@@ -623,6 +632,15 @@ internal static class ArtifactConfigurationFileWriter
     private static bool IsAppSettingsJson(ArtifactConfigurationFileDescriptor file)
         => CanonicalRelativePath.AreEqual(file.RelativePath, AppSettingsRelativePath);
 
+    // appsettings.json and appsettings.{Environment}.json are read by .NET configuration,
+    // which ignores key case. Any other JSON file may use keys that differ only in case.
+    private static bool IsAppSettingsFileName(string relativePath)
+    {
+        var fileName = Path.GetFileName(relativePath.Trim().Replace('\\', '/'));
+        return fileName.StartsWith("appsettings.", StringComparison.OrdinalIgnoreCase)
+            && fileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>
     /// Effective merge behavior for an overlay configuration file: an explicit
     /// <paramref name="mergeMode"/> wins; when it is null the file merges onto the
@@ -654,7 +672,7 @@ internal static class ArtifactConfigurationFileWriter
         {
             var baseObject = ParseJsonObject(baseContent, $"artifact configuration base for '{relativePath}'");
             var overrideObject = ParseJsonObject(overrideContent, relativePath);
-            var merged = MergeJsonObjects(baseObject, overrideObject);
+            var merged = MergeJsonObjects(baseObject, overrideObject, IsAppSettingsFileName(relativePath));
 
             return merged.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
         }
@@ -678,7 +696,15 @@ internal static class ArtifactConfigurationFileWriter
         {
             var baseObject = ParseJsonObject(baseContent, "built-in web app configuration");
             var overrideObject = ParseJsonObject(overrideContent, relativePath);
-            var merged = MergeJsonObjects(baseObject, overrideObject);
+
+            // The artifact may write this setting with a flat key, which the merge does not
+            // match with the nested default. The provider rejects a file that has both.
+            if (SuppliesConfigurationKey(overrideObject, "PushEvents:Producers:UseOutboxForNotificationStateChanges"))
+            {
+                baseObject.Remove("PushEvents");
+            }
+
+            var merged = MergeJsonObjects(baseObject, overrideObject, ignoreKeyCase: true);
             replacedOmpConnectionString = ForceLiveOmpConnectionString(merged, ompConnectionString, ensurePresent: true);
 
             return merged.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
@@ -705,13 +731,8 @@ internal static class ArtifactConfigurationFileWriter
             // A service that does not use the OMP database need not declare it, so only an
             // existing OmpDb entry is replaced; none is added.
             replacedOmpConnectionString = ForceLiveOmpConnectionString(root, ompConnectionString, ensurePresent: false);
-            if (root["Worker"] is not JsonObject worker)
-            {
-                worker = new JsonObject();
-                root["Worker"] = worker;
-            }
-
-            worker["AppInstanceId"] = appInstanceId.ToString("D");
+            RemoveConfigurationKey(root, "Worker:AppInstanceId");
+            SetConfigurationValue(ResolveSection(root, "Worker"), "AppInstanceId", appInstanceId.ToString("D"));
 
             return root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
         }
@@ -733,30 +754,17 @@ internal static class ArtifactConfigurationFileWriter
         try
         {
             var root = ParseJsonObject(content, relativePath);
-            if (root["WorkerManager"] is not JsonObject workerManager)
-            {
-                workerManager = new JsonObject();
-                root["WorkerManager"] = workerManager;
-            }
-
-            workerManager["HostKey"] = deployment.HostKey;
-            workerManager["HostName"] = Environment.MachineName;
-
-            if (workerManager["HostAgentRpc"] is not JsonObject rpc)
-            {
-                rpc = new JsonObject();
-                workerManager["HostAgentRpc"] = rpc;
-            }
-
-            rpc["PipeName"] = settings.ResolveRpcPipeName();
-
-            if (root["ConnectionStrings"] is not JsonObject connectionStrings)
-            {
-                connectionStrings = new JsonObject();
-                root["ConnectionStrings"] = connectionStrings;
-            }
-
-            connectionStrings["OmpDb"] = ompConnectionString;
+            RemoveConfigurationKey(root, "WorkerManager:HostKey");
+            RemoveConfigurationKey(root, "WorkerManager:HostName");
+            RemoveConfigurationKey(root, "WorkerManager:HostAgentRpc:PipeName");
+            var workerManager = ResolveSection(root, "WorkerManager");
+            SetConfigurationValue(workerManager, "HostKey", deployment.HostKey);
+            SetConfigurationValue(workerManager, "HostName", Environment.MachineName);
+            SetConfigurationValue(
+                ResolveSection(workerManager, "HostAgentRpc"),
+                "PipeName",
+                settings.ResolveRpcPipeName());
+            ForceLiveOmpConnectionString(root, ompConnectionString, ensurePresent: true);
 
             return root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
         }
@@ -769,9 +777,10 @@ internal static class ArtifactConfigurationFileWriter
     }
 
     /// <summary>
-    /// Sets every <c>ConnectionStrings:OmpDb</c> entry to the live OMP connection. Keys are
-    /// matched case-insensitively, as .NET configuration binds them, so a differently cased
-    /// duplicate cannot carry a stale value past the check. Returns true when an entry held
+    /// Sets <c>ConnectionStrings:OmpDb</c> to the live OMP connection. Keys are matched
+    /// case-insensitively and also in the flat <c>"ConnectionStrings:OmpDb"</c> root form, as
+    /// .NET configuration binds them. Only one entry is kept: the configuration provider
+    /// rejects a file that supplies the same key twice. Returns true when an entry held
     /// anything other than the live value or its placeholder; the value itself is never
     /// returned, so a caller cannot log it.
     /// </summary>
@@ -796,14 +805,13 @@ internal static class ArtifactConfigurationFileWriter
 
             foreach (var entry in connectionStrings.Where(static item => IsConfigurationKey(item.Key, "OmpDb")).ToArray())
             {
-                present = true;
-                if (!IsLiveOmpConnectionStringValue(entry.Value, ompConnectionString))
-                {
-                    replacedForeignValue = true;
-                }
-
-                connectionStrings[entry.Key] = ompConnectionString;
+                SetLiveOrRemoveDuplicate(connectionStrings, entry);
             }
+        }
+
+        foreach (var entry in root.Where(static item => IsConfigurationKey(item.Key, "ConnectionStrings:OmpDb")).ToArray())
+        {
+            SetLiveOrRemoveDuplicate(root, entry);
         }
 
         if (ensurePresent && !present)
@@ -818,10 +826,53 @@ internal static class ArtifactConfigurationFileWriter
         }
 
         return replacedForeignValue;
+
+        void SetLiveOrRemoveDuplicate(JsonObject container, KeyValuePair<string, JsonNode?> entry)
+        {
+            replacedForeignValue |= !IsLiveOmpConnectionStringValue(entry.Value, ompConnectionString);
+            if (present)
+            {
+                container.Remove(entry.Key);
+                return;
+            }
+
+            present = true;
+            container[entry.Key] = ompConnectionString;
+        }
     }
 
     private static bool IsConfigurationKey(string key, string expected)
         => string.Equals(key, expected, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// True when <paramref name="section"/> supplies <paramref name="key"/> in nested form, in
+    /// flat <c>"Section:Key"</c> form or in a mix of both, as .NET configuration binds them.
+    /// </summary>
+    private static bool SuppliesConfigurationKey(JsonObject section, string key)
+        => section.Any(entry => IsConfigurationKey(entry.Key, key)
+            || (entry.Value is JsonObject child
+                && key.StartsWith(entry.Key + ":", StringComparison.OrdinalIgnoreCase)
+                && SuppliesConfigurationKey(child, key[(entry.Key.Length + 1)..])));
+
+    /// <summary>
+    /// Removes <paramref name="key"/> in every form <see cref="SuppliesConfigurationKey"/>
+    /// recognizes. The configuration provider rejects a file that supplies a key twice.
+    /// </summary>
+    private static void RemoveConfigurationKey(JsonObject section, string key)
+    {
+        foreach (var entry in section.ToArray())
+        {
+            if (IsConfigurationKey(entry.Key, key))
+            {
+                section.Remove(entry.Key);
+            }
+            else if (entry.Value is JsonObject child
+                && key.StartsWith(entry.Key + ":", StringComparison.OrdinalIgnoreCase))
+            {
+                RemoveConfigurationKey(child, key[(entry.Key.Length + 1)..]);
+            }
+        }
+    }
 
     private static bool IsLiveOmpConnectionStringValue(JsonNode? value, string ompConnectionString)
     {
@@ -844,7 +895,14 @@ internal static class ArtifactConfigurationFileWriter
             ?? throw new JsonException($"Configuration source '{sourceName}' is not a JSON object.");
     }
 
-    private static JsonObject MergeJsonObjects(JsonObject baseObject, JsonObject overrideObject)
+    /// <summary>
+    /// Deep-merges two JSON objects; the override wins. With <paramref name="ignoreKeyCase"/>
+    /// an override entry that supplies the same .NET configuration key as a differently cased
+    /// base entry is written to the base entry, because the JSON configuration provider
+    /// rejects a file that supplies one key twice. Differently cased sections without a key in
+    /// common are valid configuration and stay as they are.
+    /// </summary>
+    private static JsonObject MergeJsonObjects(JsonObject baseObject, JsonObject overrideObject, bool ignoreKeyCase)
     {
         var result = new JsonObject();
 
@@ -855,17 +913,87 @@ internal static class ArtifactConfigurationFileWriter
 
         foreach (var item in overrideObject)
         {
-            if (item.Value is JsonObject overrideChild
-                && result[item.Key] is JsonObject baseChild)
+            var targetKeys = result
+                .Where(entry => string.Equals(entry.Key, item.Key, StringComparison.Ordinal)
+                    || (ignoreKeyCase
+                        && IsConfigurationKey(entry.Key, item.Key)
+                        && SupplySameConfigurationKey(entry.Value, item.Value)))
+                .Select(static entry => entry.Key)
+                .ToArray();
+            var targetKey = targetKeys.Length > 0 ? targetKeys[0] : item.Key;
+            var current = result[targetKey];
+            foreach (var duplicateKey in targetKeys.Skip(1))
             {
-                result[item.Key] = MergeJsonObjects(baseChild, overrideChild);
-                continue;
+                current = MergeJsonNodes(current, result[duplicateKey], ignoreKeyCase);
+                result.Remove(duplicateKey);
             }
 
-            result[item.Key] = item.Value?.DeepClone();
+            result[targetKey] = MergeJsonNodes(current, item.Value, ignoreKeyCase);
         }
 
         return result;
+    }
+
+    private static JsonNode? MergeJsonNodes(JsonNode? baseNode, JsonNode? overrideNode, bool ignoreKeyCase)
+        => baseNode is JsonObject baseObject && overrideNode is JsonObject overrideObject
+            ? MergeJsonObjects(baseObject, overrideObject, ignoreKeyCase)
+            : overrideNode?.DeepClone();
+
+    // For two values whose own keys are equal ignoring case: two sections share a
+    // configuration key only through their children, anything else is the key itself.
+    private static bool SupplySameConfigurationKey(JsonNode? first, JsonNode? second)
+        => first is not JsonObject firstSection
+            || second is not JsonObject secondSection
+            || firstSection.Any(firstEntry => secondSection.Any(secondEntry =>
+                IsConfigurationKey(firstEntry.Key, secondEntry.Key)
+                && SupplySameConfigurationKey(firstEntry.Value, secondEntry.Value)));
+
+    /// <summary>
+    /// The section <paramref name="name"/> as one object, created when it is missing or not an
+    /// object. Differently cased duplicates are merged into the first one.
+    /// </summary>
+    private static JsonObject ResolveSection(JsonObject parent, string name)
+    {
+        var keys = parent
+            .Select(static entry => entry.Key)
+            .Where(key => IsConfigurationKey(key, name))
+            .ToArray();
+        if (keys.Length == 1 && parent[keys[0]] is JsonObject existing)
+        {
+            return existing;
+        }
+
+        var section = new JsonObject();
+        foreach (var key in keys)
+        {
+            if (parent[key] is JsonObject child)
+            {
+                section = MergeJsonObjects(section, child, ignoreKeyCase: true);
+            }
+        }
+
+        foreach (var duplicateKey in keys.Skip(1))
+        {
+            parent.Remove(duplicateKey);
+        }
+
+        parent[keys.Length > 0 ? keys[0] : name] = section;
+        return section;
+    }
+
+    /// <summary>Sets one value and removes differently cased duplicates of its key.</summary>
+    private static void SetConfigurationValue(JsonObject section, string name, string value)
+    {
+        var keys = section
+            .Select(static entry => entry.Key)
+            .Where(key => IsConfigurationKey(key, name))
+            .ToArray();
+        foreach (var duplicateKey in keys.Skip(1))
+        {
+            section.Remove(duplicateKey);
+        }
+
+        section[keys.Length > 0 ? keys[0] : name] = value;
     }
 
     private static bool IsWorkerManagerDeployment(ServiceAppDeploymentDescriptor deployment)

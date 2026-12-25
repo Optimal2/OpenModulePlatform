@@ -702,11 +702,11 @@
   <data name="Back to artifacts" xml:space="preserve">
     <value>Back to artifacts</value>
   </data>
-  <data name="Delete this artifact? App instances depending on it must be updated first." xml:space="preserve">
-    <value>Delete this artifact? App instances depending on it must be updated first.</value>
+  <data name="Delete this artifact and its configuration files? Every app, worker and desired app row that uses it loses its selected version. This cannot be undone." xml:space="preserve">
+    <value>Delete this artifact and its configuration files? Every app, worker and desired app row that uses it loses its selected version. This cannot be undone.</value>
   </data>
-  <data name="Delete is blocked while app instances still point at this artifact." xml:space="preserve">
-    <value>Delete is blocked while app instances still point at this artifact.</value>
+  <data name="Delete is not blocked by app instances that use this artifact. It clears their selected version and removes the HostAgent desired state and configuration files of this artifact. Select another version for those rows first." xml:space="preserve">
+    <value>Delete is not blocked by app instances that use this artifact. It clears their selected version and removes the HostAgent desired state and configuration files of this artifact. Select another version for those rows first.</value>
   </data>
   <data name="Delete artifact" xml:space="preserve">
     <value>Delete artifact</value>
@@ -744,14 +744,14 @@
   <data name="Delete this host? App instances using it must be moved or removed first." xml:space="preserve">
     <value>Delete this host? App instances using it must be moved or removed first.</value>
   </data>
-  <data name="Delete this host? App and worker instances are kept, but their host placement and HostAgent deployment state for this host are removed." xml:space="preserve">
-    <value>Delete this host? App and worker instances are kept, but their host placement and HostAgent deployment state for this host are removed.</value>
+  <data name="Delete this host? App and worker instances on it are kept but disabled, and their host placement is removed. HostAgent state and jobs for this host, including queued maintenance cleanup, are also removed." xml:space="preserve">
+    <value>Delete this host? App and worker instances on it are kept but disabled, and their host placement is removed. HostAgent state and jobs for this host, including queued maintenance cleanup, are also removed.</value>
   </data>
   <data name="Host deletion is blocked when app instances or deployments still reference the host." xml:space="preserve">
     <value>Host deletion is blocked when app instances or deployments still reference the host.</value>
   </data>
-  <data name="Use host deletion for stale or incorrect host rows. App and worker instances are detached from this host instead of being deleted." xml:space="preserve">
-    <value>Use host deletion for stale or incorrect host rows. App and worker instances are detached from this host instead of being deleted.</value>
+  <data name="Use host deletion for stale or incorrect host rows. App and worker instances are detached from this host and disabled instead of being deleted. Choose a new placement and enable them to use them again." xml:space="preserve">
+    <value>Use host deletion for stale or incorrect host rows. App and worker instances are detached from this host and disabled instead of being deleted. Choose a new placement and enable them to use them again.</value>
   </data>
   <data name="Delete host" xml:space="preserve">
     <value>Delete host</value>
@@ -989,6 +989,21 @@
   </data>
   <data name="Delete permission" xml:space="preserve">
     <value>Delete permission</value>
+  </data>
+  <data name="Built-in permissions cannot be renamed." xml:space="preserve">
+    <value>Built-in permissions cannot be renamed.</value>
+  </data>
+  <data name="Built-in permissions cannot be deleted." xml:space="preserve">
+    <value>Built-in permissions cannot be deleted.</value>
+  </data>
+  <data name="This permission cannot be removed from the built-in role." xml:space="preserve">
+    <value>This permission cannot be removed from the built-in role.</value>
+  </data>
+  <data name="Delete this permission? Role links will also be removed. Widgets and apps left without a rule become visible to Portal administrators only." xml:space="preserve">
+    <value>Delete this permission? Role links will also be removed. Widgets and apps left without a rule become visible to Portal administrators only.</value>
+  </data>
+  <data name="Delete this role? Linked role assignments will also be removed. Widgets and apps left without a rule become visible to Portal administrators only." xml:space="preserve">
+    <value>Delete this role? Linked role assignments will also be removed. Widgets and apps left without a rule become visible to Portal administrators only.</value>
   </data>
   <data name="Danger zone" xml:space="preserve">
     <value>Danger zone</value>
@@ -1759,6 +1774,7 @@
   <data name="No previous artifact configuration files were found to copy." xml:space="preserve"><value>No previous artifact configuration files were found to copy.</value></data>
   <data name="Copied {0} configuration file(s) from artifact version {1}." xml:space="preserve"><value>Copied {0} configuration file(s) from artifact version {1}.</value></data>
   <data name="Preserved {0} operator-edited configuration file(s) from version {1}: {2}." xml:space="preserve"><value>Preserved {0} operator-edited configuration file(s) from version {1}: {2}.</value></data>
+  <data name="Carried forward {0} configuration file(s) without a package baseline from version {1}: {2}. Compare them with the package files." xml:space="preserve"><value>Carried forward {0} configuration file(s) without a package baseline from version {1}: {2}. Compare them with the package files.</value></data>
   <data name="Warning: configuration file(s) differ from version {0} and were taken from the package. Review them for lost operator edits: {1}." xml:space="preserve"><value>Warning: configuration file(s) differ from version {0} and were taken from the package. Review them for lost operator edits: {1}.</value></data>
   <data name="Warning: operator-edited configuration file(s) from version {0} are not part of this package and were not carried forward: {1}." xml:space="preserve"><value>Warning: operator-edited configuration file(s) from version {0} are not part of this package and were not carried forward: {1}.</value></data>
   <data name="Operator-edited configuration files from the previous version could not be checked. Review the artifact edit page before deploying this version." xml:space="preserve"><value>Operator-edited configuration files from the previous version could not be checked. Review the artifact edit page before deploying this version.</value></data>
@@ -2824,6 +2840,24 @@
   <data name="The artifact store could not be accessed: {0}" xml:space="preserve">
     <value>The artifact store could not be accessed: {0}</value>
   </data>
+  <data name="The previous artifact files could not be restored to the artifact store. A complete copy is kept in '{0}'." xml:space="preserve">
+    <value>The previous artifact files could not be restored to the artifact store. A complete copy is kept in '{0}'.</value>
+  </data>
+  <data name="The last export left out {0} historical artifact version(s) because their files are missing from the artifact store: {1}." xml:space="preserve">
+    <value>The last export left out {0} historical artifact version(s) because their files are missing from the artifact store: {1}.</value>
+  </data>
+  <data name="The file name does not match the selected app, package type, target and version. Check the selection or choose another file." xml:space="preserve">
+    <value>The file name does not match the selected app, package type, target and version. Check the selection or choose another file.</value>
+  </data>
+  <data name="The desired artifact was changed after this form was opened. Open the desired app again and repeat your changes." xml:space="preserve">
+    <value>The desired artifact was changed after this form was opened. Open the desired app again and repeat your changes.</value>
+  </data>
+  <data name="The key of an existing module instance cannot be changed. Disable this module instance and add a new one with the new key instead." xml:space="preserve">
+    <value>The key of an existing module instance cannot be changed. Disable this module instance and add a new one with the new key instead.</value>
+  </data>
+  <data name="This module definition version is currently applied. Select Apply immediately to replace it, or use a new definition version." xml:space="preserve">
+    <value>This module definition version is currently applied. Select Apply immediately to replace it, or use a new definition version.</value>
+  </data>
   <data name="The module definition SQL repair failed: {0}" xml:space="preserve">
     <value>The module definition SQL repair failed: {0}</value>
   </data>
@@ -3159,6 +3193,9 @@
   <data name="The ADFS authentication provider was not found." xml:space="preserve"><value>The ADFS authentication provider was not found.</value></data>
   <data name="The duplicate user has no enabled ADFS auth links to move." xml:space="preserve"><value>The duplicate user has no enabled ADFS auth links to move.</value></data>
   <data name="The duplicate user has enabled non-ADFS auth links. Remove or review those links before running this repair." xml:space="preserve"><value>The duplicate user has enabled non-ADFS auth links. Remove or review those links before running this repair.</value></data>
+  <data name="Roles that will not move" xml:space="preserve"><value>Roles that will not move</value></data>
+  <data name="The duplicate user has these roles directly and the target user does not. Assign them to the target user if they are still needed." xml:space="preserve"><value>The duplicate user has these roles directly and the target user does not. Assign them to the target user if they are still needed.</value></data>
+  <data name="These roles were not moved: {0}." xml:space="preserve"><value>These roles were not moved: {0}.</value></data>
   <data name="Conflicting ADFS auth links were found. No repair can run until the auth-link data is reviewed." xml:space="preserve"><value>Conflicting ADFS auth links were found. No repair can run until the auth-link data is reviewed.</value></data>
   <data name="The duplicate user's ADFS auth links changed during the repair. Preview again before retrying." xml:space="preserve"><value>The duplicate user's ADFS auth links changed during the repair. Preview again before retrying.</value></data>
   <data name="The ADFS duplicate repair could not be completed." xml:space="preserve"><value>The ADFS duplicate repair could not be completed.</value></data>

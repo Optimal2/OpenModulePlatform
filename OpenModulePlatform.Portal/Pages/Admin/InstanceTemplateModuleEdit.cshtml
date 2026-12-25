@@ -46,7 +46,7 @@
 
         <div class="form-field">
             <label asp-for="Input.ModuleInstanceKey"></label>
-            <input asp-for="Input.ModuleInstanceKey" />
+            <input asp-for="Input.ModuleInstanceKey" readonly="@(!Model.IsCreate)" />
             <span asp-validation-for="Input.ModuleInstanceKey" class="field-validation-error"></span>
         </div>
     </div>

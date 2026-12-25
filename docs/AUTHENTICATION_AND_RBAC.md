@@ -74,17 +74,21 @@ and the user signs in again. A re-sign-in that only refreshes claims (for
 example saving account settings in the Portal) reuses the current ticket's
 properties, so it cannot restart the clock either.
 
-Every request that carries the shared cookie is re-validated against
-`omp.users` by the `OnValidatePrincipal` hook in the shared cookie setup:
+Every request whose shared cookie carries an OMP user id (`omp:user_id`) is
+re-validated against `omp.users` by the `OnValidatePrincipal` hook in the shared
+cookie setup. Sessions for AD or OIDC identities that are not linked to an
+`omp.users` row have no account to check: they skip this validation, are not
+affected by the failure mode below, and last until sign-out or cookie expiry.
+For sessions with an OMP user id:
 
 - the account must still exist and have `account_status = 1` (active);
 - the `omp:security_stamp` claim in the cookie must still match the account's
   current `security_stamp`.
 
 `omp.users.security_stamp` is a per-account value that is rotated when the
-account is disabled (including the duplicate-account merge) and when its local
-password is reset. Rotation ends every live session for that account: the next
-request is rejected and the browser is sent to the login page. Cookies issued
+account is disabled (including the duplicate-account merge), when its local
+password is reset, and when an authentication link is removed from it. Rotation
+ends every live session for that account: the next request is rejected and the browser is sent to the login page. Cookies issued
 before the stamp existed carry no claim and are signed out once at upgrade.
 
 The verified account state is cached per user and application to keep the hook
@@ -106,10 +110,12 @@ in the `auth` category tune the behavior:
 
 Unauthenticated users are redirected to `/auth/login?returnUrl=<local-path>`. Return URLs must be local absolute paths such as `/`, `/Admin/Rbac`, or `/SomeModule/`. Absolute URLs, protocol-relative URLs, and backslash paths are rejected.
 
-The login page is localized for Swedish and English. Windows/AD sign-in is the
-only primary visible option. Alternate Windows credentials and local password
-sign-in are hidden behind the "Other sign-in options" disclosure and should be
-used only when the normal AD flow cannot be used.
+The login page is localized for Swedish and English. It shows one
+primary option: the OIDC provider when OIDC is enabled, otherwise Windows/AD
+sign-in. Alternate Windows credentials and local password sign-in are hidden
+behind the "Other sign-in options" disclosure, together with Windows/AD sign-in
+when OIDC is enabled, and should be used only when the primary flow cannot be
+used.
 
 Logout is posted to `/auth/logout`. It always clears the shared OMP session cookie (`SignOutAsync` in `OpenModulePlatform.Auth/Program.cs`), then redirects the user back to `/auth/login`. It does not clear the active role cookie (`omp_active_role`): nothing in the Auth app touches it, and the only writer that deletes it is the set-active-role handler for an invalid selection (`ActiveRoleCookie.Clear` in `OpenModulePlatform.Web.Shared`). A role id left over from a previous session is re-validated against the newly signed-in user's own roles before use (`RbacService.ResolveActiveRole`), so it can never grant a role the user does not have.
 
@@ -129,6 +135,15 @@ The login page also has an alternate Windows/AD account prompt. It validates the
 entered account through Windows account-management APIs before issuing the same
 shared OMP cookie. The password is not stored by OMP. Use this
 alternate-account path only on trusted local development hosts or over HTTPS.
+
+In the `DOMAIN\user` form, the part before the backslash must be this server or a
+domain in the server's own trust list: its own domain, the other domains in its
+forest, and the domains it trusts directly. The NetBIOS name and the DNS name both
+work. Names of other servers, IP addresses and domains reachable only transitively
+through a forest trust are not accepted. A group that cannot be resolved is
+skipped. If the group memberships cannot be read at all, the sign-in fails with a
+message that the directory service is unavailable, and the attempt does not count
+toward lockout.
 
 The AD provider emits role principals for:
 
@@ -264,8 +279,11 @@ based on the issuer and configured `ProviderUserKeyClaimType` when an issuer is
 present. For AD FS this should normally be a stable claim such as object SID,
 `nameidentifier`, or `sub`, depending on the relying-party policy and whether
 the value is stable across the identity lifetime. OMP also tries lookup aliases
-for the subject, user name, SID, UPN, SAM/account name, and `DOMAIN\name`
-candidates when those claims are present. If the OIDC identity is linked to a
+for the subject, SID, UPN, SAM/account name, and `DOMAIN\name`
+candidates when those claims are present. The `name` claim is a display name and
+is never a lookup alias, and neither is a short user name from any claim other
+than the SAM/account name. A user who was linked only by such a name must be
+linked again by `issuer|sub`, SID or UPN. If the OIDC identity is linked to a
 disabled OMP user, sign-in is blocked instead of falling back to direct
 principal claims.
 
@@ -277,6 +295,10 @@ The OIDC provider emits role principals for:
 - `OIDCUser` with the provider user key
 - `OIDCSubject` with the configured user-id claim
 - `ADGroup` only for group claim values (SID or translated `DOMAIN\Group` name) that already exist in `omp.RolePrincipals`, as described under "OIDC / AD FS Provider" above
+
+The `User` and `ADUser` principals with the configured user-name claim are left
+out when the user name comes from the `name` claim, because that is a display
+name. `name` is the default for `ClaimTypes:NameClaimType`.
 
 OMP does not maintain a separate allow-list of OIDC groups beyond the
 `omp.RolePrincipals` mapping: group claims that map to a role principal become
@@ -330,8 +352,9 @@ and use the SID values in RBAC.
 Automated OMP tests do not require real AD FS, VPN, external network access, or
 customer secrets. They cover:
 
-- disabled and incomplete OIDC configuration hiding the provider without
-  registering an OIDC authentication scheme
+- disabled OIDC configuration hiding the provider without registering an OIDC
+  authentication scheme
+- incomplete OIDC configuration with `Enabled` set to `true` failing startup
 - local placeholder OIDC configuration registering the expected
   authorization-code, PKCE, claim-type, scope, and OMP-cookie boundaries
 - claim mapping for AD FS-style user, SID, UPN, account-name, and group claims
@@ -490,11 +513,12 @@ After an OMP user exists, the settings page lets the user update
 
 Portal-specific user settings live under the Portal schema. Allowed settings are
 registered in `omp_portal.user_setting_definitions`; per-user values are stored
-in type-specific tables such as `omp_portal.user_setting_int_values` and
-`omp_portal.user_setting_string_values`. This keeps high-volume user settings as
+in type-specific tables: `omp_portal.user_setting_int_values`,
+`omp_portal.user_setting_string_values` and
+`omp_portal.user_setting_bit_values`. This keeps high-volume user settings as
 rows instead of adding a new column for every preference.
 
-`Portal/AdminMetricsCollapsed` is an int-backed setting. `0` means the Portal
+`Portal/AdminMetricsCollapsed` is a bit-backed setting. `0` means the Portal
 admin metrics panel starts expanded and `1` means it starts collapsed. A missing
 value row falls back to the definition default (`0`), so default/false values do
 not need to be stored for every user. Clicks on the panel do not auto-save in
@@ -602,7 +626,7 @@ The effective state is discoverable instead of silent:
 `auth/sessionRevocationFailureMode` defaults to `strict` (see "Session
 Revocation and Absolute Lifetime"): when the account state cannot be verified
 at all — for example while the database is unreachable — **every**
-authenticated session is rejected. In practice that is a platform-wide
+authenticated session that is linked to an OMP user is rejected. In practice that is a platform-wide
 sign-out for as long as the database is down. It is the right default for
 sensitive data, but operations should decide in advance, not discover it
 during an outage: `lenient` is a deliberate degradation valve that keeps
@@ -727,8 +751,23 @@ an administrator who genuinely wants to store the exact `DOMAIN\name` principal
 can suppress the `ADUser -> OmpUser` rewrite; when the rewrite does happen, the
 result message names it and states the reason.
 
-To find case-fold collisions before they surprise you, use the
-`provider_user_key` collation query earlier in this document.
+To find AD links that collide by letter case before they surprise you, run:
+
+```sql
+SELECT LOWER(ua.provider_user_key) AS folded_key,
+       COUNT(DISTINCT ua.user_id) AS active_user_count
+FROM omp.user_auth ua
+INNER JOIN omp.auth_providers ap ON ap.provider_id = ua.provider_id
+INNER JOIN omp.users u ON u.user_id = ua.user_id
+WHERE ap.display_name = N'AD'
+  AND ua.auth_status = N'enabled'
+  AND u.account_status = 1
+GROUP BY LOWER(ua.provider_user_key)
+HAVING COUNT(DISTINCT ua.user_id) > 1;
+```
+
+The `provider_user_key` collation query earlier in this document covers only
+`lpwd` keys.
 
 For customer or enterprise AD groups, prefer `ADGroup` role principals. This keeps group membership in AD and avoids synchronizing large groups into OMP.
 
@@ -745,9 +784,10 @@ Portal host can translate it (`Pages/Admin/Rbac/Role.cshtml.cs`).
 
 For local password users, create the OMP user and local login together from
 `/admin/users/create` when possible. For an existing OMP user, link the `lpwd`
-provider identity through `omp.user_auth` from the edit page. Removing all
-authentication links from a user is allowed, but that user cannot sign in again
-until an administrator adds a new AD link or local login.
+provider identity through `omp.user_auth` from the edit page. The Portal
+refuses to remove a user's last enabled authentication link. To stop a user from
+signing in, disable the account; to replace the only link, add the new AD link or
+local login first.
 
 Keep provider-specific secrets and environment-specific bootstrap values out of public repositories.
 
@@ -766,8 +806,8 @@ Use this checklist before changing code:
 
 - Missing metadata: confirm `OmpAuth:Oidc:Authority` or
   `OmpAuth:Oidc:MetadataAddress` points to reachable discovery metadata from
-  the OMP server. If both are empty while OIDC is enabled, OMP logs that OIDC is
-  disabled due to invalid configuration.
+  the OMP server. If both are empty while OIDC is enabled, the Auth app
+  fails to start with `OmpAuth:Oidc requires Authority or MetadataAddress.`
 - Bad client secret: confirm the server-side `ClientSecret` matches the AD FS
   confidential client/relying-party configuration. OMP never sends this value to
   the browser and does not store it in the shared cookie.

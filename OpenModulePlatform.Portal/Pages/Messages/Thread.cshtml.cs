@@ -116,7 +116,8 @@ public sealed class ThreadModel : OmpSecurePageModel<PortalResource>
         return Page();
     }
 
-    public async Task<IActionResult> OnGetMessages(long conversationId, CancellationToken ct)
+    // The page script sends markRead=false when it refreshes in a window without focus.
+    public async Task<IActionResult> OnGetMessages(long conversationId, bool? markRead, CancellationToken ct)
     {
         if (!TryGetCurrentUserId(out var userId))
         {
@@ -128,7 +129,7 @@ public sealed class ThreadModel : OmpSecurePageModel<PortalResource>
             return NotFound();
         }
 
-        var loaded = await LoadAsync(userId, conversationId, beforeMessageId: null, markRead: true, ct);
+        var loaded = await LoadAsync(userId, conversationId, beforeMessageId: null, markRead: markRead ?? true, ct);
         if (!loaded)
         {
             return Forbid();

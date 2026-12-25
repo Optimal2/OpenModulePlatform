@@ -154,12 +154,27 @@ try {
   "repositoryKey": "omp-global-host-scope-test",
   "repositoryVersion": "1.0.0",
   "moduleDefinitions": [
-    { "moduleKey": "demo_module", "path": "demo.module-definition.json" }
+    { "moduleKey": "demo_module", "definitionVersion": "1.0.0", "path": "demo.module-definition.json" }
   ],
   "components": []
 }
 '@
-    Write-TextFile -Path (Join-Path $fakeRepo 'demo.module-definition.json') -Text '{ "moduleKey": "demo_module", "definitionVersion": "1.0.0" }'
+    Write-TextFile -Path (Join-Path $fakeRepo 'demo.module-definition.json') -Text '{ "moduleKey": "demo_module", "definitionVersion": "1.0.0", "sqlScripts": [] }'
+    # The exporter packages only a clean git checkout that has its own version
+    # validator; the versions are not under test here.
+    Write-TextFile -Path (Join-Path $fakeRepo 'scripts\omp\validate-component-versions.ps1') -Text 'exit 0'
+    foreach ($gitArguments in @(
+            @('init', '-q'),
+            @('config', 'core.autocrlf', 'false'),
+            @('add', '-A'),
+            @('-c', 'user.name=Export Smoke Test', '-c', 'user.email=export-smoke-test@example.com',
+                '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'fixture'))) {
+        & git -C $fakeRepo @gitArguments
+        if ($LASTEXITCODE -ne 0) {
+            throw "git $($gitArguments -join ' ') failed for the fake repository ($LASTEXITCODE)."
+        }
+    }
+
     $overlaySource = Join-Path $testRoot 'customer-test-overlay.json'
     Write-TextFile -Path $overlaySource -Text '{ "hostKey": "test-host.example.com", "overlayVersion": "1.0.0" }'
 

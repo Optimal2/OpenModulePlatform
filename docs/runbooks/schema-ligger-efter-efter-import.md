@@ -11,18 +11,27 @@
 ## Rotorsak
 Import av ett artifact-zip är **versionsgated**, inte schemagated. Importen
 skapar eller uppdaterar bara `omp.Artifacts`; den kör INTE moduldefinitionens
-SQL-skript. Moduldefinitionens fulla SQL körs när en moduldefinition med ett
-**nyare** `definitionVersion` tillämpas. Två undantag finns (se
+SQL-skript. Skripten körs när själva moduldefinitionen importeras och dess
+`definitionVersion` är **lika med eller nyare än** den tillämpade: då körs varje
+skript, utom valideringsskript, som saknar en lyckad körning för sitt aktuella
+innehåll (SHA-256 i `omp.ModuleDefinitionSqlExecutions`). En äldre definition
+kör inte sina skript. Två undantag finns (se
 `ArtifactZipImportService.ExecuteModuleDefinitionSqlAsync` och
 `RequiresPreApplySqlRepairs`): för plattformskärnan `omp_core` körs de
 inbäddade reparationsskripten alltid före tillämpning, oavsett version; för
 övriga moduler jämförs det fysiska schemat med det definitionen deklarerar
-(scheman, tabeller, kolumner, index, constraints, triggers) och bara de skript
+(scheman, tabeller, kolumner, index, constraints, triggers) och de skript
 vars objekt saknas körs om, även när versionsgrinden annars hoppar över
-definitionen. Ett objekt som definitionen inte deklarerar läks alltså inte.
+definitionen. Med en äldre definition läks alltså inte ett objekt som
+definitionen inte deklarerar.
+
 Om `definitionVersion` redan hade höjts vid ett tidigare importtillfälle utan
-att SQL:en exekverades, och skillnaden inte syns i deklarationerna, kommer
-nästa import inte att köra det nya SQL:et även om paketet innehåller det.
+att SQL:en exekverades räcker det att importera samma, oförändrade
+moduldefinition igen. Ändrat innehåll kräver ett nytt `definitionVersion`. Om
+ett skript på en tillämpad definition ändå saknar en lyckad körning markeras
+importen som misslyckad. Om någon artifact i paketet misslyckas skjuts
+SQL-körningen för övriga moduler än `omp_core` upp till nästa import där alla
+artifacts lyckas.
 
 ## Åtgärd
 1. Öppna Portal → Admin → Module Definitions och kontrollera vilken

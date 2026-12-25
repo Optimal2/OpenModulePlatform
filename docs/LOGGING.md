@@ -78,7 +78,10 @@ string no target is attached.
 
 ## Configuration
 
-Each executable project has an `NLog` section in `appsettings.json`.
+Each web host and each .NET service or worker host (HostAgent, WorkerManager,
+WorkerProcessHost and the example service) has an `NLog` section in
+`appsettings.json`. The Bootstrapper, the Installer and HostAgent Sentinel do not
+use NLog.
 By default logs are written to:
 
 - `logs/<AppName>-yyyy-MM-dd.log` (one file per process name and day; a host
@@ -92,8 +95,8 @@ Every NLog file target the repository checks in or generates sets
 `maxArchiveDays` to 14, so NLog removes a process's own day files older than 14
 days when it rolls over to a new day. The sources are:
 
-- the checked-in `appsettings.json` of every executable project, the example
-  modules included;
+- the checked-in `appsettings.json` of every web, service and worker host
+  project, the example modules included;
 - the `Packaging/appsettings.json` of the packaged web apps listed below;
 - the `appsettings.json` that `scripts/deployment/package-hostagent-first.ps1`
   registers on the WorkerManager artifact

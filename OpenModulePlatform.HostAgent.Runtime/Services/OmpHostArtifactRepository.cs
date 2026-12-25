@@ -1028,7 +1028,7 @@ BEGIN
                    SchemaName = source.SchemaName,
                    Description = source.Description,
                    SortOrder = source.SortOrder,
-                   IsEnabled = source.IsEnabled,
+                   -- IsEnabled is only seeded on insert: the operator owns it afterwards.
                    UpdatedUtc = SYSUTCDATETIME()
     WHEN NOT MATCHED THEN
         INSERT(ModuleKey, DisplayName, ModuleType, SchemaName, Description, SortOrder, IsEnabled)
@@ -1073,7 +1073,7 @@ BEGIN
                    AllowMultipleActiveInstances = source.AllowMultipleActiveInstances,
                    Description = source.Description,
                    SortOrder = source.SortOrder,
-                   IsEnabled = source.IsEnabled,
+                   -- IsEnabled is only seeded on insert: the operator owns it afterwards.
                    UpdatedUtc = SYSUTCDATETIME()
     WHEN NOT MATCHED THEN
         INSERT(ModuleId, AppKey, DisplayName, AppType, AllowMultipleActiveInstances, Description, SortOrder, IsEnabled)
@@ -1742,11 +1742,21 @@ SELECT CASE WHEN EXISTS
             resumeCarryForward = Convert.ToInt32(await probe.ExecuteScalarAsync(ct)) == 1;
         }
 
-        await ReplaceArtifactConfigurationFilesCoreAsync(conn, tx, artifactId, configurationFiles, ct);
+        var reimportItems = await ReplaceArtifactConfigurationFilesCoreAsync(conn, tx, artifactId, configurationFiles, ct);
 
-        var carryForward = resumeCarryForward && configurationFiles.Count > 0
-            ? await CarryForwardArtifactConfigurationFilesCoreAsync(conn, tx, artifactId, ct)
-            : ArtifactConfigurationCarryForwardResult.Empty;
+        // Without a resumed carry-forward the result reports what the re-import itself did to
+        // operator-owned rows. There is no source version then: both texts belong to this artifact.
+        ArtifactConfigurationCarryForwardResult carryForward;
+        if (resumeCarryForward && configurationFiles.Count > 0)
+        {
+            carryForward = await CarryForwardArtifactConfigurationFilesCoreAsync(conn, tx, artifactId, ct);
+        }
+        else
+        {
+            carryForward = reimportItems.Count == 0
+                ? ArtifactConfigurationCarryForwardResult.Empty
+                : new ArtifactConfigurationCarryForwardResult(null, reimportItems);
+        }
 
         await tx.CommitAsync(ct);
         return (configurationFiles.Count, carryForward);
@@ -1805,7 +1815,11 @@ SELECT CASE WHEN EXISTS
             : new ArtifactConfigurationCarryForwardResult(sourceVersion, items);
     }
 
-    private static async Task ReplaceArtifactConfigurationFilesCoreAsync(
+    /// <summary>
+    /// Replaces the package-delivered rows and returns the files where a row the operator
+    /// owned was kept or was overwritten by a changed package file.
+    /// </summary>
+    private static async Task<IReadOnlyList<ArtifactConfigurationCarryForwardItem>> ReplaceArtifactConfigurationFilesCoreAsync(
         SqlConnection conn,
         SqlTransaction tx,
         int artifactId,
@@ -1833,6 +1847,7 @@ SELECT CASE WHEN EXISTS
         var incomingPaths = configurationFiles
             .Select(static file => file.RelativePath)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var items = new List<ArtifactConfigurationCarryForwardItem>();
         foreach (var stalePath in existingPaths.Where(path => !incomingPaths.Contains(path)))
         {
             await using var delete = new SqlCommand(
@@ -1841,7 +1856,12 @@ SELECT CASE WHEN EXISTS
                 tx);
             delete.Parameters.AddWithValue("@ArtifactId", artifactId);
             delete.Parameters.AddWithValue("@RelativePath", stalePath);
-            await delete.ExecuteNonQueryAsync(ct);
+            if (await delete.ExecuteScalarAsync(ct) is string outcome)
+            {
+                items.Add(new ArtifactConfigurationCarryForwardItem(
+                    stalePath,
+                    Enum.Parse<ArtifactConfigurationCarryForwardOutcome>(outcome)));
+            }
         }
 
         foreach (var configurationFile in configurationFiles)
@@ -1853,8 +1873,15 @@ SELECT CASE WHEN EXISTS
             upsert.Parameters.AddWithValue("@ArtifactId", artifactId);
             upsert.Parameters.AddWithValue("@RelativePath", configurationFile.RelativePath);
             upsert.Parameters.AddWithValue("@FileContent", configurationFile.FileContent);
-            await upsert.ExecuteNonQueryAsync(ct);
+            if (await upsert.ExecuteScalarAsync(ct) is string outcome)
+            {
+                items.Add(new ArtifactConfigurationCarryForwardItem(
+                    configurationFile.RelativePath,
+                    Enum.Parse<ArtifactConfigurationCarryForwardOutcome>(outcome)));
+            }
         }
+
+        return items;
     }
 
     public async Task<ArtifactConfigurationCarryForwardResult> CarryForwardArtifactConfigurationFilesAsync(
@@ -1931,7 +1958,7 @@ SELECT CASE WHEN EXISTS
             await conn.OpenAsync(ct);
             await using var command = conn.CreateCommand();
             command.CommandText = @"
-SELECT ar.AppId, ar.ArtifactId, ar.Version
+SELECT ar.AppId, ar.ArtifactId, ar.Version, ar.PackageType, a.AppType
 FROM omp.Artifacts ar
 INNER JOIN omp.Apps a ON a.AppId = ar.AppId
 INNER JOIN omp.Modules m ON m.ModuleId = a.ModuleId
@@ -1943,6 +1970,13 @@ WHERE m.ModuleKey = @moduleKey
             await using var reader = await command.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
+                // Metadata packages such as channel-type share the app with its runtime
+                // package. They can never be applied, so they must not win the newest pick.
+                if (!IsArtifactPackageCompatibleWithAppType(reader.GetString(3), reader.GetString(4)))
+                {
+                    continue;
+                }
+
                 candidates.Add((
                     reader.GetInt32(0),
                     reader.GetInt32(1),
@@ -3196,6 +3230,8 @@ BEGIN
     RETURN;
 END;
 
+DECLARE @expired TABLE(HostAgentJobId bigint NOT NULL PRIMARY KEY);
+
 UPDATE omp.HostAgentJobs
 SET Status = @failedStatus,
     CompletedUtc = @nowUtc,
@@ -3203,11 +3239,22 @@ SET Status = @failedStatus,
     LeaseToken = NULL,
     LastError = COALESCE(NULLIF(LastError, N''), N'HostAgent job lease expired after the maximum number of attempts.'),
     UpdatedUtc = @nowUtc
+OUTPUT inserted.HostAgentJobId INTO @expired(HostAgentJobId)
 WHERE (HostId = @hostId OR HostId IS NULL)
   AND Status = @runningStatus
   AND LeaseUntilUtc IS NOT NULL
   AND LeaseUntilUtc < @nowUtc
   AND AttemptCount >= MaxAttempts;
+
+-- The process that ran an expired job is gone, so nothing else releases the findings that
+-- are still queued for it. They must become selectable again.
+IF EXISTS (SELECT 1 FROM @expired) AND OBJECT_ID(N'omp.MaintenanceFindings', N'U') IS NOT NULL
+    UPDATE omp.MaintenanceFindings
+    SET Status = @failedFindingStatus,
+        ResultMessage = N'The cleanup job lease expired after the maximum number of attempts.',
+        UpdatedUtc = @nowUtc
+    WHERE Status = @cleanupQueuedFindingStatus
+      AND CleanupHostAgentJobId IN (SELECT HostAgentJobId FROM @expired);
 
 DECLARE @claimed TABLE
 (
@@ -3280,6 +3327,8 @@ FROM @claimed;";
         cmd.Parameters.AddWithValue("@pendingStatus", HostAgentJobStatuses.Pending);
         cmd.Parameters.AddWithValue("@runningStatus", HostAgentJobStatuses.Running);
         cmd.Parameters.AddWithValue("@failedStatus", HostAgentJobStatuses.Failed);
+        cmd.Parameters.AddWithValue("@cleanupQueuedFindingStatus", MaintenanceFindingStatuses.CleanupQueued);
+        cmd.Parameters.AddWithValue("@failedFindingStatus", MaintenanceFindingStatuses.Failed);
 
         await using var rdr = await cmd.ExecuteReaderAsync(ct);
         if (!await rdr.ReadAsync(ct))
@@ -5063,17 +5112,49 @@ ORDER BY ai.AppInstanceKey;";
         return result;
     }
 
+    // 1 when the instance is placed on the host of the deployment state row, otherwise 0. A
+    // CASE instead of a bare predicate, because ai.HostId is NULL for template placement and
+    // the negation of an unknown comparison would never match.
+    private const string ServiceAppPlacedOnStateHostSql = @"CASE
+        WHEN ai.HostId = hds.HostId THEN 1
+        WHEN ai.HostId IS NULL
+             AND ai.TargetHostTemplateId IS NOT NULL
+             AND EXISTS
+             (
+                 SELECT 1
+                 FROM omp.HostDeploymentAssignments hda
+                 WHERE hda.HostId = hds.HostId
+                   AND hda.HostTemplateId = ai.TargetHostTemplateId
+                   AND hda.IsActive = 1
+             ) THEN 1
+        ELSE 0
+    END";
+
+    // Read and acknowledged with the same expression, so an acknowledgement matches only the
+    // state that was acted on. An instance placed elsewhere reports 0 (remove), whatever its
+    // own desired state is: stopping and retaining only makes sense on its current host.
+    private const string InactiveServiceAppStateSql =
+        "CAST(CASE WHEN " + ServiceAppPlacedOnStateHostSql + @" = 0 THEN 0
+        WHEN ai.IsEnabled = 1 AND ai.IsAllowed = 0 AND ai.DesiredState NOT IN (0, 2) THEN 2 ELSE ai.DesiredState END AS tinyint)";
+
+    private const string InactiveServiceAppPredicateSql =
+        "(" + ServiceAppPlacedOnStateHostSql + " = 0 OR ai.IsEnabled = 0 OR ai.IsAllowed = 0 OR ai.DesiredState IN (0, 2))";
+
     public async Task<IReadOnlyList<DisabledServiceAppServiceDescriptor>> GetDisabledServiceAppServicesAsync(
         string hostKey,
         int maxDeployments,
         CancellationToken ct)
     {
-        // The mirror image of the desired-set query above: same host targeting, but only
-        // instances that are switched off (IsEnabled = 0 or DesiredState in (0, 2)) and still
-        // carry a recorded runtime deployment on this host. Artifact enabled/provisioning
-        // state is deliberately NOT required -- a disabled instance's artifact may be
-        // retired, and the removal decision only needs the platform's own deployment
-        // record, never the artifact payload.
+        // The mirror image of the desired-set query above: instances that still carry a
+        // recorded runtime deployment on this host, but are switched off (IsEnabled = 0,
+        // IsAllowed = 0 or DesiredState in (0, 2)) or are no longer placed here. A moved
+        // instance is wanted on its new host only; without its old host in this set the
+        // service would keep running on both. Artifact
+        // enabled/provisioning state is deliberately NOT required -- a disabled instance's
+        // artifact may be retired, and the removal decision only needs the platform's own
+        // deployment record, never the artifact payload.
+        // A blocked instance that is otherwise wanted reports the stop-and-retain state (2):
+        // blocking must stop the service, but it is reversible and must not uninstall it.
         const string sql = @"
 DECLARE @hostId uniqueidentifier;
 
@@ -5100,7 +5181,7 @@ SELECT TOP (@maxDeployments)
     ai.AppInstanceId,
     ai.AppInstanceKey,
     ai.IsEnabled,
-    ai.DesiredState,
+    " + InactiveServiceAppStateSql + @" AS DesiredState,
     ai.InstallPath,
     ai.InstallationName,
     hds.RuntimeName,
@@ -5110,24 +5191,7 @@ INNER JOIN omp.Artifacts ar ON ar.ArtifactId = ai.ArtifactId
 INNER JOIN omp.HostAppDeploymentStates hds
     ON hds.HostId = @hostId
    AND hds.AppInstanceId = ai.AppInstanceId
-WHERE
-  (
-      ai.HostId = @hostId
-      OR
-      (
-          ai.HostId IS NULL
-          AND ai.TargetHostTemplateId IS NOT NULL
-          AND EXISTS
-          (
-              SELECT 1
-              FROM omp.HostDeploymentAssignments hda
-              WHERE hda.HostId = @hostId
-                AND hda.HostTemplateId = ai.TargetHostTemplateId
-                AND hda.IsActive = 1
-          )
-      )
-  )
-  AND (ai.IsEnabled = 0 OR ai.DesiredState IN (0, 2))
+WHERE " + InactiveServiceAppPredicateSql + @"
   AND ar.PackageType = N'service-app'
   AND hds.RuntimeName IS NOT NULL
   AND LTRIM(RTRIM(hds.RuntimeName)) <> N''
@@ -5179,13 +5243,15 @@ WHERE h.HostKey = @hostKey
   AND hds.RuntimeName = @runtimeName
   AND hds.TargetPath = @targetPath
   AND ai.IsEnabled = @isEnabled
-  AND ai.DesiredState = @desiredState
-  AND (ai.IsEnabled = 0 OR ai.DesiredState IN (0, 2));";
+  AND " + InactiveServiceAppStateSql + @" = @desiredState
+  AND " + InactiveServiceAppPredicateSql + ";";
         var sql = removed
             ? "DELETE hds " + predicate
             : @"UPDATE hds SET DeploymentState = 0, LastAppliedUtc = NULL,
     LastCheckedUtc = SYSUTCDATETIME(), UpdatedUtc = SYSUTCDATETIME(),
-    LastError = NULL, LastWarning = N'Stopped by desired state; service installation retained.' " + predicate;
+    LastError = NULL, LastWarning = CASE WHEN ai.IsAllowed = 0
+        THEN N'Stopped because the app instance is not allowed; service installation retained.'
+        ELSE N'Stopped by desired state; service installation retained.' END " + predicate;
 
         await using var conn = _db.Create();
         await conn.OpenAsync(ct);
@@ -6655,8 +6721,13 @@ WHERE s.name = @schema
             ?? throw new InvalidOperationException(
                 "The module definition SQL contains a bootstrap PortalAdmin placeholder, but no existing PortalAdmins principal was found to reuse.");
 
-        var principalLiteral = ToSqlUnicodeLiteral(principal.Principal);
-        var principalTypeLiteral = ToSqlUnicodeLiteral(principal.PrincipalType);
+        return ApplyBootstrapPortalAdminPrincipal(sqlText, principal.Principal, principal.PrincipalType);
+    }
+
+    internal static string ApplyBootstrapPortalAdminPrincipal(string sqlText, string principal, string principalType)
+    {
+        var principalLiteral = ToSqlUnicodeLiteral(principal);
+        var principalTypeLiteral = ToSqlUnicodeLiteral(principalType);
 
         // MatchEvaluator, not the string overload: ToSqlUnicodeLiteral appends a closing
         // quote, so any principal ending in $ produces the Regex substitution token $'
@@ -6669,12 +6740,19 @@ WHERE s.name = @schema
             @"DECLARE\s+@BootstrapPortalAdminPrincipal\s+nvarchar\(\d+\)\s*=\s*N'(?:''|[^'])*';",
             _ => $"DECLARE @BootstrapPortalAdminPrincipal nvarchar(256) = {principalLiteral};",
             RegexOptions.IgnoreCase);
+        patched = Regex.Replace(
+            patched,
+            @"DECLARE\s+@BootstrapPortalAdminPrincipalType\s+nvarchar\(\d+\)\s*=\s*N'(?:''|[^'])*';",
+            _ => $"DECLARE @BootstrapPortalAdminPrincipalType nvarchar(50) = {principalTypeLiteral};",
+            RegexOptions.IgnoreCase);
 
         // Folder import can execute the same portable SQL as Portal repair. Preserve
         // the active bootstrap principal type instead of assuming all installs use ADUser.
+        // Only the lookup of the bootstrap principal: the core setup script also migrates
+        // stored legacy User rows to ADUser, and those statements must keep their literal.
         patched = Regex.Replace(
             patched,
-            @"PrincipalType\s*=\s*N'ADUser'",
+            @"PrincipalType\s*=\s*N'ADUser'(?=\s+AND\s+(?:\w+\.)?Principal\s*=\s*@BootstrapPortalAdminPrincipal\b)",
             _ => $"PrincipalType = {principalTypeLiteral}",
             RegexOptions.IgnoreCase);
         patched = Regex.Replace(

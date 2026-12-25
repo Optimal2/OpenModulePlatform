@@ -319,7 +319,10 @@ public sealed class HostAgentSelfUpgradeService
         string statusMessage,
         CancellationToken cancellationToken)
     {
+        // Quiesced stops this process; the mode then stays Failed so the shutdown publish
+        // reports the failed takeover instead of an ordinary stop.
         _process.MarkQuiesced();
+        _process.MarkFailed();
         await _repository.PublishHostAgentRuntimeStateAsync(
             hostId,
             _process,
@@ -339,7 +342,7 @@ public sealed class HostAgentSelfUpgradeService
             statusMessage);
     }
 
-    private static IEnumerable<string> GetRequiredCredentialKeys(HostAgentSettings settings)
+    internal static IEnumerable<string> GetRequiredCredentialKeys(HostAgentSettings settings)
     {
         if (!string.IsNullOrWhiteSpace(settings.SelfUpgrade.ServiceAccountPasswordCredentialKey))
         {
@@ -367,6 +370,7 @@ public sealed class HostAgentSelfUpgradeService
         }
 
         var serviceAppCredentialKey = string.IsNullOrWhiteSpace(settings.ServiceAppPasswordCredentialKey)
+                && ServiceAppDeploymentService.UsesSelfUpgradeAccount(settings)
             ? settings.SelfUpgrade.ServiceAccountPasswordCredentialKey
             : settings.ServiceAppPasswordCredentialKey;
         if (!string.IsNullOrWhiteSpace(serviceAppCredentialKey))
@@ -428,45 +432,49 @@ public sealed class HostAgentSelfUpgradeService
                 continue;
             }
 
-            try
-            {
-                StopServiceIfRunning(service.Name, settings.SelfUpgrade.TakeoverStopTimeoutSeconds);
-                DeleteServiceIfExists(service.Name);
-                TryDeleteSupersededInstallDirectory(service.ExecutablePath, settings, cancellationToken);
-                await _repository.MarkHostAgentRetiredAsync(hostId, service.Name, _process.ServiceName, cancellationToken);
-
-                _logger.LogInformation(
-                    "Removed superseded HostAgent service. CurrentService={CurrentService}, RemovedService={RemovedService}",
-                    _process.ServiceName,
-                    service.Name);
-            }
-            catch (InvalidOperationException ex)
-            {
-                _logger.LogWarning(
-                    ex,
-                    "Could not remove superseded HostAgent service. CurrentService={CurrentService}, SupersededService={SupersededService}",
-                    _process.ServiceName,
-                    service.Name);
-            }
-            catch (IOException ex)
-            {
-                _logger.LogWarning(
-                    ex,
-                    "Could not remove superseded HostAgent service files. CurrentService={CurrentService}, SupersededService={SupersededService}",
-                    _process.ServiceName,
-                    service.Name);
-            }
-            catch (UnauthorizedAccessException ex)
-            {
-                _logger.LogWarning(
-                    ex,
-                    "Could not remove superseded HostAgent service files because access was denied. CurrentService={CurrentService}, SupersededService={SupersededService}",
-                    _process.ServiceName,
-                    service.Name);
-            }
+            await RemoveSupersededServiceIsolatedAsync(
+                _process.ServiceName,
+                service.Name,
+                async () =>
+                {
+                    StopServiceIfRunning(service.Name, settings.SelfUpgrade.TakeoverStopTimeoutSeconds);
+                    DeleteServiceIfExists(service.Name);
+                    TryDeleteSupersededInstallDirectory(service.ExecutablePath, settings, cancellationToken);
+                    await _repository.MarkHostAgentRetiredAsync(hostId, service.Name, _process.ServiceName, cancellationToken);
+                },
+                _logger);
         }
 
         CleanupOrphanedInstallDirectories(settings, serviceNamePrefix, cancellationToken);
+    }
+
+    /// <summary>
+    /// Removes one superseded service without letting its failure, a stop timeout included, keep
+    /// the remaining services and orphaned directories from being cleaned up.
+    /// </summary>
+    internal static async Task RemoveSupersededServiceIsolatedAsync(
+        string currentServiceName,
+        string supersededServiceName,
+        Func<Task> removeAsync,
+        ILogger logger)
+    {
+        try
+        {
+            await removeAsync();
+
+            logger.LogInformation(
+                "Removed superseded HostAgent service. CurrentService={CurrentService}, RemovedService={RemovedService}",
+                currentServiceName,
+                supersededServiceName);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not remove superseded HostAgent service. CurrentService={CurrentService}, SupersededService={SupersededService}",
+                currentServiceName,
+                supersededServiceName);
+        }
     }
 
     private bool IsCurrentVersion(HostAgentUpgradeDescriptor desired)
@@ -611,6 +619,7 @@ public sealed class HostAgentSelfUpgradeService
         hostAgent[nameof(HostAgentSettings.UseDelayedAutoStartForCustomAccounts)] = settings.UseDelayedAutoStartForCustomAccounts;
         hostAgent.Remove("IisAppPoolPassword");
         ScrubPlainTextIisOverridePasswords(hostAgent);
+        ScrubReplacedServiceAppPasswords(hostAgent, settings);
 
         var selfUpgrade = GetOrCreateObject(hostAgent, "SelfUpgrade");
         selfUpgrade["ServiceAccountName"] = settings.SelfUpgrade.ServiceAccountName;
@@ -652,6 +661,36 @@ public sealed class HostAgentSelfUpgradeService
         foreach (var identity in overrides.ToArray().Select(pair => pair.Value).OfType<JsonObject>())
         {
             identity.Remove("Password");
+        }
+    }
+
+    /// <summary>
+    /// Removes the clear-text service-app passwords that a credential key replaces. Service-app
+    /// deployment never reads such a password. One without a key is the only source for its
+    /// account and is kept.
+    /// </summary>
+    internal static void ScrubReplacedServiceAppPasswords(JsonObject hostAgent, HostAgentSettings settings)
+    {
+        if (!string.IsNullOrWhiteSpace(settings.ServiceAppPasswordCredentialKey)
+            || (!string.IsNullOrWhiteSpace(settings.SelfUpgrade.ServiceAccountPasswordCredentialKey)
+                && ServiceAppDeploymentService.UsesSelfUpgradeAccount(settings)))
+        {
+            hostAgent.Remove("ServiceAppPassword");
+        }
+
+        if (hostAgent["ServiceAppIdentityOverrides"] is not JsonObject overrides)
+        {
+            return;
+        }
+
+        foreach (var (key, value) in overrides.ToArray())
+        {
+            if (value is JsonObject identity
+                && settings.ServiceAppIdentityOverrides.TryGetValue(key, out var configured)
+                && !string.IsNullOrWhiteSpace(configured?.PasswordCredentialKey))
+            {
+                identity.Remove("Password");
+            }
         }
     }
 

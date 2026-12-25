@@ -294,7 +294,7 @@ function New-WidgetFileItem {
 
 function Add-WidgetFileItemFromText {
     param(
-        [Parameter(Mandatory = $true)][System.Collections.Generic.List[object]]$Items,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$Items,
         [Parameter(Mandatory = $true)][string]$Entry,
         [string]$DefaultVersion
     )
@@ -653,7 +653,31 @@ function Copy-ExistingArtifactPackage {
     Assert-OmpArtifactPackageConfigurationHasNoLiteralConnectionStrings `
         -ZipPath $SourcePath `
         -ComponentKey $ComponentKey
+
+    # A repeated run finds its own package in the output folder, and Copy-Item
+    # refuses to copy a file onto itself.
+    if ([string]::Equals(
+            [System.IO.Path]::GetFullPath($SourcePath),
+            [System.IO.Path]::GetFullPath($DestinationPath),
+            [StringComparison]::OrdinalIgnoreCase)) {
+        return
+    }
+
     Copy-Item -LiteralPath $SourcePath -Destination $DestinationPath -Force
+}
+
+function Assert-ReusedPackageHasNoConfigurationMapping {
+    param(
+        [Parameter(Mandatory = $true)][string]$ComponentKey,
+        [Parameter(Mandatory = $true)][string]$PackagePath,
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$ConfigurationMappings
+    )
+
+    # Configuration files are written into a package when it is built. A reused
+    # package is copied unchanged, so a mapping for it would have no effect.
+    if ($ConfigurationMappings.Contains($ComponentKey)) {
+        throw "Artifact configuration was supplied for component '$ComponentKey', but the existing package '$PackagePath' would be reused unchanged, without that configuration. Build the component from its project (-BuildArtifacts), or remove the configuration mapping."
+    }
 }
 
 function Assert-ConfigurationMappingsHaveNoLiteralConnectionStrings {
@@ -835,8 +859,14 @@ foreach ($entry in @($WidgetFile)) {
 }
 
 $selectedComponents = @($manifest.components | Where-Object { Test-ArtifactComponent -Component $_ })
+$artifactComponentKeys = @($selectedComponents | ForEach-Object { [string](Get-JsonPropertyValue -Object $_ -Name 'componentKey') })
 $selectedModuleKeys = $null
 if ($ComponentKey.Count -gt 0) {
+    $unknownComponentKeys = @($ComponentKey | Where-Object { $artifactComponentKeys -notcontains $_ })
+    if ($unknownComponentKeys.Count -gt 0) {
+        throw "No artifact component in $manifestPath has componentKey '$($unknownComponentKeys -join "', '")'. Pass several keys as separate values; one string with commas counts as one key."
+    }
+
     $keySet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($key in $ComponentKey) {
         [void]$keySet.Add($key)
@@ -920,6 +950,19 @@ foreach ($definition in @($manifest.moduleDefinitions)) {
 }
 
 $configurationMappings = Read-ConfigurationMappings -Mappings $ArtifactConfigurationFile
+$selectedComponentKeys = @($selectedComponents | ForEach-Object { [string](Get-JsonPropertyValue -Object $_ -Name 'componentKey') })
+foreach ($mappedComponentKey in @($configurationMappings.Keys | Sort-Object)) {
+    if ($artifactComponentKeys -notcontains $mappedComponentKey) {
+        throw "Artifact configuration was supplied for component '$mappedComponentKey', but no artifact component in $manifestPath has that componentKey."
+    }
+
+    # Not an error: a host profile covers a whole module, while a run can be
+    # limited to some of its components.
+    if ($selectedComponentKeys -notcontains $mappedComponentKey) {
+        Write-Warning "Artifact configuration for component '$mappedComponentKey' is not used, because the component is not selected in this run."
+    }
+}
+
 $ompRoot = Find-OmpRepositoryRoot -ConfiguredRoot $OmpRepositoryRoot -CurrentRepositoryRoot $repositoryRoot
 $newArtifactPackageScript = Join-Path $ompRoot 'scripts\deployment\new-omp-artifact-package.ps1'
 $buildRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('omp-repository-objects-' + [Guid]::NewGuid().ToString('N'))
@@ -975,8 +1018,9 @@ if ($sharedSourceRoots.Count -gt 0) {
                 }
             }
 
-            # Judge only the project folders a published component compiles
-            # against, like Check 14 does per projectPath: an untracked file
+            # Judge only the projects a published component compiles against and
+            # their build inputs outside the project folder (linked files,
+            # referenced projects and shared build files): an untracked file
             # elsewhere in the sibling is not part of the package's bytes.
             foreach ($projectPath in @(Get-OmpSharedSourceProjectPaths -SharedSource $shared -ComponentKey $componentKeyValue)) {
                 if (-not $usedSharedSources[$key].ProjectPaths.Contains($projectPath)) {
@@ -1039,6 +1083,16 @@ foreach ($component in $selectedComponents) {
         -ComponentKey $componentKeyValue `
         -Mappings $configurationFileArgs.ToArray()
     $componentConfigurationFiles[$componentKeyValue] = $configurationFileArgs
+
+    if (-not $BuildArtifacts) {
+        $reusedPackage = Find-ExistingArtifactPackage -Component $component -RepositoryRoot $repositoryRoot -ArtifactsRoot $artifactsRoot
+        if (-not [string]::IsNullOrWhiteSpace($reusedPackage)) {
+            Assert-ReusedPackageHasNoConfigurationMapping `
+                -ComponentKey $componentKeyValue `
+                -PackagePath $reusedPackage `
+                -ConfigurationMappings $configurationMappings
+        }
+    }
 }
 
 try {
@@ -1067,6 +1121,11 @@ try {
 
         if ([string]::IsNullOrWhiteSpace($payloadPath)) {
             if (-not [string]::IsNullOrWhiteSpace($existingPackage)) {
+                Assert-ReusedPackageHasNoConfigurationMapping `
+                    -ComponentKey ([string]$component.componentKey) `
+                    -PackagePath $existingPackage `
+                    -ConfigurationMappings $configurationMappings
+
                 # Reuse is right for components with nothing to publish, but it must not be
                 # silent when a build was explicitly requested: -BuildArtifacts then shipped
                 # a previously built zip while reporting a successful build, which is how a

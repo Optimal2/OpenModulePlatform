@@ -2,6 +2,7 @@
 using Microsoft.Data.SqlClient;
 using OpenModulePlatform.Web.ContentWebAppModule.Models;
 using OpenModulePlatform.Web.Shared.Services;
+using System.Data;
 using System.Globalization;
 
 namespace OpenModulePlatform.Web.ContentWebAppModule.Services;
@@ -330,10 +331,63 @@ ORDER BY r.Name,
         return rows;
     }
 
+    /// <summary>
+    /// Whether one of the roles can read an enabled server report page that shows the report.
+    /// </summary>
+    public async Task<bool> CanReadServerReportAsync(
+        Guid appInstanceId,
+        string reportKey,
+        IReadOnlyCollection<int> roleIds,
+        CancellationToken ct)
+    {
+        var roleIdParameters = NormalizeRoleIds(roleIds);
+        var sql = $@"
+SELECT COUNT(1)
+FROM omp_content.contents c
+WHERE c.app_instance_id = @AppInstanceId
+  AND c.content_type = @ContentType
+  AND c.server_report_key = @ServerReportKey
+  AND c.is_enabled = 1
+  AND EXISTS
+  (
+      SELECT 1
+      FROM omp_content.content_role_access a
+      WHERE a.content_id = c.content_id
+        AND a.role_id IN ({BuildRoleParameterList(roleIdParameters)})
+        AND a.can_read = 1
+  );";
+
+        await using var conn = _db.Create();
+        await conn.OpenAsync(ct);
+
+        await using var cmd = new SqlCommand(sql, conn);
+        Add(cmd, "@AppInstanceId", appInstanceId);
+        Add(cmd, "@ContentType", ContentTypes.ServerReport);
+        Add(cmd, "@ServerReportKey", reportKey);
+        AddRoleParameters(cmd, roleIdParameters);
+
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) > 0;
+    }
+
+    public Task<Guid> SavePageAsync(
+        Guid appInstanceId,
+        ContentPageSaveRequest input,
+        string actor,
+        CancellationToken ct)
+        => SavePageAsync(appInstanceId, input, actor, expectedUpdatedAtUtc: null, ct);
+
+    /// <summary>
+    /// Saves the page and, when requested, its role access. When
+    /// <paramref name="expectedUpdatedAtUtc"/> is supplied, an existing page is
+    /// updated only if it still carries that timestamp; otherwise a
+    /// <see cref="ContentPageConcurrencyException"/> is thrown and nothing is saved.
+    /// The enabled state of an existing page is changed only by <see cref="SetEnabledAsync"/>.
+    /// </summary>
     public async Task<Guid> SavePageAsync(
         Guid appInstanceId,
         ContentPageSaveRequest input,
         string actor,
+        DateTime? expectedUpdatedAtUtc,
         CancellationToken ct)
     {
         var contentId = input.ContentId == Guid.Empty ? Guid.NewGuid() : input.ContentId;
@@ -384,25 +438,16 @@ VALUES(
         }
         else
         {
-            const string updateSql = @"
-UPDATE omp_content.contents
-SET slug = @Slug,
-    title = @Title,
-    content_type = @ContentType,
-    body = @Body,
-    server_report_key = @ServerReportKey,
-    is_enabled = @IsEnabled,
-    sort_order = @SortOrder,
-    updated_at = SYSUTCDATETIME(),
-    updated_by = @Actor
-WHERE content_id = @ContentId
-  AND app_instance_id = @AppInstanceId;";
-
-            await using var update = new SqlCommand(updateSql, conn, tx);
-            AddPageParameters(update, appInstanceId, contentId, slug, input, contentType, storageContentType, actor);
+            await using var update = CreateUpdateCommand(
+                conn, tx, appInstanceId, contentId, slug, input, contentType, storageContentType, actor, expectedUpdatedAtUtc);
             var affected = await update.ExecuteNonQueryAsync(ct);
             if (affected == 0)
             {
+                if (expectedUpdatedAtUtc.HasValue && await PageExistsAsync(conn, tx, appInstanceId, contentId, ct))
+                {
+                    throw new ContentPageConcurrencyException();
+                }
+
                 throw new InvalidOperationException("The content page no longer exists.");
             }
         }
@@ -682,6 +727,62 @@ WHERE app_instance_id = @AppInstanceId
         return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) > 0;
     }
 
+    private static async Task<bool> PageExistsAsync(
+        SqlConnection conn,
+        SqlTransaction tx,
+        Guid appInstanceId,
+        Guid contentId,
+        CancellationToken ct)
+    {
+        const string sql = @"
+SELECT COUNT(1)
+FROM omp_content.contents
+WHERE app_instance_id = @AppInstanceId
+  AND content_id = @ContentId;";
+
+        await using var cmd = new SqlCommand(sql, conn, tx);
+        Add(cmd, "@AppInstanceId", appInstanceId);
+        Add(cmd, "@ContentId", contentId);
+
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) > 0;
+    }
+
+    internal static SqlCommand CreateUpdateCommand(
+        SqlConnection conn,
+        SqlTransaction? tx,
+        Guid appInstanceId,
+        Guid contentId,
+        string slug,
+        ContentPageSaveRequest input,
+        string contentType,
+        string storageContentType,
+        string actor,
+        DateTime? expectedUpdatedAtUtc)
+    {
+        const string sql = @"
+UPDATE omp_content.contents
+SET slug = @Slug,
+    title = @Title,
+    content_type = @ContentType,
+    body = @Body,
+    server_report_key = @ServerReportKey,
+    sort_order = @SortOrder,
+    updated_at = SYSUTCDATETIME(),
+    updated_by = @Actor
+WHERE content_id = @ContentId
+  AND app_instance_id = @AppInstanceId
+  AND (@ExpectedUpdatedAtUtc IS NULL OR updated_at = @ExpectedUpdatedAtUtc);";
+
+        var cmd = new SqlCommand(sql, conn, tx);
+        AddPageParameters(cmd, appInstanceId, contentId, slug, input, contentType, storageContentType, actor);
+
+        // AddWithValue would send datetime, whose 1/300-second grid cannot
+        // represent most datetime2(3) values, so the comparison would fail.
+        cmd.Parameters.Add("@ExpectedUpdatedAtUtc", SqlDbType.DateTime2, 3).Value =
+            (object?)expectedUpdatedAtUtc ?? DBNull.Value;
+        return cmd;
+    }
+
     private static void AddPageParameters(
         SqlCommand cmd,
         Guid appInstanceId,
@@ -852,5 +953,14 @@ WHERE app_instance_id = @AppInstanceId
         public HashSet<string> HtmlFileKeys { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public HashSet<string> ServerReportKeys { get; } = new(StringComparer.OrdinalIgnoreCase);
+    }
+}
+
+/// <summary>The page was saved, enabled or disabled after the caller loaded it.</summary>
+public sealed class ContentPageConcurrencyException : InvalidOperationException
+{
+    public ContentPageConcurrencyException()
+        : base("This content page was changed by someone else since you opened it. Your changes were not saved. Copy your changes, reload the page and try again.")
+    {
     }
 }

@@ -57,6 +57,49 @@ public sealed partial class ContentRenderer
         };
     }
 
+    /// <summary>
+    /// The keys of the server reports the page shows when it is rendered,
+    /// directly or through shortcodes in its body or HTML file.
+    /// </summary>
+    public async Task<IReadOnlyCollection<string>> GetReferencedReportKeysAsync(
+        string? content,
+        string? contentType,
+        string? contentKey,
+        CancellationToken ct)
+    {
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var format = ContentTypes.Normalize(contentType);
+        if (format == ContentTypes.ServerReport)
+        {
+            if (!string.IsNullOrWhiteSpace(contentKey))
+            {
+                keys.Add(contentKey.Trim());
+            }
+
+            return keys;
+        }
+
+        if (format == ContentTypes.HtmlFile)
+        {
+            try
+            {
+                content = await _htmlFileLoader.LoadAsync(contentKey, ct).ConfigureAwait(false);
+            }
+            catch (HtmlContentFileException)
+            {
+                // Rendering shows an error for such a page and no report.
+                return keys;
+            }
+        }
+
+        foreach (Match match in ServerReportShortcodeRegex().Matches(content ?? string.Empty))
+        {
+            keys.Add(match.Groups["key"].Value);
+        }
+
+        return keys;
+    }
+
     private async Task<string> RenderHtmlFileAsync(string? htmlFileKey, string serverReportScriptUrl, CancellationToken ct)
     {
         try

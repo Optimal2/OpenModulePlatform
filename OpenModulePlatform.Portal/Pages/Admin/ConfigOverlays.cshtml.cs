@@ -197,6 +197,8 @@ public sealed class ConfigOverlaysModel(IOptions<WebAppOptions> options, RbacSer
         {
             var content = await ReadUploadedTextFileAsync(UploadedFile, ct);
             Draft.Json = ConfigOverlayAdministration.SetDraftFileContent(Draft.Json, relativePath, content);
+            // The textarea renders the posted ModelState value in preference to the model.
+            ModelState.Remove($"{nameof(Draft)}.{nameof(DraftInput.Json)}");
             StatusMessage = T("Uploaded file content added to the draft at the chosen relative path. Save to persist.");
         }
         catch (Exception ex) when (ex is InvalidDataException or JsonException or InvalidOperationException)

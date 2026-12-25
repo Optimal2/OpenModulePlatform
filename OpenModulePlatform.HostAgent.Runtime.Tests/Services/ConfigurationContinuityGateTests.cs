@@ -546,6 +546,35 @@ public sealed class ConfigurationContinuityGateTests : IDisposable
         Assert.Same(newResolution, Assert.Single(files));
     }
 
+    [Theory]
+    [InlineData("""{ "Feature": { "Enabled": 1 } }""", """{ "feature": { "ENABLED": 1 } }""")]
+    [InlineData("""{ "ConnectionStrings:OmpDb": "x" }""", """{ "ConnectionStrings": { "OmpDb": "x" } }""")]
+    [InlineData("""{ "ConnectionStrings": { "OmpDb": "x" } }""", """{ "connectionstrings:ompdb": "x" }""")]
+    [InlineData("""{ "Feature": { "A": 1 }, "feature": { "B": 2 } }""", """{ "Feature": { "B": 2 }, "feature": { "A": 1 } }""")]
+    public void Gate_PassesWhenEveryKeyIsProvidedInAnotherForm(string previous, string next)
+    {
+        WritePreviousAppSettings(previous);
+
+        Assert.Null(ConfigurationContinuityGate.EvaluateViolation(
+            _targetRoot, [AppSettings(next)], new Dictionary<string, string>()));
+    }
+
+    [Theory]
+    [InlineData("""{ "ConnectionStrings:Reports": "x" }""", """{ "ConnectionStrings": { "OmpDb": "x" } }""", "ConnectionStrings:Reports")]
+    [InlineData("""{ "ConnectionStrings": { "Reports": "x" } }""", """{ "ConnectionStrings:OmpDb": "x" }""", "ConnectionStrings:Reports")]
+    [InlineData("""{ "Feature": { "Enabled": 1 } }""", """{ "feature": {} }""", "Feature:Enabled")]
+    [InlineData("""{ "Feature": { "A": 1 }, "feature": { "B": 2 } }""", """{ "Feature": { "A": 1 } }""", "feature:B")]
+    public void Gate_FailsWhenAKeyIsLostInEveryForm(string previous, string next, string lostKey)
+    {
+        WritePreviousAppSettings(previous);
+
+        var violation = ConfigurationContinuityGate.EvaluateViolation(
+            _targetRoot, [AppSettings(next)], new Dictionary<string, string>());
+
+        Assert.NotNull(violation);
+        Assert.Contains(lostKey + ";", violation, StringComparison.Ordinal);
+    }
+
     private void WritePreviousAppSettings(string content)
         => File.WriteAllText(Path.Join(_targetRoot, "appsettings.json"), content);
 

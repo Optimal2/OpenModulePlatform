@@ -17,12 +17,27 @@ public static class ArtifactConfigurationFileImportSql
     /// Parameters: @ArtifactId, @RelativePath, @FileContent.
     ///
     /// The package content always becomes the new PackageFileContent baseline.
-    /// When the row already exists with a known baseline and the incoming
-    /// package content is unchanged against that baseline, the operator-edited
-    /// FileContent and IsEnabled values are kept. In every other case the
-    /// package content wins, which matches the pre-baseline behavior.
+    /// An existing row is overwritten only when its known baseline differs from
+    /// the incoming package content: the package changed the file, so the
+    /// package wins. When the package content is unchanged against the
+    /// baseline, or the row has no baseline (legacy or operator-created, so
+    /// nobody can tell whether it was edited), FileContent and IsEnabled are
+    /// kept.
+    ///
+    /// Result set: zero or one row with the column Outcome, named as in
+    /// <see cref="ArtifactConfigurationCarryForwardOutcome"/>:
+    /// 'PreservedWithoutBaseline' when a row without a baseline was kept although
+    /// it differs from the package, 'Conflict' when the package content replaced
+    /// an operator edit.
     /// </summary>
     public const string UpsertPackageConfigurationFile = @"
+DECLARE @PreviousRow TABLE
+(
+    FileContent nvarchar(max) NOT NULL,
+    PackageFileContent nvarchar(max) NULL,
+    IsEnabled bit NOT NULL
+);
+
 -- UPDLOCK + SERIALIZABLE on the probing UPDATE so two concurrent imports of the
 -- same artifact (the standard multi-host rollout against one database) cannot
 -- both see zero updated rows and both INSERT — the loser otherwise hit the
@@ -32,18 +47,20 @@ public static class ArtifactConfigurationFileImportSql
 UPDATE omp.ArtifactConfigurationFiles WITH (UPDLOCK, SERIALIZABLE)
 SET FileContent = CASE
         WHEN PackageFileContent IS NOT NULL
-             AND CAST(PackageFileContent AS varbinary(max)) = CAST(@FileContent AS varbinary(max))
-            THEN FileContent
-        ELSE @FileContent
+             AND CAST(PackageFileContent AS varbinary(max)) <> CAST(@FileContent AS varbinary(max))
+            THEN @FileContent
+        ELSE FileContent
     END,
     IsEnabled = CASE
         WHEN PackageFileContent IS NOT NULL
-             AND CAST(PackageFileContent AS varbinary(max)) = CAST(@FileContent AS varbinary(max))
-            THEN IsEnabled
-        ELSE 1
+             AND CAST(PackageFileContent AS varbinary(max)) <> CAST(@FileContent AS varbinary(max))
+            THEN 1
+        ELSE IsEnabled
     END,
     PackageFileContent = @FileContent,
     UpdatedUtc = SYSUTCDATETIME()
+OUTPUT deleted.FileContent, deleted.PackageFileContent, deleted.IsEnabled
+INTO @PreviousRow (FileContent, PackageFileContent, IsEnabled)
 WHERE ArtifactId = @ArtifactId
   AND RelativePath = @RelativePath;
 
@@ -65,21 +82,51 @@ BEGIN
         @FileContent,
         1
     );
-END;";
+END;
+
+SELECT CASE
+           WHEN PackageFileContent IS NULL THEN N'PreservedWithoutBaseline'
+           ELSE N'Conflict'
+       END AS Outcome
+FROM @PreviousRow
+WHERE
+  (
+      PackageFileContent IS NULL
+      AND (CAST(FileContent AS varbinary(max)) <> CAST(@FileContent AS varbinary(max))
+           OR IsEnabled = 0)
+  )
+  OR
+  (
+      PackageFileContent IS NOT NULL
+      AND CAST(PackageFileContent AS varbinary(max)) <> CAST(@FileContent AS varbinary(max))
+      AND (IsEnabled = 0
+           OR (CAST(FileContent AS varbinary(max)) <> CAST(PackageFileContent AS varbinary(max))
+               AND CAST(FileContent AS varbinary(max)) <> CAST(@FileContent AS varbinary(max))))
+  );";
 
     /// <summary>
-    /// Deletes one configuration file row that is no longer part of the package.
-    /// Parameters: @ArtifactId, @RelativePath.
+    /// Deletes one configuration file row that is no longer part of the package, unless
+    /// an operator has edited or disabled it. Parameters: @ArtifactId, @RelativePath.
+    ///
+    /// Result set: one row with the column Outcome = 'MissingInPackage' when the row was
+    /// kept, otherwise none.
     /// </summary>
     public const string DeleteConfigurationFileByPath = @"
 DELETE FROM omp.ArtifactConfigurationFiles
+WHERE ArtifactId = @ArtifactId
+  AND RelativePath = @RelativePath
+  AND IsEnabled = 1
+  AND CAST(FileContent AS varbinary(max)) = CAST(PackageFileContent AS varbinary(max));
+
+SELECT N'MissingInPackage' AS Outcome
+FROM omp.ArtifactConfigurationFiles
 WHERE ArtifactId = @ArtifactId
   AND RelativePath = @RelativePath;";
 
     /// <summary>
     /// Reads the relative paths of the package-delivered rows (those with a
-    /// PackageFileContent baseline) for one artifact. A replacement may remove
-    /// only these: a row without a baseline is operator-created or of unknown
+    /// PackageFileContent baseline) for one artifact. A replacement may consider
+    /// only these for removal: a row without a baseline is operator-created or of unknown
     /// legacy lineage, and a package that does not ship that path says nothing
     /// about it. Parameters: @ArtifactId.
     /// </summary>

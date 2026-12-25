@@ -1,4 +1,7 @@
+using System.Diagnostics;
 using System.Text;
+using OpenModulePlatform.HostAgent.Runtime.Services;
+using OpenModulePlatform.Installation;
 using static OpenModulePlatform.Installation.InstallationEngine;
 
 namespace OpenModulePlatform.Bootstrapper;
@@ -73,9 +76,6 @@ internal sealed class ReleaseComponentSigning
 
     private string Run(string mode, string? path = null, bool allowInvalidSignature = false)
     {
-        // The explicit system executable uses the normal PowerShell execution
-        // policy and works even when the installer is launched outside a shell.
-        var powershell = Path.Join(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
         string[] arguments = ["-NoProfile", "-NonInteractive", "-File", _scriptPath, "-Mode", mode];
         if (path is not null)
         {
@@ -87,7 +87,7 @@ internal sealed class ReleaseComponentSigning
             arguments = [.. arguments, "-ExpectedSignerSubject", ExpectedSignerSubject];
         }
 
-        var result = RunProcess(powershell, arguments, throwOnFailure: false);
+        var result = RunSigningProcess(CreateStartInfo(arguments));
         if (result.ExitCode == 0)
         {
             return mode is "Sign" or "ProbeSignerSubject" ? result.StdOut : string.Empty;
@@ -108,5 +108,50 @@ internal sealed class ReleaseComponentSigning
         }
 
         throw new InvalidOperationException(detail.ToString());
+    }
+
+    internal static ProcessStartInfo CreateStartInfo(IReadOnlyList<string> arguments)
+    {
+        // The explicit system executable uses the normal PowerShell execution
+        // policy and works even when the installer is launched outside a shell.
+        // RunProcess is not used here: it corrects PSModulePath only together
+        // with an execution-policy bypass.
+        var info = new ProcessStartInfo(
+            Path.Join(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"))
+        {
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+
+        // Windows PowerShell 5.1 cannot load the core modules that a pwsh 7
+        // launcher puts first in the inherited PSModulePath.
+        var modulePath = BuildWindowsPowerShellModulePath();
+        if (!string.IsNullOrWhiteSpace(modulePath))
+        {
+            info.Environment["PSModulePath"] = modulePath;
+        }
+
+        foreach (var argument in arguments)
+        {
+            info.ArgumentList.Add(argument);
+        }
+
+        return info;
+    }
+
+    private static ProcessResult RunSigningProcess(ProcessStartInfo info)
+    {
+        using var process = Process.Start(info)
+            ?? throw new InvalidOperationException($"Could not start process: {info.FileName}");
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+
+        // The overload waits only for exit; the drain bounds the wait for stream
+        // EOF, which a surviving grandchild could otherwise hold open.
+        process.WaitForExit(Timeout.Infinite);
+        var (stdout, stderr) = OmpProcessStreamDrain.Drain(stdoutTask, stderrTask);
+        return new ProcessResult(process.ExitCode, stdout, stderr);
     }
 }

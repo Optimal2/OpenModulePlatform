@@ -112,6 +112,7 @@ whether the decision is implemented.
 ## `runbooks/` — focused incident guidance
 
 - [hostagent-runtime-directory-removed.md](runbooks/hostagent-runtime-directory-removed.md) — diagnose and recover HostAgent or a managed service after its loaded .NET runtime directory is removed.
+- [dotnet-update-shared-framework.md](runbooks/dotnet-update-shared-framework.md) — steps after installing, repairing, or updating the .NET runtime or ASP.NET Core Hosting Bundle on a host that runs OMP processes.
 - [schema-ligger-efter-efter-import.md](runbooks/schema-ligger-efter-efter-import.md) — diagnose and repair a schema that lags an imported module definition.
 
 ## `quality/` — dated finding-disposition evidence

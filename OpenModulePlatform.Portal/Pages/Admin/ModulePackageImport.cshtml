@@ -227,7 +227,7 @@
         <h3>@L["Export universal module package"]</h3>
         <p class="muted">@L["Create one universal zip with any mix of module definitions, artifact packages, host configs, config overlays, widgets, and widget runtime data."]</p>
 
-        <form method="get" asp-page-handler="ExportUniversal" class="form-grid top-gap">
+        <form method="post" asp-page-handler="ExportUniversal" class="form-grid top-gap">
             <div class="field-grid field-grid--2">
                 <div class="form-field">
                     <label asp-for="UniversalExportInput.PackageKey">@L["Package key"]</label>
@@ -275,7 +275,7 @@
                         @foreach (var definition in Model.AppliedDefinitions)
                         {
                             <label class="checkbox-row">
-                                <input type="checkbox" name="UniversalExportInput.ModuleKeys" value="@definition.ModuleKey" />
+                                <input type="checkbox" name="UniversalExportInput.ModuleKeys" value="@definition.ModuleKey" checked="@Model.UniversalExportInput.ModuleKeys.Contains(definition.ModuleKey)" />
                                 <span><code>@definition.ModuleKey</code> @definition.DefinitionVersion</span>
                             </label>
                         }
@@ -288,7 +288,7 @@
                         @foreach (var artifact in Model.ArtifactRows)
                         {
                             <label class="checkbox-row">
-                                <input type="checkbox" name="UniversalExportInput.ArtifactIds" value="@artifact.ArtifactId" />
+                                <input type="checkbox" name="UniversalExportInput.ArtifactIds" value="@artifact.ArtifactId" checked="@Model.UniversalExportInput.ArtifactIds.Contains(artifact.ArtifactId)" />
                                 <span><code>@artifact.ModuleKey/@artifact.AppKey</code> @artifact.PackageType @artifact.Version</span>
                             </label>
                         }
@@ -301,7 +301,7 @@
                         @foreach (var item in Model.HostConfigurationRows)
                         {
                             <label class="checkbox-row">
-                                <input type="checkbox" name="UniversalExportInput.HostConfigurationDocumentIds" value="@item.HostConfigurationDocumentId" />
+                                <input type="checkbox" name="UniversalExportInput.HostConfigurationDocumentIds" value="@item.HostConfigurationDocumentId" checked="@Model.UniversalExportInput.HostConfigurationDocumentIds.Contains(item.HostConfigurationDocumentId)" />
                                 <span><code>@item.HostKey</code> @item.ConfigurationVersion</span>
                             </label>
                         }
@@ -314,7 +314,7 @@
                         @foreach (var item in Model.ConfigOverlayRows)
                         {
                             <label class="checkbox-row">
-                                <input type="checkbox" name="UniversalExportInput.ConfigOverlayDocumentIds" value="@item.ConfigOverlayDocumentId" />
+                                <input type="checkbox" name="UniversalExportInput.ConfigOverlayDocumentIds" value="@item.ConfigOverlayDocumentId" checked="@Model.UniversalExportInput.ConfigOverlayDocumentIds.Contains(item.ConfigOverlayDocumentId)" />
                                 <span><code>@item.HostKey/@item.OverlayKey</code> @item.OverlayVersion</span>
                             </label>
                         }
@@ -327,7 +327,7 @@
                         @foreach (var widget in Model.WidgetRows)
                         {
                             <label class="checkbox-row">
-                                <input type="checkbox" name="UniversalExportInput.WidgetIds" value="@widget.WidgetId" />
+                                <input type="checkbox" name="UniversalExportInput.WidgetIds" value="@widget.WidgetId" checked="@Model.UniversalExportInput.WidgetIds.Contains(widget.WidgetId)" />
                                 <span>@widget.Title <code>@widget.WidgetKey</code> @widget.WidgetVersion</span>
                             </label>
                         }

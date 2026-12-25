@@ -119,7 +119,7 @@ public sealed class InstanceTemplateAppEditModel : OmpPortalPageModel
 
         try
         {
-            var id = await _repo.SaveInstanceTemplateAppInstanceAsync(
+            var (id, carryForward, configurationCarryMessage) = await _repo.SaveInstanceTemplateAppInstanceAsync(
                 new InstanceTemplateAppInstanceEditData
                 {
                     InstanceTemplateAppInstanceId = Input.InstanceTemplateAppInstanceId,
@@ -147,7 +147,18 @@ public sealed class InstanceTemplateAppEditModel : OmpPortalPageModel
                 },
                 ct);
 
-            StatusMessage = IsCreate ? T("Desired app added.") : T("Desired app updated.");
+            var message = IsCreate ? T("Desired app added.") : T("Desired app updated.");
+            if (!string.IsNullOrWhiteSpace(configurationCarryMessage))
+            {
+                message += " " + configurationCarryMessage;
+            }
+
+            if (carryForward.BuildImportMessage() is { } carryForwardMessage)
+            {
+                message += " " + carryForwardMessage;
+            }
+
+            StatusMessage = message;
             return RedirectToPage("/Admin/InstanceTemplateAppEdit", new { id });
         }
         catch (SqlException ex)
@@ -309,6 +320,28 @@ public sealed class InstanceTemplateAppEditModel : OmpPortalPageModel
                 nameof(Input.InstanceTemplateHostId),
                 T("Only one active desired app row can exist for the selected app and host placement."));
         }
+
+        await ValidateDesiredArtifactNotStaleAsync(ct);
+    }
+
+    // Artifact imports move DesiredArtifactId on their own, so a form opened before an
+    // import must not write its old version back.
+    private async Task ValidateDesiredArtifactNotStaleAsync(CancellationToken ct)
+    {
+        if (IsCreate || Input.LoadedDesiredArtifactId is not int loadedArtifactId)
+        {
+            return;
+        }
+
+        var stored = await _repo.GetInstanceTemplateAppInstanceAsync(Input.InstanceTemplateAppInstanceId, ct);
+        if (stored is not null
+            && (stored.DesiredArtifactId ?? 0) != loadedArtifactId
+            && stored.DesiredArtifactId != Input.DesiredArtifactId)
+        {
+            ModelState.AddModelError(
+                nameof(Input.DesiredArtifactId),
+                T("The desired artifact was changed after this form was opened. Open the desired app again and repeat your changes."));
+        }
     }
 
     private void ValidateBasicInput()
@@ -365,6 +398,7 @@ public sealed class InstanceTemplateAppEditModel : OmpPortalPageModel
             InstallPath = row.InstallPath,
             InstallationName = row.InstallationName,
             DesiredArtifactId = row.DesiredArtifactId,
+            LoadedDesiredArtifactId = row.DesiredArtifactId ?? 0,
             DesiredConfigId = row.DesiredConfigId,
             ExpectedLogin = row.ExpectedLogin,
             ExpectedClientHostName = row.ExpectedClientHostName,
@@ -449,6 +483,12 @@ public sealed class InstanceTemplateAppEditModel : OmpPortalPageModel
 
         [Display(Name = "Desired artifact")]
         public int? DesiredArtifactId { get; set; }
+
+        /// <summary>
+        /// The desired artifact the form was opened with: 0 when the row had none, null when
+        /// the form did not post it.
+        /// </summary>
+        public int? LoadedDesiredArtifactId { get; set; }
 
         [Display(Name = "ConfigId")]
         public ModuleConfigId? DesiredConfigId { get; set; }

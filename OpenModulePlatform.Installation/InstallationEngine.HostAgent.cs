@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Runtime.Versioning;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
@@ -16,6 +17,8 @@ namespace OpenModulePlatform.Installation;
 
 public static partial class InstallationEngine
 {
+    private const string HostAgentCredentialStoreFileName = "hostagent.credentials.json";
+
     public static async Task InstallHostAgentAsync(BootstrapConfig config, string payloadRoot)
     {
         if (!OperatingSystem.IsWindows())
@@ -50,6 +53,10 @@ public static partial class InstallationEngine
         var installPath = serviceIdentity.InstallPath;
         var stagingRoot = Path.Join(Path.GetTempPath(), "OMP.HostAgent", Guid.NewGuid().ToString("N"));
         var sourceDirectory = packagePath;
+        var stoppedServices = new List<WindowsServiceCandidate>();
+        var removedServices = new List<string>();
+        var backupPath = string.Empty;
+        var installChanged = false;
 
         try
         {
@@ -66,6 +73,7 @@ public static partial class InstallationEngine
             }
 
             var hostAgentServices = EnumerateHostAgentWindowsServices(serviceIdentity.ServiceNamePrefix, installPath);
+            var duplicateServices = new List<WindowsServiceCandidate>();
             foreach (var service in hostAgentServices)
             {
                 if (string.Equals(service.Name, serviceIdentity.ServiceName, StringComparison.OrdinalIgnoreCase))
@@ -82,25 +90,28 @@ public static partial class InstallationEngine
                     continue;
                 }
 
-                InstallOutput.Info($"> Remove duplicate HostAgent service {service.Name}");
-                DeleteWindowsService(service.Name);
+                duplicateServices.Add(service);
+                StopServiceForUpdate(service, stoppedServices);
             }
 
             var serviceExists = ServiceExists(serviceIdentity.ServiceName);
             if (serviceExists)
             {
-                StopService(serviceIdentity.ServiceName);
+                StopServiceForUpdate(
+                    new WindowsServiceCandidate(
+                        serviceIdentity.ServiceName,
+                        GetWindowsServiceExecutablePath(serviceIdentity.ServiceName)),
+                    stoppedServices);
             }
 
+            RestrictEarlierHostAgentBackups(installPath);
             if (Directory.Exists(installPath) && hostAgent.BackupExistingInstall)
             {
-                var backupPath = CreateBackupPath(installPath);
-                InstallOutput.Info($"> Backup HostAgent {installPath} -> {backupPath}");
-                Directory.CreateDirectory(Path.GetDirectoryName(backupPath)!);
-                CopyDirectory(installPath, backupPath);
+                backupPath = BackupHostAgentInstall(installPath);
             }
 
             InstallOutput.Info($"> Install HostAgent {installPath}");
+            installChanged = true;
             CopyDirectory(sourceDirectory, installPath);
             await WriteHostAgentSettingsAsync(config, installPath, serviceIdentity);
 
@@ -108,6 +119,16 @@ public static partial class InstallationEngine
             if (!File.Exists(executablePath))
             {
                 throw new FileNotFoundException("HostAgent executable was not found after installation.", executablePath);
+            }
+
+            // Duplicates stay registered until the new files are in place, so a failed copy can
+            // still start them again. They must be gone before the new HostAgent runs a cycle.
+            foreach (var service in duplicateServices)
+            {
+                InstallOutput.Info($"> Remove duplicate HostAgent service {service.Name}");
+                DeleteWindowsService(service.Name);
+                stoppedServices.Remove(service);
+                removedServices.Add(service.Name);
             }
 
             RunHostAgentOnce(executablePath, installPath, serviceIdentity.ServiceName);
@@ -123,6 +144,10 @@ public static partial class InstallationEngine
             else
             {
                 CreateService(hostAgent, serviceIdentity, executablePath, serviceAccountPassword);
+
+                // The new registration belongs to the new files; a later failure must not
+                // put the old ones back underneath it.
+                backupPath = string.Empty;
             }
 
             ApplyHostAgentServiceRecovery(
@@ -134,10 +159,172 @@ public static partial class InstallationEngine
                 StartService(serviceIdentity.ServiceName);
             }
         }
+        catch
+        {
+            RecoverFailedHostAgentUpdate(installPath, installChanged, backupPath, stoppedServices, StartService);
+            foreach (var serviceName in removedServices)
+            {
+                InstallOutput.Error(
+                    $"Duplicate Windows service '{serviceName}' was removed before the install failed and is no longer registered.");
+            }
+
+            throw;
+        }
         finally
         {
             TryDeleteDirectory(stagingRoot);
         }
+    }
+
+    private static void StopServiceForUpdate(
+        WindowsServiceCandidate service,
+        List<WindowsServiceCandidate> stoppedServices)
+    {
+        // Recorded before the stop: a stop that times out can still complete afterwards.
+        var state = QueryServiceState(service.Name);
+        if (state.Contains("RUNNING", StringComparison.OrdinalIgnoreCase)
+            || state.Contains("START_PENDING", StringComparison.OrdinalIgnoreCase))
+        {
+            stoppedServices.Add(service);
+        }
+
+        StopService(service.Name);
+    }
+
+    /// <summary>
+    /// Puts the backed-up files back and starts the services that a failed install stopped.
+    /// Never throws for an expected failure: the exception that failed the install is the one
+    /// that must reach the operator, so everything left undone is written as an error line.
+    /// </summary>
+    internal static void RecoverFailedHostAgentUpdate(
+        string installPath,
+        bool installChanged,
+        string backupPath,
+        IReadOnlyCollection<WindowsServiceCandidate> stoppedServices,
+        Action<string> startService)
+    {
+        var installUsable = !installChanged;
+        if (installChanged && !string.IsNullOrWhiteSpace(backupPath))
+        {
+            InstallOutput.Info($"> Restore HostAgent {backupPath} -> {installPath}");
+            try
+            {
+                CopyDirectory(backupPath, installPath);
+                installUsable = true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                InstallOutput.Error(
+                    $"HostAgent files could not be restored: {ex.Message} Copy '{backupPath}' to '{installPath}' manually.");
+            }
+        }
+
+        foreach (var service in stoppedServices)
+        {
+            var usesInstallPath = string.IsNullOrWhiteSpace(service.ExecutablePath)
+                || IsSameOrChildPath(installPath, service.ExecutablePath);
+            if (usesInstallPath && !installUsable)
+            {
+                InstallOutput.Error(
+                    $"Windows service '{service.Name}' was running before this install and is left stopped, because '{installPath}' is only partly updated.");
+                continue;
+            }
+
+            try
+            {
+                startService(service.Name);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                InstallOutput.Error(
+                    $"Windows service '{service.Name}' was running before this install and is left stopped, because it could not be started again: {ex.Message}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Copies the existing install to a new backup directory that only Administrators, SYSTEM
+    /// and the installing identity can read, and returns its path.
+    /// </summary>
+    /// <remarks>
+    /// The install directory holds the credential store, whose only real protection is its file
+    /// ACL, and the settings with the SQL connection string. A copied file takes the ACL of the
+    /// directory it lands in, so the directory is restricted before anything is copied.
+    /// </remarks>
+    internal static string BackupHostAgentInstall(string installPath)
+    {
+        var backupPath = CreateBackupPath(installPath);
+        InstallOutput.Info($"> Backup HostAgent {installPath} -> {backupPath}");
+        Directory.CreateDirectory(backupPath);
+        RestrictBackupDirectory(backupPath);
+        CopyDirectory(installPath, backupPath);
+        return backupPath;
+    }
+
+    /// <summary>
+    /// Restricts the HostAgent backups that earlier versions left with the inherited ACL. A
+    /// backup that cannot be restricted gives a warning and does not stop the install.
+    /// </summary>
+    internal static void RestrictEarlierHostAgentBackups(string installPath)
+    {
+        var backupRoot = Path.GetDirectoryName(CreateBackupPath(installPath))!;
+        if (!Directory.Exists(backupRoot))
+        {
+            return;
+        }
+
+        var earlierBackups = Directory
+            .EnumerateDirectories(backupRoot)
+            .Where(IsHostAgentBackup)
+            .ToArray();
+        foreach (var earlierBackup in earlierBackups)
+        {
+            try
+            {
+                RestrictBackupDirectory(earlierBackup);
+            }
+            catch (Exception ex) when (ex is IOException
+                or UnauthorizedAccessException
+                or InvalidOperationException
+                or NotSupportedException)
+            {
+                InstallOutput.Info($"WARNING: Could not restrict access to HostAgent backup '{earlierBackup}': {ex.Message}");
+            }
+        }
+    }
+
+    internal static bool IsHostAgentBackup(string directory)
+        => File.Exists(Path.Join(directory, HostAgentWindowsServiceExecutableName))
+            || File.Exists(Path.Join(directory, HostAgentCredentialStoreFileName));
+
+    [SupportedOSPlatform("windows")]
+    private static void RestrictBackupDirectory(string path)
+    {
+        var security = new DirectorySecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+
+        var grantees = new List<SecurityIdentifier>
+        {
+            new(WellKnownSidType.BuiltinAdministratorsSid, null),
+            new(WellKnownSidType.LocalSystemSid, null)
+        };
+        using var current = WindowsIdentity.GetCurrent();
+        if (current.User is not null)
+        {
+            grantees.Add(current.User);
+        }
+
+        foreach (var sid in grantees)
+        {
+            security.AddAccessRule(new FileSystemAccessRule(
+                sid,
+                FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None,
+                AccessControlType.Allow));
+        }
+
+        new DirectoryInfo(path).SetAccessControl(security);
     }
 
     internal static async Task WriteHostAgentSettingsAsync(
@@ -148,14 +335,21 @@ public static partial class InstallationEngine
         var hostAgent = config.HostAgent;
         var settings = hostAgent.AppSettings?.DeepClone()
             ?? CreateDefaultHostAgentSettings(config, serviceIdentity);
-        var credentialPlan = CreateHostAgentCredentialPlan(config, installPath);
+        var fileName = string.IsNullOrWhiteSpace(hostAgent.SettingsFileName)
+            ? "appsettings.Production.json"
+            : hostAgent.SettingsFileName.Trim();
+        var path = CombineUnderRoot(installPath, fileName);
+        var credentialPlan = CreateHostAgentCredentialPlan(
+            config,
+            installPath,
+            await ReadExistingHostAgentSettingsAsync(path));
 
         var tokens = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["SqlConnectionString"] = BuildConnectionString(config.Sql, config.Sql.Database),
             ["ArtifactStoreRoot"] = Path.GetFullPath(config.ArtifactStoreRoot.Trim()),
             ["HostAgent.InstallPath"] = serviceIdentity.InstallPath,
-            ["HostAgent.LocalArtifactCacheRoot"] = hostAgent.LocalArtifactCacheRoot,
+            ["HostAgent.LocalArtifactCacheRoot"] = ResolveLocalArtifactCacheRoot(hostAgent, serviceIdentity),
             ["HostAgent.HostKey"] = hostAgent.HostKey,
             ["HostAgent.HostName"] = hostAgent.HostName,
             ["HostAgent.ServiceName"] = serviceIdentity.ServiceName
@@ -164,10 +358,6 @@ public static partial class InstallationEngine
         ReplaceTokens(settings, tokens);
         SynchronizeHostAgentSettings(settings, config, credentialPlan, serviceIdentity);
 
-        var fileName = string.IsNullOrWhiteSpace(hostAgent.SettingsFileName)
-            ? "appsettings.Production.json"
-            : hostAgent.SettingsFileName.Trim();
-        var path = CombineUnderRoot(installPath, fileName);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
 
         await WriteHostAgentCredentialStoreAsync(credentialPlan, hostAgent.ServiceAccountName);
@@ -177,6 +367,39 @@ public static partial class InstallationEngine
             settings.ToJsonString(JsonOptions),
             new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
     }
+
+    private static async Task<JsonNode?> ReadExistingHostAgentSettingsAsync(string path)
+    {
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonNode.Parse(
+                await File.ReadAllTextAsync(path),
+                documentOptions: new JsonDocumentOptions
+                {
+                    AllowTrailingCommas = true,
+                    CommentHandling = JsonCommentHandling.Skip
+                });
+        }
+        catch (JsonException)
+        {
+            // The parser message can quote file content, and the file holds a connection string.
+            InstallOutput.Info(
+                $"WARNING: Existing HostAgent settings '{path}' are not valid JSON; stored credential references are not kept.");
+            return null;
+        }
+    }
+
+    private static string ResolveLocalArtifactCacheRoot(
+        HostAgentInstallOptions hostAgent,
+        HostAgentBootstrapServiceIdentity serviceIdentity)
+        => string.IsNullOrWhiteSpace(hostAgent.LocalArtifactCacheRoot)
+            ? Path.Join(serviceIdentity.InstallPath, "ArtifactCache")
+            : hostAgent.LocalArtifactCacheRoot.Trim();
 
     internal static void RunHostAgentOnce(string executablePath, string installPath, string serviceName)
     {
@@ -215,7 +438,12 @@ public static partial class InstallationEngine
         hostAgentSettings["HostName"] = hostAgent.HostName;
         hostAgentSettings["RefreshSeconds"] = hostAgent.RefreshSeconds;
         hostAgentSettings["CentralArtifactRoot"] = Path.GetFullPath(config.ArtifactStoreRoot.Trim());
-        hostAgentSettings["LocalArtifactCacheRoot"] = hostAgent.LocalArtifactCacheRoot;
+        if (!string.IsNullOrWhiteSpace(hostAgent.LocalArtifactCacheRoot)
+            || string.IsNullOrWhiteSpace(GetJsonStringProperty(hostAgentSettings, "LocalArtifactCacheRoot")))
+        {
+            hostAgentSettings["LocalArtifactCacheRoot"] = ResolveLocalArtifactCacheRoot(hostAgent, serviceIdentity);
+        }
+
         hostAgentSettings["DeployWebApps"] = hostAgent.DeployWebApps;
         hostAgentSettings["IisSiteName"] = hostAgent.IisSiteName;
         hostAgentSettings["EnsureIisSite"] = hostAgent.EnsureIisSite;
@@ -282,11 +510,18 @@ public static partial class InstallationEngine
         credentialStore["EntropyPurpose"] = credentialPlan.StoreSettings.EntropyPurpose;
     }
 
+    /// <param name="existingSettings">
+    /// The settings file that the plan replaces, if any. A profile normally has its secrets
+    /// blanked after the first install, so a blank password keeps the credential reference that
+    /// the same account already has.
+    /// </param>
     internal static HostAgentCredentialBootstrapPlan CreateHostAgentCredentialPlan(
         BootstrapConfig config,
-        string installPath)
+        string installPath,
+        JsonNode? existingSettings = null)
     {
         var hostAgent = config.HostAgent;
+        var existingHostAgent = GetHostAgentSettingsWithCredentialStore(hostAgent.CredentialStore, existingSettings);
         var credentials = new List<HostAgentPlainTextCredential>();
         var overrides = new Dictionary<string, HostAgentIisAppPoolIdentitySettings>(StringComparer.OrdinalIgnoreCase);
 
@@ -298,6 +533,12 @@ public static partial class InstallationEngine
             hostAgent.ServiceAccountCredentialKey,
             serviceAccountPassword,
             "hostagent:self-upgrade");
+        serviceAccountCredentialKey = KeepExistingCredentialKey(
+            serviceAccountCredentialKey,
+            hostAgent.ServiceAccountName,
+            GetJsonObjectProperty(existingHostAgent, "SelfUpgrade"),
+            "ServiceAccountName",
+            "ServiceAccountPasswordCredentialKey");
         AddCredentialIfConfigured(
             credentials,
             serviceAccountCredentialKey,
@@ -312,32 +553,49 @@ public static partial class InstallationEngine
             hostAgent.IisAppPoolPasswordCredentialKey,
             defaultIisPassword,
             "iis:default");
+        defaultIisCredentialKey = KeepExistingCredentialKey(
+            defaultIisCredentialKey,
+            hostAgent.IisAppPoolUserName,
+            existingHostAgent,
+            "IisAppPoolUserName",
+            "IisAppPoolPasswordCredentialKey");
         AddCredentialIfConfigured(
             credentials,
             defaultIisCredentialKey,
             hostAgent.IisAppPoolUserName,
             defaultIisPassword);
 
-        var serviceAppPassword = string.IsNullOrWhiteSpace(hostAgent.ServiceAppPassword)
-            ? serviceAccountPassword
-            : ResolveInstallerSecret(
-                hostAgent.ServiceAppPassword,
-                config,
-                "HostAgent:ServiceAppPassword");
+        var serviceAppUserName = string.IsNullOrWhiteSpace(hostAgent.ServiceAppUserName)
+            ? hostAgent.ServiceAccountName
+            : hostAgent.ServiceAppUserName;
+        var serviceAppUsesServiceAccount = string.IsNullOrWhiteSpace(hostAgent.ServiceAppUserName)
+            || IsSameWindowsAccount(serviceAppUserName, hostAgent.ServiceAccountName);
+        var serviceAppPassword = ResolveInstallerSecret(
+            hostAgent.ServiceAppPassword,
+            config,
+            "HostAgent:ServiceAppPassword");
+        if (string.IsNullOrWhiteSpace(serviceAppPassword) && serviceAppUsesServiceAccount)
+        {
+            serviceAppPassword = serviceAccountPassword;
+        }
+
         var serviceAppCredentialKey = ResolveCredentialKey(
             hostAgent.ServiceAppPasswordCredentialKey,
             serviceAppPassword,
             "service-app:default");
-        var serviceAppUserName = string.IsNullOrWhiteSpace(hostAgent.ServiceAppUserName)
-            ? hostAgent.ServiceAccountName
-            : hostAgent.ServiceAppUserName;
         if (string.IsNullOrWhiteSpace(hostAgent.ServiceAppPasswordCredentialKey)
-            && string.Equals(serviceAppUserName, hostAgent.ServiceAccountName, StringComparison.OrdinalIgnoreCase)
+            && serviceAppUsesServiceAccount
             && string.Equals(serviceAppPassword, serviceAccountPassword, StringComparison.Ordinal))
         {
             serviceAppCredentialKey = serviceAccountCredentialKey;
         }
 
+        serviceAppCredentialKey = KeepExistingCredentialKey(
+            serviceAppCredentialKey,
+            serviceAppUserName,
+            existingHostAgent,
+            "ServiceAppUserName",
+            "ServiceAppPasswordCredentialKey");
         AddCredentialIfConfigured(
             credentials,
             serviceAppCredentialKey,
@@ -361,6 +619,14 @@ public static partial class InstallationEngine
                 configured.PasswordCredentialKey,
                 overridePassword,
                 "service-app:override:" + SanitizeCredentialKey(pair.Key));
+            overrideCredentialKey = KeepExistingCredentialKey(
+                overrideCredentialKey,
+                configured.UserName,
+                GetJsonObjectProperty(
+                    GetJsonObjectProperty(existingHostAgent, "ServiceAppIdentityOverrides"),
+                    pair.Key),
+                "UserName",
+                "PasswordCredentialKey");
 
             AddCredentialIfConfigured(
                 credentials,
@@ -391,6 +657,14 @@ public static partial class InstallationEngine
                 configured.PasswordCredentialKey,
                 overridePassword,
                 "iis:override:" + SanitizeCredentialKey(pair.Key));
+            overrideCredentialKey = KeepExistingCredentialKey(
+                overrideCredentialKey,
+                configured.UserName,
+                GetJsonObjectProperty(
+                    GetJsonObjectProperty(existingHostAgent, "IisAppPoolOverrides"),
+                    pair.Key),
+                "UserName",
+                "PasswordCredentialKey");
 
             AddCredentialIfConfigured(
                 credentials,
@@ -411,7 +685,9 @@ public static partial class InstallationEngine
             || serviceAppOverrides.Values.Any(static value => !string.IsNullOrWhiteSpace(value.PasswordCredentialKey))
             || overrides.Values.Any(static value => !string.IsNullOrWhiteSpace(value.PasswordCredentialKey));
         var storeSettings = CreateCredentialStoreSettings(
-            hostAgent.CredentialStore,
+            KeepExistingCredentialStore(
+                hostAgent.CredentialStore,
+                GetJsonObjectProperty(existingHostAgent, "CredentialStore")),
             installPath,
             credentials.Count > 0 || hasCredentialReferences);
 
@@ -431,6 +707,87 @@ public static partial class InstallationEngine
             credentials);
     }
 
+    /// <summary>
+    /// Returns the existing <c>HostAgent</c> section when its credential store is in use and the
+    /// profile does not turn the store off; otherwise null, so nothing is kept from it.
+    /// </summary>
+    private static JsonNode? GetHostAgentSettingsWithCredentialStore(
+        HostAgentCredentialStoreBootstrapOptions options,
+        JsonNode? existingSettings)
+    {
+        if (string.Equals(
+            options.AutomationMode?.Trim(),
+            HostAgentCredentialAutomationModes.Disabled,
+            StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var existingHostAgent = GetJsonObjectProperty(existingSettings, "HostAgent");
+        var existingMode = GetJsonStringProperty(
+            GetJsonObjectProperty(existingHostAgent, "CredentialStore"),
+            "AutomationMode");
+        return HostAgentCredentialAutomationModes.IsKnown(existingMode)
+            && !existingMode.Equals(HostAgentCredentialAutomationModes.Disabled, StringComparison.OrdinalIgnoreCase)
+                ? existingHostAgent
+                : null;
+    }
+
+    private static string KeepExistingCredentialKey(
+        string credentialKey,
+        string userName,
+        JsonNode? existingIdentity,
+        string userNameProperty,
+        string credentialKeyProperty)
+        => string.IsNullOrWhiteSpace(credentialKey)
+            && IsSameWindowsAccount(userName, GetJsonStringProperty(existingIdentity, userNameProperty))
+                ? GetJsonStringProperty(existingIdentity, credentialKeyProperty)
+                : credentialKey;
+
+    private static HostAgentCredentialStoreBootstrapOptions KeepExistingCredentialStore(
+        HostAgentCredentialStoreBootstrapOptions options,
+        JsonNode? existingStore)
+    {
+        if (existingStore is null)
+        {
+            return options;
+        }
+
+        // Stored passwords can only be decrypted with the entropy they were written with, and a
+        // profile that says nothing about it carries the default value.
+        var existingEntropy = GetJsonStringProperty(existingStore, "EntropyPurpose");
+        var profileHasDefaultEntropy = string.IsNullOrWhiteSpace(options.EntropyPurpose)
+            || options.EntropyPurpose.Trim().Equals(
+                new HostAgentCredentialStoreBootstrapOptions().EntropyPurpose,
+                StringComparison.Ordinal);
+
+        return new HostAgentCredentialStoreBootstrapOptions
+        {
+            AutomationMode = string.IsNullOrWhiteSpace(options.AutomationMode)
+                ? GetJsonStringProperty(existingStore, "AutomationMode")
+                : options.AutomationMode,
+            FilePath = string.IsNullOrWhiteSpace(options.FilePath)
+                ? GetJsonStringProperty(existingStore, "FilePath")
+                : options.FilePath,
+            ProtectionScope = options.ProtectionScope,
+            EntropyPurpose = profileHasDefaultEntropy && existingEntropy.Length > 0
+                ? existingEntropy
+                : options.EntropyPurpose
+        };
+    }
+
+    /// <summary>
+    /// True when both names are set and name the same account, also across the
+    /// <c>user@domain</c> and <c>DOMAIN\user</c> forms.
+    /// </summary>
+    private static bool IsSameWindowsAccount(string left, string right)
+        => !string.IsNullOrWhiteSpace(left)
+            && !string.IsNullOrWhiteSpace(right)
+            && (WindowsAccountEquals(left, right)
+                || ResolveWindowsAccountNameCandidates(left)
+                    .Intersect(ResolveWindowsAccountNameCandidates(right), StringComparer.OrdinalIgnoreCase)
+                    .Any());
+
     internal static HostAgentCredentialStoreSettings CreateCredentialStoreSettings(
         HostAgentCredentialStoreBootstrapOptions options,
         string installPath,
@@ -441,7 +798,7 @@ public static partial class InstallationEngine
             : options.AutomationMode.Trim();
 
         var filePath = string.IsNullOrWhiteSpace(options.FilePath) && isRequired
-            ? Path.Join(Path.GetFullPath(installPath), "hostagent.credentials.json")
+            ? Path.Join(Path.GetFullPath(installPath), HostAgentCredentialStoreFileName)
             : options.FilePath?.Trim() ?? string.Empty;
 
         var settings = new HostAgentCredentialStoreSettings
@@ -510,6 +867,9 @@ public static partial class InstallationEngine
 
         // Same protected ACL as set-hostagent-credential-store.ps1: Administrators,
         // SYSTEM, the installing identity and the HostAgent service account (B65).
+        // The replaced file has the directory's ACL, so it is restricted before the
+        // service account is looked up: a failed lookup must not leave it readable.
+        HostAgentCredentialStoreFileAcl.Apply(path);
         HostAgentCredentialStoreFileAcl.Apply(path, serviceAccountName);
     }
 
@@ -650,10 +1010,11 @@ public static partial class InstallationEngine
         HostAgentBootstrapServiceIdentity serviceIdentity)
     {
         var hostAgent = config.HostAgent;
-        var localArtifactCacheRoot = string.IsNullOrWhiteSpace(hostAgent.LocalArtifactCacheRoot)
-            ? Path.Join(serviceIdentity.InstallPath, "ArtifactCache")
-            : hostAgent.LocalArtifactCacheRoot.Trim();
+        var localArtifactCacheRoot = ResolveLocalArtifactCacheRoot(hostAgent, serviceIdentity);
 
+        // Serialized without JsonOptions, which would write camelCase names. The PascalCase keys
+        // that are set later would then be added beside them, and the configuration provider
+        // rejects a file with keys that differ only by case.
         return JsonNode.Parse(
             JsonSerializer.Serialize(
                 new
@@ -726,8 +1087,7 @@ public static partial class InstallationEngine
                         EnableRpc = true,
                         RpcAllowedClientServiceNames = Array.Empty<string>()
                     }
-                },
-                JsonOptions))!;
+                }))!;
     }
 
     internal static void ReplaceTokens(JsonNode node, IReadOnlyDictionary<string, string> tokens)

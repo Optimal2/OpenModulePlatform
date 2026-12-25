@@ -7,4 +7,6 @@
   <data name="The report query returned no columns." xml:space="preserve"><value>The report query returned no columns.</value></data>
   <data name="No rows were returned." xml:space="preserve"><value>No rows were returned.</value></data>
   <data name="Result truncated at {0} rows." xml:space="preserve"><value>Result truncated at {0} rows.</value></data>
+  <data name="This content page was changed by someone else since you opened it. Your changes were not saved. Copy your changes, reload the page and try again." xml:space="preserve"><value>This content page was changed by someone else since you opened it. Your changes were not saved. Copy your changes, reload the page and try again.</value></data>
+  <data name="You cannot use the report {0} because you do not have access to it." xml:space="preserve"><value>You cannot use the report {0} because you do not have access to it.</value></data>
 </root>

@@ -1815,13 +1815,15 @@ $results = [System.Collections.Generic.List[object]]::new()
 
 foreach ($repository in $repositories) {
     $repositoryPath = Get-RepositoryPath -Repository $repository
-    $repositoryName = Split-Path -Leaf $repositoryPath
+    # Not $repositoryName: variable names are case-insensitive, so that is the
+    # [string[]] script parameter, and a value assigned to it becomes an array.
+    $currentRepositoryName = Split-Path -Leaf $repositoryPath
     $manifestPath = Join-Path $repositoryPath $ManifestRelativePath
     $cmdPath = Join-Path $repositoryPath $CommandWrapperRelativePath
 
     if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Missing manifest' `
             -ExitCode $null `
             -Package '' `
@@ -1833,7 +1835,7 @@ foreach ($repository in $repositories) {
 
     if (-not (Test-Path -LiteralPath $cmdPath -PathType Leaf)) {
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Missing wrapper' `
             -ExitCode $null `
             -Package '' `
@@ -1868,7 +1870,7 @@ foreach ($repository in $repositories) {
         # The file was checked above, but it can still be removed or replaced
         # between Test-Path and manifest metadata/read operations.
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest read failed' `
             -ExitCode $null `
             -Package '' `
@@ -1884,7 +1886,7 @@ foreach ($repository in $repositories) {
             "Check file permissions: $($_.Exception.Message)"
         ) -join ' '
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest read failed' `
             -ExitCode $null `
             -Package '' `
@@ -1899,7 +1901,7 @@ foreach ($repository in $repositories) {
             "Shorten the workspace path or enable long-path support where appropriate: $($_.Exception.Message)"
         ) -join ' '
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest read failed' `
             -ExitCode $null `
             -Package '' `
@@ -1910,7 +1912,7 @@ foreach ($repository in $repositories) {
     }
     catch [System.IO.InvalidDataException] {
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest read failed' `
             -ExitCode $null `
             -Package '' `
@@ -1925,7 +1927,7 @@ foreach ($repository in $repositories) {
             "Verify that the file is not locked, too large for a manifest, corrupted, being replaced, or on an unavailable drive: $($_.Exception.Message)"
         ) -join ' '
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest read failed' `
             -ExitCode $null `
             -Package '' `
@@ -1940,7 +1942,7 @@ foreach ($repository in $repositories) {
             "The script rejects manifests larger than $MaximumManifestFileLengthBytes bytes before ReadAllText; verify the file was not replaced between the size check and read operation."
         ) -join ' '
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest read failed' `
             -ExitCode $null `
             -Package '' `
@@ -1955,7 +1957,7 @@ foreach ($repository in $repositories) {
             "Verify that the manifest is valid UTF-8 JSON: $($_.Exception.Message)"
         ) -join ' '
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest read failed' `
             -ExitCode $null `
             -Package '' `
@@ -1972,7 +1974,7 @@ foreach ($repository in $repositories) {
             "Also verify that it is not a directory-like reparse target, too large for a manifest, blocked by another process, or affected by path-length limits: $($_.Exception.Message)"
         ) -join ' '
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest read failed' `
             -ExitCode $null `
             -Package '' `
@@ -2005,7 +2007,7 @@ foreach ($repository in $repositories) {
         ) -join [Environment]::NewLine
 
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest parse failed' `
             -ExitCode $null `
             -Package '' `
@@ -2021,7 +2023,7 @@ foreach ($repository in $repositories) {
     }
     catch {
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Manifest invalid' `
             -ExitCode $null `
             -Package '' `
@@ -2045,7 +2047,7 @@ foreach ($repository in $repositories) {
 
     # Keep the sanitized name for human-readable logs and the path hash for
     # uniqueness when different workspace roots contain same-named repositories.
-    $safeRepositoryName = Get-SafeFileName -Value $repositoryName
+    $safeRepositoryName = Get-SafeFileName -Value $currentRepositoryName
     $repoPathHash = Get-ShortStableHash -Value $repositoryPath
     $safeName = "$safeRepositoryName-$repoPathHash"
     $stdoutPath = Join-Path $runLogRootPath "$safeName$StdoutLogExtension"
@@ -2058,7 +2060,7 @@ foreach ($repository in $repositories) {
     # This script is a manual/CI validation command, not an importable module.
     # Use the information stream for progress so the success output stream can
     # remain reserved for validation result objects.
-    Write-ValidationProgressMessage "[$repositoryName] Running $commandWrapperDisplayName (timeout: $PerRepositoryTimeoutSeconds seconds)..."
+    Write-ValidationProgressMessage "[$currentRepositoryName] Running $commandWrapperDisplayName (timeout: $PerRepositoryTimeoutSeconds seconds)..."
 
     # --no-pause is a CMD-wrapper flag; the wrapper removes it before invoking
     # the underlying PowerShell script. call ensures the invoked .cmd file
@@ -2108,11 +2110,19 @@ foreach ($repository in $repositories) {
             PassThru = $true
         }
         $process = Start-Process @processParameters
+        try {
+            # Windows PowerShell 5.1 reports ExitCode only for a process whose
+            # handle was obtained while the process was still running.
+            $null = $process.Handle
+        }
+        catch {
+            Write-Verbose "Could not cache the process handle; the exit code may be unavailable. Error: $($_.Exception.Message)"
+        }
         $processStartTime = Get-ProcessStartTimeOrNull -Process $process
     }
     catch {
         $startError = $_.Exception.ToString()
-        Write-Warning "[$repositoryName] Failed to start CMD wrapper: $startError"
+        Write-Warning "[$currentRepositoryName] Failed to start CMD wrapper: $startError"
         $startFailureDetail = @(
             "Process start failed. Diagnostic only: $cmdStartDiagnosticText"
             'Stdout/stderr log files may not exist if cmd.exe could not start or if a redirected log path was locked.'
@@ -2120,7 +2130,7 @@ foreach ($repository in $repositories) {
         ) -join [Environment]::NewLine
 
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status 'Start failed' `
             -ExitCode $null `
             -Package $expectedPackagePath `
@@ -2156,20 +2166,20 @@ foreach ($repository in $repositories) {
             # Phase 1: verify the original cmd.exe still exists and is still the
             # same process instance before any termination attempt.
             if ($processExitedAfterTimeout) {
-                Write-Warning "[$repositoryName] Process exited after the timeout was detected; taskkill was not needed."
+                Write-Warning "[$currentRepositoryName] Process exited after the timeout was detected; taskkill was not needed."
             }
             else {
                 $processId = Get-ValidProcessIdOrNull -Process $process
                 $processIdText = Get-ProcessIdDisplayText -ProcessId $processId -Fallback '<unknown>'
-                Write-Warning "[$repositoryName] Timeout reached after $PerRepositoryTimeoutSeconds seconds. Terminating process tree for PID $processIdText."
+                Write-Warning "[$currentRepositoryName] Timeout reached after $PerRepositoryTimeoutSeconds seconds. Terminating process tree for PID $processIdText."
 
                 if ($null -eq $processId) {
-                    Write-Warning "[$repositoryName] Process PID could not be read or was invalid; taskkill was not attempted. Current identity: $(Get-ProcessIdentityDiagnostic -Process $process)."
+                    Write-Warning "[$currentRepositoryName] Process PID could not be read or was invalid; taskkill was not attempted. Current identity: $(Get-ProcessIdentityDiagnostic -Process $process)."
                 }
                 elseif (Test-ExpectedRunningCmdProcess `
                         -Process $process `
                         -ExpectedStartTime $processStartTime `
-                        -RepositoryName $repositoryName `
+                        -RepositoryName $currentRepositoryName `
                         -Phase 'after the timeout was detected' `
                         -ChangedIdentityAction 'taskkill was not attempted.') {
                     $taskKillAttempted = $false
@@ -2185,7 +2195,7 @@ foreach ($repository in $repositories) {
                         if (Test-ExpectedRunningCmdProcess `
                                 -Process $process `
                                 -ExpectedStartTime $processStartTime `
-                                -RepositoryName $repositoryName `
+                                -RepositoryName $currentRepositoryName `
                                 -Phase 'immediately before taskkill' `
                                 -ChangedIdentityAction 'termination was not attempted.') {
                             # This intentionally repeats the earlier process-state
@@ -2212,15 +2222,15 @@ foreach ($repository in $repositories) {
                     }
 
                     if ($taskKillAttempted -and $taskKillExitCode -ne 0) {
-                        Write-TaskKillFailureWarning -RepositoryName $repositoryName -ExitCode $taskKillExitCode -ProcessId $processId -Output @($taskKillOutput)
+                        Write-TaskKillFailureWarning -RepositoryName $currentRepositoryName -ExitCode $taskKillExitCode -ProcessId $processId -Output @($taskKillOutput)
                     }
 
                     $process.Refresh()
                     if ($process.HasExited) {
-                        Write-Verbose "[$repositoryName] Process exited after termination attempt."
+                        Write-Verbose "[$currentRepositoryName] Process exited after termination attempt."
                     }
                     elseif (-not $process.WaitForExit($PostTerminationWaitMilliseconds)) {
-                        Write-Warning "[$repositoryName] Process did not exit within $PostTerminationWaitSeconds seconds after termination attempt; exit code may be unavailable."
+                        Write-Warning "[$currentRepositoryName] Process did not exit within $PostTerminationWaitSeconds seconds after termination attempt; exit code may be unavailable."
                         try {
                             # Phase 3: direct Process.Kill() is only a fallback
                             # for the wrapper cmd.exe itself when taskkill.exe
@@ -2232,7 +2242,7 @@ foreach ($repository in $repositories) {
                             if (Test-ExpectedRunningCmdProcess `
                                     -Process $process `
                                     -ExpectedStartTime $processStartTime `
-                                    -RepositoryName $repositoryName `
+                                    -RepositoryName $currentRepositoryName `
                                     -Phase 'immediately before direct Process.Kill()' `
                                     -ChangedIdentityAction 'termination was not attempted.') {
                                 # The process can still exit between HasExited and
@@ -2240,16 +2250,16 @@ foreach ($repository in $repositories) {
                                 # diagnostic warning instead of a script failure.
                                 $process.Refresh()
                                 if ($process.HasExited) {
-                                    Write-Warning "[$repositoryName] Process exited immediately before direct Process.Kill(); no further termination was needed."
+                                    Write-Warning "[$currentRepositoryName] Process exited immediately before direct Process.Kill(); no further termination was needed."
                                 }
                                 else {
                                     $currentProcessId = Get-ValidProcessIdOrNull -Process $process
                                     $currentProcessIdText = Get-ProcessIdDisplayText -ProcessId $currentProcessId -Fallback $processIdText
-                                    Write-Warning "[$repositoryName] taskkill did not terminate the wrapper process tree; attempting direct Process.Kill() for PID $currentProcessIdText."
+                                    Write-Warning "[$currentRepositoryName] taskkill did not terminate the wrapper process tree; attempting direct Process.Kill() for PID $currentProcessIdText."
                                     $process.Kill()
                                     $process.Refresh()
                                     if ($process.HasExited) {
-                                        Write-Verbose "[$repositoryName] Direct Process.Kill() completed before the follow-up wait."
+                                        Write-Verbose "[$currentRepositoryName] Direct Process.Kill() completed before the follow-up wait."
                                     }
                                 }
                             }
@@ -2259,7 +2269,7 @@ foreach ($repository in $repositories) {
                                 $targetProcessIdOrSentinel = Get-ProcessIdOrSentinel -ProcessId $targetProcessId
                                 $targetProcessIdText = Get-ProcessIdDisplayText -ProcessId $targetProcessId -Fallback $processIdText
                                 $targetDiagnosticCommand = Get-TaskListDiagnosticCommand -ProcessId $targetProcessIdOrSentinel
-                                Write-Warning "[$repositoryName] Process with PID $targetProcessIdText still did not exit after direct Process.Kill(). Use Task Manager or run '$targetDiagnosticCommand' to verify the process tree has terminated before rerunning package validation."
+                                Write-Warning "[$currentRepositoryName] Process with PID $targetProcessIdText still did not exit after direct Process.Kill(). Use Task Manager or run '$targetDiagnosticCommand' to verify the process tree has terminated before rerunning package validation."
                             }
                         }
                         catch {
@@ -2268,14 +2278,14 @@ foreach ($repository in $repositories) {
                             try {
                                 $process.Refresh()
                                 if ($process.HasExited) {
-                                    Write-Warning "[$repositoryName] Direct Process.Kill() raced with natural process exit; no further termination was needed. Failure classification: $killFailureReason Original error: $killError"
+                                    Write-Warning "[$currentRepositoryName] Direct Process.Kill() raced with natural process exit; no further termination was needed. Failure classification: $killFailureReason Original error: $killError"
                                 }
                                 else {
-                                    Write-Warning "[$repositoryName] Direct Process.Kill() after timeout failed while the process still appeared to be running. Failure classification: $killFailureReason Original error: $killError"
+                                    Write-Warning "[$currentRepositoryName] Direct Process.Kill() after timeout failed while the process still appeared to be running. Failure classification: $killFailureReason Original error: $killError"
                                 }
                             }
                             catch {
-                                Write-Warning "[$repositoryName] Direct Process.Kill() after timeout failed and the final process state could not be inspected. Failure classification: $killFailureReason Original error: $killError"
+                                Write-Warning "[$currentRepositoryName] Direct Process.Kill() after timeout failed and the final process state could not be inspected. Failure classification: $killFailureReason Original error: $killError"
                             }
                         }
                     }
@@ -2326,7 +2336,7 @@ foreach ($repository in $repositories) {
         }
 
         $results.Add((New-ValidationResult `
-            -Repository $repositoryName `
+            -Repository $currentRepositoryName `
             -Status $status `
             -ExitCode $exitCode `
             -Package $expectedPackagePath `
@@ -2336,7 +2346,7 @@ foreach ($repository in $repositories) {
 
         # Keep final per-repository status visible for the same manual/CI
         # progress reason as the "Running ..." message above.
-        Write-ValidationProgressMessage "[$repositoryName] $status"
+        Write-ValidationProgressMessage "[$currentRepositoryName] $status"
     }
     finally {
         if ($null -ne $process) {

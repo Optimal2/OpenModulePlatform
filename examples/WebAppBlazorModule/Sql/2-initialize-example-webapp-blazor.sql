@@ -70,7 +70,8 @@ BEGIN
         ModuleType = N'WebAppModule',
         SchemaName = N'omp_example_webapp_blazor',
         Description = N'Blazor Server web-only example module for OpenModulePlatform',
-        IsEnabled = 1,
+        -- IsEnabled is seeded on INSERT only, here and in the updates below; a
+        -- re-run must not turn on what an operator has turned off.
         SortOrder = 310,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleKey = N'example_webapp_blazor';
@@ -103,7 +104,6 @@ BEGIN
     SET DisplayName = N'Example WebApp Blazor Module',
         AppType = N'WebApp',
         Description = N'Web app definition for the Blazor web-only example module',
-        IsEnabled = 1,
         SortOrder = 310,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleId = @WebBlazorModuleId AND AppKey = N'example_webapp_blazor_webapp';
@@ -193,7 +193,6 @@ BEGIN
         ModuleInstanceKey = N'example_webapp_blazor',
         DisplayName = N'Example WebApp Blazor Module',
         Description = N'Blazor Server web-only example module instance',
-        IsEnabled = 1,
         SortOrder = 310,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleInstanceId = @WebBlazorModuleInstanceId;
@@ -284,11 +283,10 @@ BEGIN
         AppInstanceKey = N'example_webapp_blazor_webapp',
         DisplayName = N'Example WebApp Blazor Module',
         Description = N'Primary web app instance for the Blazor example WebAppModule',
-        RoutePath = N'ExampleWebAppBlazorModule',
-        InstallationName = N'webapp',
-        IsEnabled = 1,
-        IsAllowed = 1,
-        DesiredState = 1,
+        RoutePath = COALESCE(NULLIF(RoutePath, N''), N'ExampleWebAppBlazorModule'),
+        InstallationName = COALESCE(NULLIF(InstallationName, N''), N'webapp'),
+        -- IsEnabled/IsAllowed/DesiredState are seeded on INSERT only; a re-run
+        -- must not start an app instance an operator has stopped.
         SortOrder = 310,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE AppInstanceId = @WebBlazorAppInstanceId;

@@ -581,6 +581,7 @@ public sealed class ArtifactZipImportService
                             .Select(static item => $"{item.Kind} {item.Path}: {item.Message}"));
                     MoveImportFile(
                         importPath,
+                        tempImportPath,
                         failedPath,
                         $"{result.FailedCount} of {result.Items.Count} package item(s) failed to import. " +
                         $"{BuildPackageImportSummary(result)}{Environment.NewLine}{failureDetail}");
@@ -593,11 +594,11 @@ public sealed class ArtifactZipImportService
                     "Unsupported HostAgent import file. HostAgent import now accepts only universal module package .zip files containing omp-universal-package.json.");
             }
 
-            MoveImportFile(importPath, processedPath, null);
+            MoveImportFile(importPath, tempImportPath, processedPath, null);
         }
         catch (Exception ex) when (IsExpectedImportFailure(ex))
         {
-            MoveImportFile(importPath, failedPath, ex.Message);
+            MoveImportFile(importPath, tempImportPath, failedPath, ex.Message);
             _logger.LogWarning(ex, "HostAgent import failed. File={ImportPath}", importPath);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -611,7 +612,7 @@ public sealed class ArtifactZipImportService
             // file goes to failed\ with the reason, exactly as a classified failure does,
             // and the remaining files are still imported. Cancellation is not a file
             // failure and still propagates.
-            MoveImportFile(importPath, failedPath, ex.Message);
+            MoveImportFile(importPath, tempImportPath, failedPath, ex.Message);
             _logger.LogError(
                 ex,
                 "HostAgent import failed with an unexpected error and the file was moved to the failed archive. File={ImportPath}",
@@ -859,7 +860,7 @@ public sealed class ArtifactZipImportService
             {
                 try
                 {
-                    var definitionResult = await ExecuteModuleDefinitionSqlAsync(definitionContext, cancellationToken);
+                    var (definitionResult, stillMissing) = await ExecuteModuleDefinitionSqlAsync(definitionContext, cancellationToken);
 
                     // CLOSES AN ORDERING GAP, not a bug in auto-apply.
                     //
@@ -921,11 +922,28 @@ public sealed class ArtifactZipImportService
                             definitionResult.ModuleKey);
                     }
 
+                    var status = definitionResult.Applied ? "Applied" : "Stored";
+                    var incompleteNote = string.Empty;
+                    if (stillMissing.Count > 0)
+                    {
+                        // A module's validation script may probe the pointers filled just above.
+                        stillMissing = await GetMissingRequiredObjectsAsync(definitionContext.Definition, cancellationToken);
+                    }
+
+                    if (stillMissing.Count > 0)
+                    {
+                        incompleteNote = $" Schema repair INCOMPLETE: still missing after the SQL scripts ran: {string.Join(", ", stillMissing)}.";
+                        if (IsIncompleteRepairFailure(definitionResult.Applied, stillMissing))
+                        {
+                            status = "Failed";
+                        }
+                    }
+
                     itemResults.Add(new UniversalHostAgentImportItemResult(
                         "module-definition",
                         item.Path,
-                        definitionResult.Applied ? "Applied" : "Stored",
-                        $"Module {definitionResult.ModuleKey} {definitionResult.DefinitionVersion}; artifacts: {artifactResults.Count}; definition SQL scripts executed: {definitionResult.SqlRepairCount}.{reappliedNote}"));
+                        status,
+                        $"Module {definitionResult.ModuleKey} {definitionResult.DefinitionVersion}; artifacts: {artifactResults.Count}; definition SQL scripts executed: {definitionResult.SqlRepairCount}.{reappliedNote}{incompleteNote}"));
                 }
                 catch (Exception ex) when (IsExpectedImportFailure(ex))
                 {
@@ -1309,7 +1327,7 @@ public sealed class ArtifactZipImportService
         CancellationToken cancellationToken)
     {
         var context = await SaveAndApplyModuleDefinitionAsync(definition, cancellationToken);
-        return await ExecuteModuleDefinitionSqlAsync(context, cancellationToken);
+        return (await ExecuteModuleDefinitionSqlAsync(context, cancellationToken)).Result;
     }
 
     /// <summary>
@@ -1377,15 +1395,19 @@ public sealed class ArtifactZipImportService
     /// <summary>
     /// Second half of a module-definition import: the definition's own SQL. Runs after the
     /// package's artifact rows are registered, so seed scripts that read omp.Artifacts see
-    /// the versions this package carries rather than the previous import's.
+    /// the versions this package carries rather than the previous import's. <c>StillMissing</c>
+    /// describes the required objects a repair did not create.
     /// </summary>
-    private async Task<ModuleDefinitionImportResult> ExecuteModuleDefinitionSqlAsync(
+    private async Task<(ModuleDefinitionImportResult Result, IReadOnlyList<string> StillMissing)> ExecuteModuleDefinitionSqlAsync(
         ModuleDefinitionImportContext context,
         CancellationToken cancellationToken)
     {
         var definition = context.Definition;
         var repairs = context.PreApplySqlRepairCount;
         var healedScripts = new List<string>();
+        var healedCount = 0;
+        IReadOnlyList<string> missingBefore = [];
+        IReadOnlyList<string> stillMissing = [];
 
         await using (var repairScope = await _repository.BeginModuleDefinitionSqlRepairAsync(cancellationToken))
         {
@@ -1409,37 +1431,13 @@ public sealed class ArtifactZipImportService
                 if (missingByScript.Count > 0)
                 {
                     var scriptKeys = missingByScript.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
-                    var healedCount = await _repository.ExecuteImportedModuleDefinitionSqlRepairsAsync(
+                    healedCount = await _repository.ExecuteImportedModuleDefinitionSqlRepairsAsync(
                         context.ModuleDefinitionDocumentId,
                         scriptKeys,
                         cancellationToken, repairScope.Connection);
                     repairs += healedCount;
                     healedScripts.AddRange(missingByScript.Keys);
-
-                    // Measure again before claiming it healed. The comment above describes
-                    // exactly this failure - an object booked as fixed while no database had
-                    // it - and the code then reported success without checking.
-                    var missingAfter = await _repository.GetMissingRequiredObjectsByScriptKeyAsync(
-                        definition.DefinitionJson,
-                        cancellationToken);
-
-                    if (missingAfter.Count == 0)
-                    {
-                        _logger.LogWarning(
-                            "Schema drift healed for module '{ModuleKey}' during import. Re-executed {HealedCount} script(s). Objects that were missing and are now present: {MissingObjects}.",
-                            definition.ModuleKey,
-                            healedCount,
-                            string.Join(", ", missingByScript.SelectMany(static item => item.Value)));
-                    }
-                    else
-                    {
-                        _logger.LogError(
-                            "Schema repair INCOMPLETE for module '{ModuleKey}' during import. Re-executed {HealedCount} script(s), but {StillMissingCount} required object(s) are STILL missing: {StillMissing}. The import is recorded, but this module's storage is not in the state its definition declares.",
-                            definition.ModuleKey,
-                            healedCount,
-                            missingAfter.SelectMany(static item => item.Value).Count(),
-                            string.Join(", ", missingAfter.SelectMany(static item => item.Value)));
-                    }
+                    missingBefore = missingByScript.SelectMany(static item => item.Value).ToArray();
                 }
             }
 
@@ -1463,6 +1461,32 @@ public sealed class ArtifactZipImportService
                         context.ModuleDefinitionDocumentId,
                         pending,
                         cancellationToken, repairScope.Connection);
+                }
+            }
+
+            // Measure again before claiming it healed. The comment above describes
+            // exactly this failure - an object booked as fixed while no database had
+            // it - and the code then reported success without checking. The pending
+            // scripts have run by now, so an object one of them creates counts.
+            if (missingBefore.Count > 0)
+            {
+                stillMissing = await GetMissingRequiredObjectsAsync(definition, cancellationToken);
+                if (stillMissing.Count == 0)
+                {
+                    _logger.LogWarning(
+                        "Schema drift healed for module '{ModuleKey}' during import. Re-executed {HealedCount} script(s). Objects that were missing and are now present: {MissingObjects}.",
+                        definition.ModuleKey,
+                        healedCount,
+                        string.Join(", ", missingBefore));
+                }
+                else
+                {
+                    _logger.LogError(
+                        "Schema repair INCOMPLETE for module '{ModuleKey}' during import. Re-executed {HealedCount} script(s), but {StillMissingCount} required object(s) are STILL missing: {StillMissing}. The import is recorded, but this module's storage is not in the state its definition declares.",
+                        definition.ModuleKey,
+                        healedCount,
+                        stillMissing.Count,
+                        string.Join(", ", stillMissing));
                 }
             }
 
@@ -1500,7 +1524,7 @@ public sealed class ArtifactZipImportService
                 definition.ModuleKey, attemptedPortalEntries);
         }
 
-        return new ModuleDefinitionImportResult(
+        var result = new ModuleDefinitionImportResult(
             definition.ModuleKey,
             definition.DefinitionVersion,
             context.ModuleDefinitionDocumentId,
@@ -1509,7 +1533,25 @@ public sealed class ArtifactZipImportService
         {
             HealedScripts = healedScripts
         };
+        return (result, stillMissing);
     }
+
+    private async Task<IReadOnlyList<string>> GetMissingRequiredObjectsAsync(
+        ModuleDefinitionImportDocument definition,
+        CancellationToken cancellationToken)
+        => (await _repository.GetMissingRequiredObjectsByScriptKeyAsync(definition.DefinitionJson, cancellationToken))
+            .SelectMany(static item => item.Value)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
+    /// <summary>
+    /// An incomplete repair fails the import item only when this definition is the applied one:
+    /// an older package may declare objects a newer installed version removed on purpose. A
+    /// declaration this platform version cannot probe is reported but never fails the item,
+    /// because module packages and HostAgent are deployed independently.
+    /// </summary>
+    private static bool IsIncompleteRepairFailure(bool applied, IReadOnlyList<string> stillMissing)
+        => applied && stillMissing.Any(static item => !item.StartsWith("unverifiable ", StringComparison.Ordinal));
 
     /// <summary>
     /// Fails when the given module definition document is marked applied while
@@ -1645,6 +1687,14 @@ public sealed class ArtifactZipImportService
                             cancellationToken);
                         updatedConfigurationFiles = replacedCount;
                         resumedCarryForwardMessage = resumedCarryForward.BuildImportMessage();
+                        // Only a resumed carry-forward has a source version. Without one the
+                        // message describes this re-import and nothing was interrupted.
+                        if (resumedCarryForwardMessage is not null
+                            && !string.IsNullOrWhiteSpace(resumedCarryForward.SourceVersion))
+                        {
+                            resumedCarryForwardMessage =
+                                $"Resumed an interrupted configuration carry-forward: {resumedCarryForwardMessage}";
+                        }
                     }
                     else if (importSettings.CopyConfigurationFilesFromPreviousVersion)
                     {
@@ -1704,7 +1754,7 @@ public sealed class ArtifactZipImportService
 
                     if (resumedCarryForwardMessage is not null)
                     {
-                        message = $"{message} Resumed an interrupted configuration carry-forward: {resumedCarryForwardMessage}";
+                        message = $"{message} {resumedCarryForwardMessage}";
                     }
 
                     if (resumedContinuityCopyMessage is not null)
@@ -2605,7 +2655,28 @@ public sealed class ArtifactZipImportService
         }
     }
 
-    private void MoveImportFile(string importPath, string destinationRoot, string? errorMessage)
+    /// <summary>
+    /// True when the import folder now holds another file under the name than the one that was
+    /// copied to staging. The exclusive handle is released before the import starts, so a new
+    /// package can take the name while the staged copy is being imported.
+    /// </summary>
+    private bool WasReplacedDuringImport(string importPath)
+    {
+        if (!_importObservations.TryGetValue(importPath, out var observation))
+        {
+            return false;
+        }
+
+        var info = new FileInfo(importPath);
+        return info.Exists
+            && (info.Length != observation.Length || info.LastWriteTimeUtc != observation.LastWriteUtc);
+    }
+
+    /// <summary>
+    /// Archives the imported package. When the file in the import folder was replaced in the
+    /// meantime, the staged copy is archived and the new file stays for the next cycle.
+    /// </summary>
+    private void MoveImportFile(string importPath, string stagedPath, string destinationRoot, string? errorMessage)
     {
         try
         {
@@ -2618,9 +2689,18 @@ public sealed class ArtifactZipImportService
                 importPath,
                 DateTime.UtcNow);
 
-            if (File.Exists(importPath))
+            var archiveSource = importPath;
+            if (WasReplacedDuringImport(importPath))
             {
-                MoveFile(importPath, destination);
+                archiveSource = stagedPath;
+                _logger.LogWarning(
+                    "The HostAgent import file was replaced while the previous file with the same name was being imported. The imported copy is archived and the new file is imported in a later cycle. File={ImportPath}",
+                    importPath);
+            }
+
+            if (File.Exists(archiveSource))
+            {
+                MoveFile(archiveSource, destination);
 
                 // Stamp the archive with the time it was ARCHIVED. File.Move and
                 // File.Copy both preserve the source's last-write time, so a package

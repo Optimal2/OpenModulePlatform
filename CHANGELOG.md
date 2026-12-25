@@ -161,6 +161,23 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Changed
 
+- **Upgrade notes for operators.** Importing a module definition keeps what the
+  operator has set for an existing app: enabled state, placement, route and
+  selected artifact. Service apps that a policy blocks are stopped. A service
+  account other than the account used for the HostAgent self-upgrade needs its
+  own password or key. Web apps configured by HostAgent use the push outbox by
+  default.
+- **Sign-in identity.** A display name is no longer used as a principal or as a
+  lookup alias. Installations that use OpenID Connect should check the existing
+  links in `omp.user_auth` after the upgrade.
+- **Packaging and upload checks.** An uploaded artifact's file name must match
+  the values in the form. `build-repository-objects.ps1` refuses to reuse a
+  package when configuration was supplied for it, and a package for one host
+  must name its target host profile.
+- **Version script.** `bump-version.ps1 -Version` refuses to lower a component,
+  module definition or widget. A definition that only follows a component gets
+  its own next patch version when the given version does not raise it.
+
 - **Faster universal package export.** `export-universal-package.ps1` validates
   all generated module definitions in one `Test-ModuleSqlGuards.ps1` call
   instead of one dotnet host start per file, with the same failure behaviour
@@ -520,6 +537,14 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   suites or carries a copy of either.
 
 ### Fixed
+
+- **Review of the whole platform.** Corrections in sign-in, Portal pages,
+  messages and notifications, HostAgent deployment and recovery, the installer,
+  module SQL and the build scripts, with regression tests.
+- **Message and notification tables** are looked up per database. Earlier a
+  positive answer was reused for every database the process connected to.
+- **First dashboard widget file.** `build-repository-objects.ps1 -WidgetFile`
+  accepts the first file instead of refusing an empty list.
 
 - **Parallel Pester compatibility and diagnostics.** Children now use the
   parent's executable (`powershell.exe` for Windows PowerShell 5.1 or `pwsh`
@@ -906,7 +931,7 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   dashboard's edit menu that also heads with "Refresh now" (every refreshing
   widget at once, then a cooldown the item counts down: 2 seconds after each
   of the first two clicks within a minute, 15 seconds after the rest). A refresh
-  asks the module past the Portal's cached result (`fresh=1`). Widgets are fetched one at a
+  asks the module past the Portal's cached result (`fresh=true`). Widgets are fetched one at a
   time, never one whose settings popup is open; a hidden tab waits and a tab
   shown again catches up; the title bar shows when the content was fetched.
   A user who cannot edit the dashboard refreshes at the default minute.

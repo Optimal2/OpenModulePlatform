@@ -155,9 +155,20 @@ public static partial class InstallationEngine
                 continue;
             }
 
-            if (CompareVersionText(latest.Identity.Version, currentIdentity.Version) <= 0
+            var versionComparison = CompareVersionText(latest.Identity.Version, currentIdentity.Version);
+            if (versionComparison <= 0
                 && File.Exists(ResolvePackageDataPath(payloadRoot, artifact.Source)))
             {
+                continue;
+            }
+
+            // An older package never stands in for the configured one. The configured entry
+            // stays, so PrepareArtifacts stops with the missing payload. AddMissingOnly still
+            // accepts an artifact that is already in the store.
+            if (versionComparison < 0)
+            {
+                messages.Add(
+                    $"> Artifact {artifact.Target}: kept configured version {currentIdentity.Version}; the newest available package is older ({latest.Identity.Version}).");
                 continue;
             }
 
@@ -401,26 +412,61 @@ public static partial class InstallationEngine
         return string.Join('/', segments);
     }
 
+    /// <summary>
+    /// Registers the package artifacts, then their configuration rows, and only then moves
+    /// the application pointers to the registered artifacts.
+    /// </summary>
+    /// <remarks>
+    /// The configuration of a new version is taken from the artifact the pointers reference
+    /// (ArtifactConfigurationFileImportSql.ResolveContinuitySource), so the pointers must
+    /// still name the previous artifact while configuration is registered. A running
+    /// HostAgent must not see a new desired artifact before its configuration rows exist
+    /// either.
+    /// </remarks>
+    public static async Task RegisterPackageArtifactsWithConfigurationAsync(
+        BootstrapConfig config,
+        IReadOnlyList<PreparedArtifactConfigurationFiles> preparedConfigurationFiles,
+        bool trustExistingArtifactVersions = false)
+    {
+        var registeredArtifacts = await RegisterPackageArtifactRowsAsync(config, trustExistingArtifactVersions);
+        await RegisterPreparedArtifactConfigurationFilesAsync(config, preparedConfigurationFiles);
+        await CopyMissingArtifactConfigurationFilesFromPreviousVersionsAsync(config, preparedConfigurationFiles);
+        await ApplyRegisteredArtifactsToDesiredStateAsync(config, registeredArtifacts);
+    }
+
+    /// <summary>
+    /// Registers the package artifacts and moves the application pointers, without any
+    /// configuration rows. An install chain that also registers configuration uses
+    /// <see cref="RegisterPackageArtifactsWithConfigurationAsync"/>.
+    /// </summary>
     public static async Task RegisterPackageArtifactsAsync(
         BootstrapConfig config,
         bool trustExistingArtifactVersions = false)
     {
+        var registeredArtifacts = await RegisterPackageArtifactRowsAsync(config, trustExistingArtifactVersions);
+        await ApplyRegisteredArtifactsToDesiredStateAsync(config, registeredArtifacts);
+    }
+
+    private static async Task<IReadOnlyList<(int ArtifactId, string PackageType, string Target)>> RegisterPackageArtifactRowsAsync(
+        BootstrapConfig config,
+        bool trustExistingArtifactVersions)
+    {
         if (!config.Sql.Enabled)
         {
             InstallOutput.Info("> SQL disabled; skipping artifact metadata registration.");
-            return;
+            return [];
         }
 
         if (string.IsNullOrWhiteSpace(config.ArtifactStoreRoot))
         {
-            return;
+            return [];
         }
 
         var artifactStoreRoot = Path.GetFullPath(config.ArtifactStoreRoot.Trim());
         await using var connection = new SqlConnection(BuildConnectionString(config.Sql, config.Sql.Database));
         await connection.OpenAsync();
 
-        var registered = 0;
+        var registered = new List<(int ArtifactId, string PackageType, string Target)>();
         foreach (var artifact in config.Artifacts.Where(static item => item.Enabled))
         {
             if (artifact.IsExample && !config.IncludeExampleApps)
@@ -481,35 +527,70 @@ public static partial class InstallationEngine
                 InstallOutput.Info($"> Artifact metadata {artifact.Target}: fast mode reused existing metadata for version {identity.Version}.");
             }
 
+            registered.Add((artifactId.Value, identity.PackageType, artifact.Target));
+        }
+
+        if (registered.Count > 0)
+        {
+            InstallOutput.Info($"> Artifact metadata registered or updated: {registered.Count}");
+        }
+
+        return registered;
+    }
+
+    private static async Task ApplyRegisteredArtifactsToDesiredStateAsync(
+        BootstrapConfig config,
+        IReadOnlyList<(int ArtifactId, string PackageType, string Target)> registeredArtifacts)
+    {
+        if (registeredArtifacts.Count == 0)
+        {
+            return;
+        }
+
+        await using var connection = new SqlConnection(BuildConnectionString(config.Sql, config.Sql.Database));
+        await connection.OpenAsync();
+
+        foreach (var (artifactId, packageType, target) in registeredArtifacts)
+        {
             var updates = await ApplyConfiguredArtifactToMatchingApplicationsAsync(
                 connection,
-                artifactId.Value,
-                identity.PackageType);
+                artifactId,
+                packageType);
             if (updates.TemplateAppRowsUpdated + updates.AppInstanceRowsUpdated + updates.WorkerInstanceRowsUpdated > 0)
             {
                 InstallOutput.Info(
-                    $"> Artifact desired state {artifact.Target}: updated {updates.TemplateAppRowsUpdated} template row(s), {updates.AppInstanceRowsUpdated} app instance row(s), {updates.WorkerInstanceRowsUpdated} worker row(s).");
+                    $"> Artifact desired state {target}: updated {updates.TemplateAppRowsUpdated} template row(s), {updates.AppInstanceRowsUpdated} app instance row(s), {updates.WorkerInstanceRowsUpdated} worker row(s).");
             }
 
-            if (identity.PackageType.Equals("host-agent", StringComparison.OrdinalIgnoreCase))
+            if (updates.NewerRowsKept > 0)
             {
-                var hostAgentDesiredRows = await ApplyConfiguredHostAgentArtifactToCurrentHostAsync(
+                InstallOutput.Info(
+                    $"> Artifact desired state {target}: kept {updates.NewerRowsKept} row(s) that already reference a newer version. Downgrade from the Portal if that is intended.");
+            }
+
+            if (packageType.Equals("host-agent", StringComparison.OrdinalIgnoreCase))
+            {
+                var (rowsUpdated, keptNewerVersion) = await ApplyConfiguredHostAgentArtifactToCurrentHostAsync(
                     connection,
-                    artifactId.Value,
+                    artifactId,
                     config.HostAgent);
-                if (hostAgentDesiredRows > 0)
+                if (rowsUpdated < 0)
                 {
                     InstallOutput.Info(
-                        $"> HostAgent desired state {artifact.Target}: updated {hostAgentDesiredRows} host row(s).");
+                        $"WARNING: HostAgent desired state {target}: not updated, because omp.Hosts has no enabled host with key '{ResolveHostAgentHostKey(config.HostAgent)}'.");
+                }
+                else if (rowsUpdated > 0)
+                {
+                    InstallOutput.Info(
+                        $"> HostAgent desired state {target}: updated {rowsUpdated} host row(s).");
+                }
+
+                if (keptNewerVersion)
+                {
+                    InstallOutput.Info(
+                        $"> HostAgent desired state {target}: kept the newer version the host already references.");
                 }
             }
-
-            registered++;
-        }
-
-        if (registered > 0)
-        {
-            InstallOutput.Info($"> Artifact metadata registered or updated: {registered}");
         }
     }
 
@@ -534,8 +615,6 @@ FROM omp.Apps app
 INNER JOIN omp.Modules module ON module.ModuleId = app.ModuleId
 WHERE module.ModuleKey = @moduleKey
   AND app.AppKey = @appKey
-  AND module.IsEnabled = 1
-  AND app.IsEnabled = 1
 ORDER BY app.AppId;
 """;
 
@@ -780,12 +859,61 @@ SELECT @artifactId;
         return Convert.ToInt32(await command.ExecuteScalarAsync());
     }
 
-    internal static async Task<(int TemplateAppRowsUpdated, int AppInstanceRowsUpdated, int WorkerInstanceRowsUpdated)> ApplyConfiguredArtifactToMatchingApplicationsAsync(
+    /// <summary>
+    /// Ids of the enabled artifacts of the same app and package type whose version is newer
+    /// than the given artifact's, as a comma-separated list for an SQL IN clause.
+    /// </summary>
+    /// <remarks>
+    /// Versions are compared here rather than in SQL, which has no equivalent of
+    /// <see cref="CompareVersionText"/>. The list holds only ints read from the database, so
+    /// interpolating it cannot inject SQL. It starts with 0, which is no artifact id, so it
+    /// is valid SQL also when nothing is newer.
+    /// </remarks>
+    private static async Task<string> BuildNewerArtifactIdListAsync(
+        SqlConnection connection,
+        int artifactId)
+    {
+        const string sql = """
+SELECT candidate.ArtifactId,
+       candidate.Version,
+       artifact.Version
+FROM omp.Artifacts artifact
+INNER JOIN omp.Artifacts candidate
+    ON candidate.AppId = artifact.AppId
+   AND candidate.PackageType = artifact.PackageType
+WHERE artifact.ArtifactId = @artifactId
+  AND candidate.ArtifactId <> artifact.ArtifactId
+  AND candidate.IsEnabled = 1;
+""";
+
+        await using var command = new SqlCommand(sql, connection);
+        command.Parameters.AddWithValue("@artifactId", artifactId);
+
+        var ids = new List<int> { 0 };
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            if (CompareVersionText(reader.GetString(1), reader.GetString(2)) > 0)
+            {
+                ids.Add(reader.GetInt32(0));
+            }
+        }
+
+        return string.Join(", ", ids);
+    }
+
+    /// <summary>
+    /// Points the app's enabled rows at the artifact. A row that already references a newer
+    /// enabled artifact is left alone and counted in NewerRowsKept: a downgrade is made
+    /// deliberately from the Portal, never as a side effect of running an older package.
+    /// </summary>
+    internal static async Task<(int TemplateAppRowsUpdated, int AppInstanceRowsUpdated, int WorkerInstanceRowsUpdated, int NewerRowsKept)> ApplyConfiguredArtifactToMatchingApplicationsAsync(
         SqlConnection connection,
         int artifactId,
         string packageType)
     {
-        const string sql = """
+        var newerArtifactIds = await BuildNewerArtifactIdListAsync(connection, artifactId);
+        var sql = $"""
 SET ANSI_NULLS ON;
 SET QUOTED_IDENTIFIER ON;
 SET ANSI_PADDING ON;
@@ -799,6 +927,7 @@ DECLARE @appType nvarchar(50);
 DECLARE @templateAppRowsUpdated int = 0;
 DECLARE @appInstanceRowsUpdated int = 0;
 DECLARE @workerInstanceRowsUpdated int = 0;
+DECLARE @newerRowsKept int = 0;
 
 SELECT @appId = app.AppId,
        @appType = app.AppType
@@ -823,7 +952,8 @@ BEGIN
         UpdatedUtc = SYSUTCDATETIME()
     WHERE AppId = @appId
       AND IsEnabled = 1
-      AND ISNULL(DesiredArtifactId, -1) <> @artifactId;
+      AND ISNULL(DesiredArtifactId, -1) <> @artifactId
+      AND ISNULL(DesiredArtifactId, -1) NOT IN ({newerArtifactIds});
 
     SET @templateAppRowsUpdated = @@ROWCOUNT;
 
@@ -832,7 +962,8 @@ BEGIN
         UpdatedUtc = SYSUTCDATETIME()
     WHERE AppId = @appId
       AND IsEnabled = 1
-      AND ISNULL(ArtifactId, -1) <> @artifactId;
+      AND ISNULL(ArtifactId, -1) <> @artifactId
+      AND ISNULL(ArtifactId, -1) NOT IN ({newerArtifactIds});
 
     SET @appInstanceRowsUpdated = @@ROWCOUNT;
 
@@ -844,14 +975,42 @@ BEGIN
     WHERE appInstance.AppId = @appId
       AND worker.IsEnabled = 1
       AND worker.ArtifactId IS NOT NULL
-      AND worker.ArtifactId <> @artifactId;
+      AND worker.ArtifactId <> @artifactId
+      AND worker.ArtifactId NOT IN ({newerArtifactIds});
 
     SET @workerInstanceRowsUpdated = @@ROWCOUNT;
+
+    SELECT @newerRowsKept =
+        (
+            SELECT COUNT(1)
+            FROM omp.InstanceTemplateAppInstances
+            WHERE AppId = @appId
+              AND IsEnabled = 1
+              AND DesiredArtifactId IN ({newerArtifactIds})
+        )
+        +
+        (
+            SELECT COUNT(1)
+            FROM omp.AppInstances
+            WHERE AppId = @appId
+              AND IsEnabled = 1
+              AND ArtifactId IN ({newerArtifactIds})
+        )
+        +
+        (
+            SELECT COUNT(1)
+            FROM omp.WorkerInstances worker
+            INNER JOIN omp.AppInstances appInstance ON appInstance.AppInstanceId = worker.AppInstanceId
+            WHERE appInstance.AppId = @appId
+              AND worker.IsEnabled = 1
+              AND worker.ArtifactId IN ({newerArtifactIds})
+        );
 END;
 
 SELECT @templateAppRowsUpdated,
        @appInstanceRowsUpdated,
-       @workerInstanceRowsUpdated;
+       @workerInstanceRowsUpdated,
+       @newerRowsKept;
 """;
 
         await using var command = new SqlCommand(sql, connection);
@@ -861,19 +1020,25 @@ SELECT @templateAppRowsUpdated,
         await using var reader = await command.ExecuteReaderAsync();
         if (!await reader.ReadAsync())
         {
-            return (0, 0, 0);
+            return (0, 0, 0, 0);
         }
 
-        return (reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2));
+        return (reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3));
     }
 
-    internal static async Task<int> ApplyConfiguredHostAgentArtifactToCurrentHostAsync(
+    /// <summary>
+    /// Points the current host at the HostAgent artifact. RowsUpdated is -1 when the database
+    /// has no enabled host with the configured key, so nothing could be updated.
+    /// </summary>
+    internal static async Task<(int RowsUpdated, bool KeptNewerVersion)> ApplyConfiguredHostAgentArtifactToCurrentHostAsync(
         SqlConnection connection,
         int artifactId,
         HostAgentInstallOptions hostAgent)
     {
-        const string sql = """
+        var newerArtifactIds = await BuildNewerArtifactIdListAsync(connection, artifactId);
+        var sql = $"""
 DECLARE @hostId uniqueidentifier;
+DECLARE @desiredArtifactId int = @artifactId;
 DECLARE @changes table(ActionName nvarchar(10) NOT NULL);
 
 SELECT @hostId = HostId
@@ -883,16 +1048,22 @@ WHERE HostKey = @hostKey
 
 IF @hostId IS NULL
 BEGIN
-    SELECT 0;
+    SELECT -1, CAST(0 AS bit);
     RETURN;
 END;
+
+-- A host that already wants a newer version keeps it; only its settings are synchronized.
+SELECT @desiredArtifactId = ArtifactId
+FROM omp.HostAgentDesiredStates
+WHERE HostId = @hostId
+  AND ArtifactId IN ({newerArtifactIds});
 
 MERGE omp.HostAgentDesiredStates AS target
 USING
 (
     SELECT
         @hostId AS HostId,
-        @artifactId AS ArtifactId,
+        @desiredArtifactId AS ArtifactId,
         NULLIF(@serviceNamePrefix, N'') AS ServiceNamePrefix,
         NULLIF(@installRoot, N'') AS InstallRoot
 ) AS source
@@ -915,7 +1086,8 @@ WHEN NOT MATCHED THEN
     VALUES(source.HostId, source.ArtifactId, source.ServiceNamePrefix, source.InstallRoot, 1)
 OUTPUT $action INTO @changes;
 
-SELECT COUNT(1) FROM @changes;
+SELECT (SELECT COUNT(1) FROM @changes),
+       CAST(CASE WHEN @desiredArtifactId <> @artifactId THEN 1 ELSE 0 END AS bit);
 """;
 
         await using var command = new SqlCommand(sql, connection);
@@ -924,8 +1096,10 @@ SELECT COUNT(1) FROM @changes;
         command.Parameters.AddWithValue("@serviceNamePrefix", ResolveHostAgentServiceNamePrefix(hostAgent.ServiceName));
         command.Parameters.AddWithValue("@installRoot", string.IsNullOrWhiteSpace(hostAgent.ServicesRoot) ? string.Empty : hostAgent.ServicesRoot.Trim());
 
-        var value = await command.ExecuteScalarAsync();
-        return value is int count ? count : 0;
+        await using var reader = await command.ExecuteReaderAsync();
+        return await reader.ReadAsync()
+            ? (reader.GetInt32(0), reader.GetBoolean(1))
+            : (0, false);
     }
 
     internal static string ResolveHostAgentHostKey(HostAgentInstallOptions hostAgent)
@@ -1238,29 +1412,17 @@ SELECT COUNT(1) FROM @changes;
                 connection,
                 prepared.ArtifactRelativePath);
 
-            // Carry-forward must run only the FIRST time this artifact version's
-            // config is registered, matching the HostAgent/Portal import paths.
-            // The Bootstrapper re-registers config on every run (AddMissingOnly),
-            // and an operator's deliberate revert to package default is
-            // indistinguishable from a pristine row, so re-running carry-forward
-            // would re-apply the sibling version's stale edit over that revert
-            // every refresh (R4-D2). Decide before the replace mutates the rows.
-            var alreadyRegistered = await ArtifactHasConfigurationRowsAsync(connection, artifactId);
-
-            await ReplaceArtifactConfigurationFilesAsync(
+            var carryForward = await ReplaceArtifactConfigurationFilesAsync(
                 connection,
                 artifactId,
-                prepared.ConfigurationFiles);
+                prepared.ConfigurationFiles,
+                config.Sql.CommandTimeoutSeconds);
 
-            if (!alreadyRegistered)
+            // Names the operator edits that were kept and those that could not be carried forward.
+            var message = carryForward.BuildImportMessage();
+            if (!string.IsNullOrWhiteSpace(message))
             {
-                // Preserve operator-edited configuration content from the previous
-                // artifact version when the prepared file itself is unchanged, and
-                // log files whose operator edits could not be carried forward.
-                await CarryForwardArtifactConfigurationFilesAsync(
-                    connection,
-                    artifactId,
-                    prepared.ArtifactRelativePath);
+                InstallOutput.Info($"> Artifact config files {prepared.ArtifactRelativePath}: {message}");
             }
 
             InstallOutput.Info(
@@ -1392,16 +1554,23 @@ ORDER BY a.ArtifactId;
 
     internal static async Task<bool> ArtifactHasConfigurationRowsAsync(
         SqlConnection connection,
-        int artifactId)
+        SqlTransaction transaction,
+        int artifactId,
+        int commandTimeoutSeconds)
     {
+        // UPDLOCK + HOLDLOCK serializes concurrent registrations of the same artifact, so
+        // only one of them finds it without rows.
         const string sql = """
 SELECT CASE WHEN EXISTS
 (
-    SELECT 1 FROM omp.ArtifactConfigurationFiles WHERE ArtifactId = @artifactId
+    SELECT 1
+    FROM omp.ArtifactConfigurationFiles WITH (UPDLOCK, HOLDLOCK)
+    WHERE ArtifactId = @artifactId
 ) THEN 1 ELSE 0 END;
 """;
 
-        await using var command = new SqlCommand(sql, connection);
+        await using var command = new SqlCommand(sql, connection, transaction);
+        command.CommandTimeout = commandTimeoutSeconds;
         command.Parameters.AddWithValue("@artifactId", artifactId);
         var result = await command.ExecuteScalarAsync();
         return result is int flag && flag == 1;
@@ -1439,76 +1608,122 @@ ORDER BY ArtifactId;
         };
     }
 
-    internal static async Task ReplaceArtifactConfigurationFilesAsync(
+    /// <summary>
+    /// Replaces the package configuration rows of an artifact and, the first time the
+    /// artifact gets any rows, carries operator edits forward from its continuity source.
+    /// </summary>
+    /// <remarks>
+    /// Probe, replace and carry-forward are one transaction. Rows committed without the
+    /// carry-forward would make the next run take the artifact for already registered and
+    /// skip the carry-forward for good. Same rule as
+    /// OmpHostArtifactRepository.ReplaceArtifactConfigurationFilesResumingCarryForwardAsync.
+    /// </remarks>
+    internal static async Task<ArtifactConfigurationCarryForwardResult> ReplaceArtifactConfigurationFilesAsync(
         SqlConnection connection,
         int artifactId,
-        IReadOnlyList<ArtifactPackageConfigurationFile> configurationFiles)
+        IReadOnlyList<ArtifactPackageConfigurationFile> configurationFiles,
+        int commandTimeoutSeconds = 30)
     {
+        // Disposing an uncommitted transaction rolls it back, also when SQL Server has
+        // already ended it and an explicit rollback would hide the original error.
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
 
-        try
+        // Carry-forward must run only the FIRST time this artifact version's
+        // config is registered, matching the HostAgent/Portal import paths.
+        // The Bootstrapper re-registers config on every run (AddMissingOnly),
+        // and an operator's deliberate revert to package default is
+        // indistinguishable from a pristine row, so re-running carry-forward
+        // would re-apply the sibling version's stale edit over that revert
+        // every refresh (R4-D2). Decide before the replace mutates the rows.
+        var alreadyRegistered = await ArtifactHasConfigurationRowsAsync(
+            connection,
+            transaction,
+            artifactId,
+            commandTimeoutSeconds);
+
+        // Only rows a package delivered (PackageFileContent set) are candidates for removal.
+        // A row without a baseline was created by an operator, or predates the baseline
+        // column; deleting it on a same-identity re-import silently dropped operator-owned
+        // configuration. Same rule as OmpHostArtifactRepository.
+        var existingPaths = new List<string>();
+        await using (var select = new SqlCommand(
+            ArtifactConfigurationFileImportSql.SelectPackageDeliveredConfigurationFilePaths,
+            connection,
+            transaction))
         {
-            // Only rows a package delivered (PackageFileContent set) are candidates for removal.
-            // A row without a baseline was created by an operator, or predates the baseline
-            // column; deleting it on a same-identity re-import silently dropped operator-owned
-            // configuration. Same rule as OmpHostArtifactRepository.
-            var existingPaths = new List<string>();
-            await using (var select = new SqlCommand(
-                ArtifactConfigurationFileImportSql.SelectPackageDeliveredConfigurationFilePaths,
+            select.CommandTimeout = commandTimeoutSeconds;
+            select.Parameters.AddWithValue("@ArtifactId", artifactId);
+            await using var reader = await select.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                existingPaths.Add(reader.GetString(0));
+            }
+        }
+
+        var incomingPaths = configurationFiles
+            .Select(static file => file.RelativePath)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var replaceItems = new List<ArtifactConfigurationCarryForwardItem>();
+        foreach (var stalePath in existingPaths.Where(path => !incomingPaths.Contains(path)))
+        {
+            await using var delete = new SqlCommand(
+                ArtifactConfigurationFileImportSql.DeleteConfigurationFileByPath,
                 connection,
-                transaction))
+                transaction);
+            delete.CommandTimeout = commandTimeoutSeconds;
+            delete.Parameters.AddWithValue("@ArtifactId", artifactId);
+            delete.Parameters.AddWithValue("@RelativePath", stalePath);
+            if (await delete.ExecuteScalarAsync() is string outcome)
             {
-                select.Parameters.AddWithValue("@ArtifactId", artifactId);
-                await using var reader = await select.ExecuteReaderAsync();
-                while (await reader.ReadAsync())
-                {
-                    existingPaths.Add(reader.GetString(0));
-                }
+                replaceItems.Add(new ArtifactConfigurationCarryForwardItem(
+                    stalePath,
+                    Enum.Parse<ArtifactConfigurationCarryForwardOutcome>(outcome)));
             }
-
-            var incomingPaths = configurationFiles
-                .Select(static file => file.RelativePath)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (var stalePath in existingPaths.Where(path => !incomingPaths.Contains(path)))
-            {
-                await using var delete = new SqlCommand(
-                    ArtifactConfigurationFileImportSql.DeleteConfigurationFileByPath,
-                    connection,
-                    transaction);
-                delete.Parameters.AddWithValue("@ArtifactId", artifactId);
-                delete.Parameters.AddWithValue("@RelativePath", stalePath);
-                await delete.ExecuteNonQueryAsync();
-            }
-
-            foreach (var configurationFile in configurationFiles)
-            {
-                await using var upsert = new SqlCommand(
-                    ArtifactConfigurationFileImportSql.UpsertPackageConfigurationFile,
-                    connection,
-                    transaction);
-                upsert.Parameters.AddWithValue("@ArtifactId", artifactId);
-                upsert.Parameters.AddWithValue("@RelativePath", configurationFile.RelativePath);
-                upsert.Parameters.AddWithValue("@FileContent", configurationFile.FileContent);
-                await upsert.ExecuteNonQueryAsync();
-            }
-
-            await transaction.CommitAsync();
         }
-        catch
+
+        foreach (var configurationFile in configurationFiles)
         {
-            await transaction.RollbackAsync();
-            throw;
+            await using var upsert = new SqlCommand(
+                ArtifactConfigurationFileImportSql.UpsertPackageConfigurationFile,
+                connection,
+                transaction);
+            upsert.CommandTimeout = commandTimeoutSeconds;
+            upsert.Parameters.AddWithValue("@ArtifactId", artifactId);
+            upsert.Parameters.AddWithValue("@RelativePath", configurationFile.RelativePath);
+            upsert.Parameters.AddWithValue("@FileContent", configurationFile.FileContent);
+            if (await upsert.ExecuteScalarAsync() is string outcome)
+            {
+                replaceItems.Add(new ArtifactConfigurationCarryForwardItem(
+                    configurationFile.RelativePath,
+                    Enum.Parse<ArtifactConfigurationCarryForwardOutcome>(outcome)));
+            }
         }
+
+        // Without a source version the items describe this artifact's own rows. They are never
+        // mixed with a carry-forward from another version.
+        var carryForward = alreadyRegistered
+            ? new ArtifactConfigurationCarryForwardResult(null, replaceItems)
+            : await CarryForwardArtifactConfigurationFilesAsync(
+                connection,
+                transaction,
+                artifactId,
+                commandTimeoutSeconds);
+
+        await transaction.CommitAsync();
+        return carryForward;
     }
 
-    internal static async Task CarryForwardArtifactConfigurationFilesAsync(
+    internal static async Task<ArtifactConfigurationCarryForwardResult> CarryForwardArtifactConfigurationFilesAsync(
         SqlConnection connection,
+        SqlTransaction transaction,
         int artifactId,
-        string artifactRelativePath)
+        int commandTimeoutSeconds)
     {
         await using var command = new SqlCommand(
             ArtifactConfigurationFileImportSql.CarryForwardOperatorEdits,
-            connection);
+            connection,
+            transaction);
+        command.CommandTimeout = commandTimeoutSeconds;
         command.Parameters.AddWithValue("@ArtifactId", artifactId);
 
         string? sourceVersion = null;
@@ -1522,11 +1737,7 @@ ORDER BY ArtifactId;
                 Enum.Parse<ArtifactConfigurationCarryForwardOutcome>(reader.GetString(2))));
         }
 
-        var message = new ArtifactConfigurationCarryForwardResult(sourceVersion, items).BuildImportMessage();
-        if (!string.IsNullOrWhiteSpace(message))
-        {
-            InstallOutput.Info($"> Artifact config files {artifactRelativePath}: {message}");
-        }
+        return new ArtifactConfigurationCarryForwardResult(sourceVersion, items);
     }
 
     public static async Task RefreshExistingHostAgentRuntimeSettingsAsync(
@@ -1541,6 +1752,7 @@ ORDER BY ArtifactId;
         }
 
         InstallOutput.Info("> Refresh HostAgent runtime settings and credential store");
+        RestrictEarlierHostAgentBackups(serviceIdentity.InstallPath);
         await WriteHostAgentSettingsAsync(config, serviceIdentity.InstallPath, serviceIdentity);
 
         if (config.HostAgent.StartService)

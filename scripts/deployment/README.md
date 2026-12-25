@@ -20,7 +20,14 @@ The supported deployment flow is the HostAgent-first installer:
   package, or universal package when automatic HostAgent self-upgrade cannot be
   trusted. It copies existing production settings and credential-store data,
   installs the service in normal runtime mode, and disables self-upgrade by
-  default. On both creation and reconfiguration, it uses delayed automatic
+  default. Without `-SettingsSourcePath`, settings come from the folder of the
+  version being installed, then from the folder of the running HostAgent service,
+  then from the only remaining version folder. With several version folders and no
+  running service, `-SettingsSourcePath` is required. A package whose artifact name
+  states another version than `-Version` is rejected. If the installation or the
+  requested start fails, the previous folder is restored and the HostAgent services
+  that were running are started again. On both creation and reconfiguration, it
+  uses delayed automatic
   startup for custom accounts and immediate automatic startup for built-in
   accounts. Pass `-NoDelayedAutoStartForCustomAccounts` for immediate automatic
   startup with a custom account. Delayed startup gives the machine more time to

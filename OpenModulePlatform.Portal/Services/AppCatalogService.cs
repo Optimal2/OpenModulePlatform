@@ -15,6 +15,12 @@ namespace OpenModulePlatform.Portal.Services;
 /// </remarks>
 public sealed class AppCatalogService
 {
+    /// <summary>
+    /// Marks an app whose module or module instance is switched off.
+    /// <see cref="FilterByPermissions"/> rejects it whatever permissions the user holds.
+    /// </summary>
+    private const string SwitchedOffMarker = "(module switched off)";
+
     private readonly SqlConnectionFactory _db;
 
     public AppCatalogService(SqlConnectionFactory db)
@@ -22,6 +28,12 @@ public sealed class AppCatalogService
         _db = db;
     }
 
+    /// <summary>
+    /// Loads every enabled app instance. Apps of a switched-off module or module instance
+    /// stay in the list, last, so that links under their routes can still be traced to them;
+    /// <see cref="FilterByPermissions"/> removes them. The Portal app itself is exempt,
+    /// because it is the app that is running.
+    /// </summary>
     public async Task<IReadOnlyList<PortalAppEntry>> GetEnabledWebAppsAsync(
         CancellationToken ct)
     {
@@ -45,9 +57,15 @@ SELECT ai.AppInstanceId,
        ai.SortOrder,
        ai.Description,
        p.Name AS PermissionName,
-       ap.RequireAll
+       ap.RequireAll,
+       CAST(CASE
+                WHEN a.AppType = N'Portal' OR (mi.IsEnabled = 1 AND m.IsEnabled = 1) THEN 1
+                ELSE 0
+            END AS bit) AS IsModuleEnabled
 FROM omp.AppInstances ai
 INNER JOIN omp.Apps a ON a.AppId = ai.AppId
+INNER JOIN omp.ModuleInstances mi ON mi.ModuleInstanceId = ai.ModuleInstanceId
+INNER JOIN omp.Modules m ON m.ModuleId = mi.ModuleId
 LEFT JOIN omp.Hosts h ON h.HostId = ai.HostId
 LEFT JOIN omp.AppPermissions ap ON ap.AppId = a.AppId
 LEFT JOIN omp.Permissions p ON p.PermissionId = ap.PermissionId
@@ -81,6 +99,11 @@ ORDER BY ai.SortOrder,
                     RequireAll = !rdr.IsDBNull(11) && rdr.GetBoolean(11)
                 };
 
+                if (!rdr.GetBoolean(12))
+                {
+                    entry.RequiredPermissions.Add(SwitchedOffMarker);
+                }
+
                 map[appInstanceId] = entry;
             }
             else
@@ -95,8 +118,11 @@ ORDER BY ai.SortOrder,
             }
         }
 
+        // Route lookups take the first of several apps on the same route, so an enabled
+        // app must come before a switched-off one it has replaced.
         return map.Values
-            .OrderBy(x => x.SortOrder)
+            .OrderBy(IsSwitchedOff)
+            .ThenBy(x => x.SortOrder)
             .ThenBy(x => x.DisplayName)
             .ToList();
     }
@@ -108,8 +134,12 @@ ORDER BY ai.SortOrder,
         return Convert.ToBoolean(await cmd.ExecuteScalarAsync(ct));
     }
 
+    private static bool IsSwitchedOff(PortalAppEntry app)
+        => app.RequiredPermissions.Contains(SwitchedOffMarker);
+
     /// <summary>
-    /// Applies RBAC filtering to catalog entries already loaded from the database.
+    /// Applies RBAC filtering to catalog entries already loaded from the database
+    /// and removes the apps of switched-off modules.
     /// </summary>
     public IReadOnlyList<PortalAppEntry> FilterByPermissions(
         IReadOnlyList<PortalAppEntry> apps,
@@ -117,6 +147,11 @@ ORDER BY ai.SortOrder,
     {
         return apps.Where(app =>
         {
+            if (IsSwitchedOff(app))
+            {
+                return false;
+            }
+
             if (app.RequiredPermissions.Count == 0)
             {
                 return true;

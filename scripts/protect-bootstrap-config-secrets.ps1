@@ -82,6 +82,37 @@ function Remove-PropertyIfPresent {
     }
 }
 
+function Resolve-PortableEncryptionKeyText {
+    # The installer reads the environment variable named by the profile before
+    # the key stored in it, so the passwords must be encrypted with that key.
+    param(
+        [Parameter(Mandatory = $true)] $Config,
+        [Parameter(Mandatory = $true)][string] $FilePath
+    )
+
+    $variableName = ([string]$Config.security.portableEncryptionKeyEnvironmentVariable).Trim()
+    if ($variableName) {
+        $keyText = [Environment]::GetEnvironmentVariable($variableName)
+        if ([string]::IsNullOrWhiteSpace($keyText)) {
+            throw "security.portableEncryptionKeyEnvironmentVariable names '$variableName', but that environment variable is not set in this session. Set it to the key the target host uses, or clear the property to keep the key in the file. Nothing was changed in: $FilePath"
+        }
+
+        return $keyText
+    }
+
+    if ([string]::IsNullOrWhiteSpace([string]$Config.security.portableEncryptionKey)) {
+        foreach ($field in (Get-BootstrapPortableSecretFields -Config $Config)) {
+            if (Test-BootstrapEncryptedSecret -Value ([string]$field.Value)) {
+                throw "$($field.Path) is already encrypted, but the file names no key: set security.portableEncryptionKey or security.portableEncryptionKeyEnvironmentVariable to the key it was encrypted with. A new key could not decrypt it. Nothing was changed in: $FilePath"
+            }
+        }
+
+        $Config.security.portableEncryptionKey = New-PortableEncryptionKey
+    }
+
+    return [string]$Config.security.portableEncryptionKey
+}
+
 function Protect-ConfigFile {
     param([Parameter(Mandatory = $true)][string] $FilePath)
 
@@ -106,11 +137,7 @@ function Protect-ConfigFile {
     Ensure-Property -Object $config.security -Name 'portableEncryptionKey' -Value ''
     Ensure-Property -Object $config.security -Name 'portableEncryptionKeyEnvironmentVariable' -Value ''
 
-    if ([string]::IsNullOrWhiteSpace([string]$config.security.portableEncryptionKey)) {
-        $config.security.portableEncryptionKey = New-PortableEncryptionKey
-    }
-
-    $key = ConvertTo-AesKey -KeyText ([string]$config.security.portableEncryptionKey)
+    $key = ConvertTo-AesKey -KeyText (Resolve-PortableEncryptionKeyText -Config $config -FilePath $FilePath)
     if ($null -ne $config.PSObject.Properties['hostAgent'] -and $null -ne $config.hostAgent) {
         Ensure-Property -Object $config.hostAgent -Name 'serviceAccountCredentialKey' -Value ''
         Ensure-Property -Object $config.hostAgent -Name 'iisAppPoolPasswordCredentialKey' -Value ''

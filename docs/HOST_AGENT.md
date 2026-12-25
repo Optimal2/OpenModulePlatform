@@ -255,7 +255,9 @@ The cleanup job types are:
     (`BuildOrphanHostFindings`)
 
   Scan jobs only create or reopen rows in `omp.MaintenanceFindings`; they do
-  not delete anything.
+  not delete any finding's target. A host-specific scan also sweeps the
+  maintenance quarantine, which removes quarantined copies past the age or size
+  limit.
 - `MaintenanceCleanup` - global or host-specific cleanup request for selected
   `omp.MaintenanceFindings` rows. HostAgent revalidates every target immediately
   before cleanup. It refuses to remove the active HostAgent service, running
@@ -263,7 +265,14 @@ The cleanup job types are:
   itself, the active process directory, credential-store directories (and any
   parent of them), the local artifact cache root (and anything inside or
   containing it), the maintenance quarantine (and anything inside or containing
-  it), and directories still referenced by HostAgent services. A directory that
+  it), and directories still referenced by HostAgent services. A stopped Windows
+  service that no instance on the host owns is deleted only when it is one the
+  scan can report: its name has a known or configured HostAgent prefix, it has a
+  WorkerManager name and a running WorkerManager service uses the same
+  executable, or its executable is below `HostAgent:ServicesRoot`. Any other
+  service is `Skipped` with the reason, and so is one without a HostAgent name
+  whose executable path cannot be read. A duplicate ("twin") service has its own
+  checks and may be stopped before it is deleted. A directory that
   passes every check is not deleted but moved to the maintenance quarantine
   (`HostAgent:MaintenanceQuarantine`, default `.maintenance-quarantine` below
   the services root and, when it differs, below the HostAgent install root;
@@ -555,6 +564,9 @@ diagnosis. Removing a host also removes its deployment lease rows, preserving
 the existing host-removal workflow. A crashed host blocks others for at most the remaining lease time.
 Leases are not renewed: size the lifetime above the longest complete deployment
 sweep in host mode, or app deployment in app mode, including readiness checks.
+A web app that does not become ready can hold the lease for the 120-second
+readiness wait plus one probe timeout (`PortalHealthCheck:TimeoutSeconds`); in
+host mode, allow for that wait for every web app in the sweep.
 Expiry can admit another host while an unusually slow original deployment is
 still running. Agents already in a sweep retain their configuration snapshot
 until that sweep ends. Active host and app leases conflict across mode changes;
@@ -583,6 +595,12 @@ site-root Portal, its enabled `PortalHealthCheck` URL and HostHeader are used
 when no app-specific URL is present. Use a local node address, never the
 load-balancer URL: a healthy peer must not mask a failed deployment. Readiness
 must return HTTP 2xx; redirects and failures do not fall back to IIS state.
+The agent polls the URL for up to 120 seconds, because an app can need that long
+to start: connection failures, timeouts and other error statuses are retried. A
+redirect, `401` or `403` fails the deployment at once, because waiting does not
+change it. If readiness was the only thing missing, the next cycle probes the
+running app again, with the same limit, without taking it offline. If that also
+fails, the cycle after it redeploys the app.
 Without a readiness URL, both the app pool and IIS site must be `Started`.
 That fallback reads IIS through `appcmd.exe` (`IisAppCmd`), which needs the
 HostAgent service identity to have IIS read permission even when the default
@@ -655,8 +673,11 @@ for routing, and set `AllowInvalidTlsCertificate` only for environments where a
 load balancer terminates the public certificate and the local server certificate
 does not match the probed host name.
 
-Automatic app-pool recycle is disabled by default. Operators can use the Portal
-operations page to trigger a probe, recycle the Portal app pool, or collect a
+Automatic app-pool recycle after ordinary readiness failures is disabled by
+default. A readiness failure with a runtime-integrity reason is the exception:
+that recovery recycles the Portal app pool at most once per unhealthy episode
+even when `AutoRecycleAppPool` is `false` (see the next section). Operators can
+use the Portal operations page to trigger a probe, recycle the Portal app pool, or collect a
 small log tail from the affected host. Enable `AutoRecycleAppPool` only when the
 environment has agreed that repeated readiness failures should be remediated by
 HostAgent without an operator click.
@@ -703,7 +724,8 @@ framework directory and version, and the reason.
 Recovery recycles an affected OMP IIS application pool at most once per
 unhealthy episode and only through the existing app-pool recycle path, with
 the existing `AutoRecycleCooldownMinutes` cooldown, deployment-lock skip and
-the `RecycleWebAppAppPool` precondition: at least one complete 10.x version of
+a precondition that applies only to this automatic recovery, not to the manual
+`RecycleWebAppAppPool` job: at least one complete 10.x version of
 both `Microsoft.NETCore.App` and `Microsoft.AspNetCore.App` must exist under
 the dotnet root's `shared` directory (`DOTNET_ROOT`, otherwise
 `%ProgramFiles%\dotnet`; overridable in tests). When no complete .NET 10
@@ -734,15 +756,27 @@ desired rows cannot mix host-neutral and host-specific placement for the same
 module/app definition.
 
 Host-neutral placement applies to `web-app` (and `worker-host`) instances only.
-A service app with `DesiredState = 2` (Stopped / should not run) is reconciled by
-the inactive-service path: HostAgent stops its Windows service but retains the
+A service app with `DesiredState = 2` (Stopped / should not run), or one that is
+blocked (`IsAllowed = 0`), is reconciled by the inactive-service path: HostAgent stops its Windows service but retains the
 service registration and files. It continues checking the service each cycle,
 refreshes `LastCheckedUtc`, clears the applied timestamp, and records an explanatory
-warning. Setting the desired state back to 1 resumes normal deployment/start
-behavior. Disabling the instance or setting `DesiredState = 0` removes the service.
+warning. Setting the desired state back to 1, or allowing the instance again,
+resumes normal deployment/start behavior. Disabling the instance or setting
+`DesiredState = 0` removes the service, also when the instance is blocked.
 After confirmed removal (including an already missing service), HostAgent deletes
 that host's matching `HostAppDeploymentStates` row. Failed or refused removal does
 not clear the row. Ownership and shared-runtime guards apply to stops and removals.
+
+When a service app gets a new Windows service name and a new folder, HostAgent
+deletes the old service and copies the runtime-local files, the entries that match
+`HostAgent:ServiceAppDeploymentExcludedEntries`, from the old folder to the new
+one. It does not copy files the deployment writes itself, never overwrites a file
+in the new folder and never follows a link. Once the new service is in place,
+the old folder is moved to the maintenance quarantine, or deleted when
+`HostAgent:MaintenanceQuarantine:IsEnabled` is `false`. If a file could not be
+copied, or the old folder cannot be moved, the folder is kept and the deployment
+row carries a warning; copy the named files by hand. A folder that HostAgent
+cannot identify as this app's own is left in place.
 
 A `service-app` instance is part of a host's desired state only when its
 `HostId` is that host, or when `HostId` is `NULL` and its
@@ -1006,9 +1040,15 @@ local `App_Data` folders during normal requests.
 ```
 
 Mirrors run after artifact provisioning and app deployment in each HostAgent
-cycle. The target path must not be a drive or share root. `ExcludedEntries` uses
-the same simple entry and filename-wildcard matching as app deployment
-exclusions.
+cycle. The target path must not be a drive or share root, and the source and
+target paths must not contain each other, also when `DeleteStaleTargetEntries` is
+`false` or the nested folder is listed in `ExcludedEntries`. HostAgent skips a
+mirror with nested paths and logs the failure; the other mirrors still run. A
+missing path, two identical paths or a root as target are found when the settings
+are validated, so HostAgent does not start until such a mirror is corrected or gets
+`IsEnabled: false`.
+`ExcludedEntries` uses the same simple entry and filename-wildcard matching as
+app deployment exclusions.
 
 ## Windows service app deployment
 
@@ -1050,7 +1090,21 @@ over files while the service may still be running can leave assemblies locked.
 Runtime-local files are preserved through
 `HostAgent:ServiceAppDeploymentExcludedEntries`. The default exclusions are the
 same as for web apps: `appsettings.json`, `appsettings.*.json`, `logs`, and
-`App_Data`.
+`App_Data`. They are kept when the same host updates the app and are copied when
+its service gets a new name, but they are not copied to another host.
+
+Changing `HostId` or `TargetHostTemplateId` deploys the service app on the new
+host. The previous host's HostAgent removes the Windows service there on its next
+cycle, keeps the files, and deletes its `omp.HostAppDeploymentStates` row. That
+host must still be enabled in `omp.Hosts`. Do not change `InstallPath` in the same
+step: HostAgent refuses to remove a service whose recorded folder no longer
+matches the configured one.
+
+The two hosts work independently, so both services can run for a short time. To
+avoid that, or to copy runtime-local files first, set `DesiredState = 0` and wait
+until the previous host's `omp.HostAppDeploymentStates` row for the instance is
+gone. Then change the placement, copy the files you need, and set
+`DesiredState = 1`.
 
 Service app deployment uses the same `omp.ArtifactConfigurationFiles` mechanism
 as web apps. If a configured file is missing or differs from the database value,
@@ -1130,6 +1184,12 @@ continue as the active HostAgent. If the readiness check fails, the new service
 marks its runtime state as failed, releases the host lease, and stops its own
 loop so the old service can resume the upgrade work on a later cycle.
 
+A new version that cannot be prepared does not end the cycle. The current
+HostAgent logs the error, publishes the reason and the number of consecutive
+failures in its `omp.HostAgentRuntimeStates` row, and continues with file mirrors,
+jobs and telemetry. It retries on each cycle and publishes a recovery message when
+the step succeeds.
+
 Minimal configuration:
 
 ```json
@@ -1168,6 +1228,10 @@ be decrypted on the same Windows machine. Every writer of the store (bootstrappe
 `set-hostagent-credential-store.ps1`, HostAgent itself and the self-upgrade copy)
 leaves the file with a non-inherited ACL limited to Administrators, SYSTEM, the
 writing identity and the HostAgent service account.
+`set-hostagent-credential-store.ps1` does not add the writing identity: it grants
+only Administrators, SYSTEM and the service account, replaces earlier grants on
+the file, and stops without writing the credential if the account cannot be
+resolved or the ACL cannot be set.
 
 During self-upgrade the old HostAgent copies the credential store into the new
 versioned install folder and rewrites the new appsettings to point at that local
@@ -1231,7 +1295,9 @@ Sentinel prefix configuration, a read-only process check, and manual recovery.
 - **Automatic recovery:** `omp.HostDeployments` uses the same lease/attempt model as
   `omp.HostAgentJobs`:
   - `AttemptCount` starts at `0` and is incremented each time a row is claimed.
-  - `MaxAttempts` defaults to `3` and can be overridden per row.
+  - The limit is `HostAgent:HostDeploymentMaxAttempts` (default `3`). HostAgent
+    writes it to the row's `MaxAttempts` at each claim, so changing `MaxAttempts`
+    on a row has no effect.
   - `LeaseUntilUtc` and `LeaseToken` are set when the row is claimed.
   - A healthy HostAgent automatically reclaims a `Running` row when its lease has
     expired, provided `AttemptCount < MaxAttempts`.
@@ -1317,19 +1383,23 @@ Sentinel prefix configuration, a read-only process check, and manual recovery.
 - **Symptom:** A single app target, such as Portal, refuses to redeploy even though
   HostAgent ran and other apps on the same host deployed successfully. The HostAgent
   log mentions the per-app deployment lock.
-- **Cause:** The app wrote a deployment lock file at
-  `App_Data/omp-deployment.lock.json` below its runtime root. The default TTL is
-  5 minutes. If the app process crashed while the lock was held, the file can remain
-  past its expiry and block HostAgent from replacing files or restarting the runtime.
+- **Cause:** The app or HostAgent holds a deployment lock file at
+  `App_Data/omp-deployment.lock.json` below the app's runtime root. The default TTL
+  is 5 minutes. If the holder crashed, the lock blocks until `ExpiresUtc` and is then
+  ignored automatically. A lock that keeps blocking after that is one HostAgent cannot
+  evaluate: an unreadable file, invalid JSON, an unsupported schema, or a
+  junction/symlink. The deployment warning names the reason.
 - **Recovery:**
   1. Locate the lock file under the deployed app's root, for example:
      ```text
-     <omp-root>\WebApps\portal\App_Data\omp-deployment.lock.json
+     <omp-root>\Sites\Portal\App_Data\omp-deployment.lock.json
      ```
   2. Open the file and check the expiry timestamp. The file uses the
      `OpenModulePlatform.DeploymentLock.v1` schema and contains an `ExpiresUtc` value.
-  3. If `ExpiresUtc` is older than the current time, the lock is stale and safe to
-     remove. Delete only that lock file; do not delete other `App_Data` contents.
+     If `ExpiresUtc` is in the future, wait for it to expire or for the running import
+     or deployment to finish.
+  3. If the file cannot be evaluated and no import or deployment is running, delete
+     only that lock file; do not delete other `App_Data` contents.
 - **Verification:** On the next HostAgent cycle the app deploys successfully. The
   lock file is gone and `omp.HostAppDeploymentStates` for that host/app instance is
   updated with a recent `LastAppliedUtc` and no lock-related warning.
@@ -1338,16 +1408,17 @@ Sentinel prefix configuration, a read-only process check, and manual recovery.
 
 - **Symptom:** A HostAgent job, such as an artifact cleanup or health probe, is
   stuck and HostAgent is no longer retrying it.
-- **Cause:** `omp.HostAgentJobs` has `MaxAttempts` (default 3). Each failed run
-  increments `AttemptCount`. Once `AttemptCount >= MaxAttempts`, HostAgent stops
-  retrying the job automatically.
+- **Cause:** `AttemptCount` is incremented each time a job is claimed. A run that
+  fails is marked `Failed` (`Status = 3`) at once and is not retried, whatever its
+  `AttemptCount`. Only a `Running` job whose lease has expired, for example after a
+  HostAgent crash, is claimed again automatically, until `AttemptCount` reaches
+  `MaxAttempts` (default 3); then it is also marked `Failed`.
 - **Recovery:**
-  1. Identify exhausted jobs:
+  1. Identify failed jobs:
      ```sql
      SELECT HostAgentJobId, HostId, JobType, Status, AttemptCount, MaxAttempts, LastError
      FROM omp.HostAgentJobs
-     WHERE AttemptCount >= MaxAttempts
-       AND Status NOT IN (2, 3)   -- not already terminal success/warning
+     WHERE Status = 3   -- Failed (2 = Succeeded, 4 = Warning, 5 = Cancelled)
      ORDER BY RequestedUtc;
      ```
   2. Review `LastError` and fix the underlying problem before retrying.
@@ -1407,7 +1478,7 @@ Sentinel prefix configuration, a read-only process check, and manual recovery.
   operational configuration issue, not a HostAgent code bug.
 - **Manual verification (no source-code or AI Orchestrator access needed):**
   1. On each IIS node, open the runtime `appsettings.json` for the affected app
-     (for example `<omp-root>\WebApps\portal\appsettings.json`).
+     (for example `<omp-root>\Sites\Portal\appsettings.json`).
   2. Confirm that `OmpAuth:DataProtectionKeyPath` is set to the same shared path
      on every node.
   3. Confirm the shared folder exists and that each application pool identity has
@@ -1498,13 +1569,13 @@ The committed `appsettings.json` files in the repositories are intentionally neu
 
 At runtime, HostAgent generates a built-in `appsettings.json` for each deployed web app. That generated file includes an `OmpAuth` section with hardcoded `CookieName`, `ApplicationName`, login/logout/access-denied paths, and a resolved `DataProtectionKeyPath` (from `HostAgent:WebAppDataProtectionKeyPath` or a host-local fallback). This is done in `ArtifactConfigurationFileWriter.cs`.
 
-Config overlays can override any `OmpAuth` field per host, app, or artifact, but there is **no validation** that the overridden values stay consistent across apps. Operators must keep overrides aligned manually.
+Config overlays can override any `OmpAuth` field per host, app, or artifact. HostAgent only **warns** when an app's `CookieName` or `ApplicationName` differs from the OMP default, when its `DataProtectionKeyPath` differs from the host's key path, or when that path is not a UNC path in a multi-host installation. It does not block the deployment, compare apps with each other, or check the other `OmpAuth` fields. Operators must keep overrides aligned manually.
 
-**Manual edits to the deployed runtime `appsettings.json` are overwritten by HostAgent on the next materialization cycle.** Do not edit the file directly on the server. Change the value through a config overlay or through the HostAgent setting, then let HostAgent redeploy the app.
+**Manual edits to the deployed runtime `appsettings.json` are overwritten by HostAgent on the next materialization cycle.** Do not edit the file directly on the server. Change the value through a config overlay or, for `DataProtectionKeyPath`, through `HostAgent:WebAppDataProtectionKeyPath`, then let HostAgent redeploy the app.
 
 ### Operator checklist for inconsistent role switch
 
-Run this on the deployed Windows server using only Notepad and folder access. For each app, the runtime content root is typically `<omp-root>\WebApps\<appInstanceKey>` for module apps or `<omp-root>\Sites\Portal` for the Portal app; use the actual runtime root for the environment.
+Run this on the deployed Windows server using only Notepad and folder access. For each app, the runtime content root is typically `<omp-root>\WebApps\<route path>` for module apps (or the app instance's `InstallPath` when set) or `<omp-root>\Sites\Portal` for the Portal app; use the actual runtime root for the environment.
 
 1. **Confirm the `OmpAuth` section exists.**
    - *Where:* open `appsettings.json` in the app's runtime root.
@@ -1547,8 +1618,8 @@ Run this on the deployed Windows server using only Notepad and folder access. Fo
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Role switch works in Portal but the consumer app shows the old role, or logs the user out. | `OmpAuth:DataProtectionKeyPath` or `OmpAuth:ApplicationName` differs between the apps. The consumer app cannot decrypt the auth cookie. | Align `DataProtectionKeyPath` and `ApplicationName` via a config overlay or HostAgent setting, then redeploy. |
-| Log messages mention a cookie name mismatch or the user is always anonymous in one app. | `OmpAuth:CookieName` differs between apps. | Set the same `CookieName` across apps via overlay or HostAgent setting. |
+| Role switch works in Portal but the consumer app shows the old role, or logs the user out. | `OmpAuth:DataProtectionKeyPath` or `OmpAuth:ApplicationName` differs between the apps. The consumer app cannot decrypt the auth cookie. | Align `DataProtectionKeyPath` via `HostAgent:WebAppDataProtectionKeyPath` or a config overlay, and `ApplicationName` via config overlays, then redeploy. |
+| Log messages mention a cookie name mismatch or the user is always anonymous in one app. | `OmpAuth:CookieName` differs between apps. | Remove the deviating config overlay value, or set the same `CookieName` for every app via config overlays. HostAgent has no setting for `CookieName` or `ApplicationName`; it always generates the defaults. |
 | Role switch appears to work but the active role is not honored in the consumer app. | The `omp_active_role` cookie name or path differs (rare; normally consistent across apps). | Inspect the cookie in browser dev tools and align the active-role cookie configuration. |
 | Exactly ONE app loops on `/auth/login` while every other app accepts the same cookie, and its pool runs as a different account than the rest. | A key file in the shared ring is DPAPI-protected to the CURRENT USER of the account that created it (the default before the machine-scope change), so a pool on another account can read the XML but cannot decrypt the master key. Log symptom is a generic "exception was encountered while reading the key ring" warning. | On a single host, upgrade to builds where `OmpAuth:DpapiProtectToLocalMachine` defaults to machine scope; on a load-balanced farm, set `OmpAuth:DpapiNgProtectionDescriptor` to `SID=<domain group SID>` instead (see "Load-balanced deployments"). Either way, delete the old current-user-protected key files from `DataProtectionKeyPath` during the upgrade window (all apps stopped; every user re-authenticates once). Leftover current-user key files keep producing this symptom until removed or rotated out. |
 
@@ -1589,8 +1660,8 @@ secret — there is no multi-recipient encryption. The supported choices are:
     stay readable (`UnprotectKeysWithAnyCertificate`); expired retired
     certificates are accepted on purpose, and a retired entry is removed only
     when no key file is still encrypted to it.
-  - **Priority order:** a set descriptor wins over a set certificate
-    thumbprint, which wins over `ProtectKeysWithDpapi`. Setting BOTH the
+  - **Priority order:** a set descriptor or a set certificate thumbprint wins
+    over `ProtectKeysWithDpapi`. Setting BOTH the
     descriptor and a certificate thumbprint is a startup error — the platform
     refuses to guess which at-rest mode was intended. A retired-thumbprints
     list without an active certificate thumbprint is likewise a startup error.

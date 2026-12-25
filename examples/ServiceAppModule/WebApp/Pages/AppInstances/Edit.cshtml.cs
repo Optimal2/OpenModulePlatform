@@ -58,7 +58,12 @@ public sealed class EditModel : ExampleServiceAppModulePageModel
             return guard;
 
         SetTitles("Edit app instance");
-        var updated = await _repo.UpdateAppInstanceAsync(
+        if (!ModelState.IsValid)
+        {
+            return Page();
+        }
+
+        var updated =await _repo.UpdateAppInstanceAsync(
             Input.AppInstanceId,
             Input.IsAllowed,
             Input.DesiredState,

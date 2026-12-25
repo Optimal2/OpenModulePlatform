@@ -29,7 +29,7 @@
     <input type="hidden" asp-for="Input.IsEnabled" />
     <input type="hidden" asp-for="Input.CreatedAtUtc" />
     <input type="hidden" asp-for="Input.CreatedBy" />
-    <input type="hidden" asp-for="Input.UpdatedAtUtc" />
+    <input type="hidden" asp-for="Input.UpdatedAtUtc" asp-format="{0:O}" />
     <input type="hidden" asp-for="Input.UpdatedBy" />
 
     <div asp-validation-summary="ModelOnly" class="field-validation-error"></div>
@@ -400,6 +400,41 @@
                 return sameHtmlNode(original, roundTripped);
             };
 
+            // Tags and comments only: an autolink such as <https://e.test> has
+            // no whitespace, slash or closing bracket after the name.
+            const rawHtmlPattern = /<!-{2}[\s\S]*?-{2}>|<\/?[a-z][a-z0-9-]*(?:[\s\/][^>]*)?>/gi;
+
+            const countRawHtml = (markdown) => {
+                const counts = new Map();
+                for (const [tag] of (markdown || '').matchAll(rawHtmlPattern)) {
+                    const key = tag.toLowerCase().replace(/\s+/g, ' ').replace(/\s*\/?>$/, '>');
+                    counts.set(key, (counts.get(key) || 0) + 1);
+                }
+
+                return counts;
+            };
+
+            // Markdown formatting may be normalized by the visual editor, but
+            // raw HTML in the page has to come back.
+            const markdownRoundTripIsLossless = (markdown) => {
+                const original = countRawHtml(markdown);
+                if (original.size === 0) {
+                    return true;
+                }
+
+                if (!toastEditor) {
+                    return false;
+                }
+
+                setToastEditorValue('markdown', markdown);
+                const roundTripped = countRawHtml(getToastEditorValue('markdown'));
+                return Array.from(original).every(([tag, count]) => (roundTripped.get(tag) || 0) >= count);
+            };
+
+            const roundTripIsLossless = (type, value) => type === 'html'
+                ? htmlRoundTripIsLossless(value)
+                : markdownRoundTripIsLossless(value);
+
             // The editor bundle failed to load, so there is nothing to compare
             // against: the visual tab stays hidden, no warning is shown, and
             // the textarea saves the page on its own.
@@ -550,7 +585,7 @@
 
                     const type = contentType?.value || 'markdown';
 
-                    if (mode === 'visual' && type === 'html') {
+                    if (mode === 'visual') {
                         // Without the editor bundle there is nothing to
                         // compare against: stay in the source tab quietly.
                         if (!isEditorAssetAvailable()) {
@@ -560,7 +595,7 @@
                         // The source may have been edited since the page was
                         // loaded, so the round trip is checked again here. A
                         // page that does not survive it keeps its source.
-                        const lossless = htmlRoundTripIsLossless(source?.value || '');
+                        const lossless = roundTripIsLossless(type, source?.value || '');
                         setVisualTabAvailability(lossless);
                         showEditorWarning(!lossless);
 
@@ -603,8 +638,8 @@
                 }
 
                 // HTML pages open in the source tab, Markdown pages in the
-                // visual tab. Choosing HTML on the create page therefore lands
-                // in the source tab.
+                // visual tab unless it would drop their raw HTML. Choosing HTML
+                // on the create page therefore lands in the source tab.
                 editorMode = type === 'html' ? 'source' : 'visual';
 
                 if (editorField) {
@@ -657,8 +692,14 @@
 
                     source?.classList.remove('content-editor__source--html');
                     ensureToastEditor(type, typeChanged);
-                    setVisualTabAvailability(true);
-                    showEditorWarning(false);
+                    const lossless = !isEditorAssetAvailable()
+                        || markdownRoundTripIsLossless(source?.value || '');
+                    if (!lossless) {
+                        editorMode = 'source';
+                    }
+
+                    setVisualTabAvailability(lossless);
+                    showEditorWarning(!lossless);
                     setEditorMode(editorMode);
                 }
 

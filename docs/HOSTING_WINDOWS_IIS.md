@@ -50,8 +50,8 @@ Official guidance:
 The IIS URL Rewrite module is optional for OMP core applications whose
 `web.config` does not contain rewrite rules. It is a prerequisite for any
 installed module that does contain IIS rewrite rules. The complete development
-suite, including ODVGateway, currently uses those rules and therefore requires
-URL Rewrite on its IIS host.
+suite includes OpenDocViewer, whose `web.config` uses those rules, and therefore
+requires URL Rewrite on its IIS host.
 
 It is useful when you need IIS-level rewrite or redirect rules, reverse-proxy style path handling, canonical URL rules, or other server-side URL transformations. It is not a universal prerequisite for every OMP deployment.
 
@@ -83,8 +83,10 @@ change any other access control entry. `logs\` is excluded from the deployment
 mirror, so existing log files survive redeployments.
 
 If the grant fails, HostAgent logs the warning `Could not ensure Modify access
-on the web app log directory` with the path, app pool name, identity and the
-`icacls` error. To grant the right manually, run as an administrator:
+on the web app log directory` with the path, app pool name and a short error
+(normally the `icacls` exit code, or an exception type with its HRESULT). The
+account name and the `icacls` output are deliberately left out. To grant the
+right manually, run as an administrator:
 
 ```powershell
 icacls "<application directory>\logs" /grant "IIS AppPool\<app pool name>:(OI)(CI)(M)"
@@ -203,8 +205,11 @@ or multiple hosts behind a load balancer require a specific internal route:
 This overrides all fragment destinations, including registered remote modules.
 Only its authority is used, so that endpoint must route all registered module
 paths. Its certificate must cover its configured DNS name and be trusted by the
-Portal process. An explicit HTTP override is appropriate only for an
-operator-approved trusted hop: authentication cookies travel without TLS there.
+Portal process. For incoming HTTPS requests, an HTTP override and a remote module
+address registered with plain HTTP are rejected unless
+`ModuleFragmentWidgets:AllowInsecureInternalBaseUrl` is `true` (default `false`).
+Set it only for an operator-approved trusted hop: authentication cookies travel
+without TLS there.
 The Portal does not disable certificate checks or silently downgrade HTTPS.
 Keep shared Data Protection keys and trusted forwarded-header settings aligned
 across nodes as described above.

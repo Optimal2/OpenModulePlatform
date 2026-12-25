@@ -127,4 +127,6 @@
   <data name="Theme: Dark" xml:space="preserve"><value>Dark</value></data>
   <data name="Older .NET runtime on the server" xml:space="preserve"><value>Older .NET runtime on the server</value></data>
   <data name="The server is running .NET {0}. OMP is built for {1}, which includes the latest security fixes. Update the ASP.NET Core Hosting Bundle on the server." xml:space="preserve"><value>The server is running .NET {0}. OMP is built for {1}, which includes the latest security fixes. Update the ASP.NET Core Hosting Bundle on the server.</value></data>
+  <data name="Your changes were not saved" xml:space="preserve"><value>Your changes were not saved</value></data>
+  <data name="The page had been open too long, or your sign-in had changed, so the form was rejected. Enter your changes again and save." xml:space="preserve"><value>The page had been open too long, or your sign-in had changed, so the form was rejected. Enter your changes again and save.</value></data>
 </root>

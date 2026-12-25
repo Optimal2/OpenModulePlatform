@@ -173,9 +173,17 @@ installation for one saved overlay. It needs no host/artifact selection and
 offers no mutation: no per-action tokens, no store writes, no schema, audit,
 delete, HostAgent or runtime behavior changes.
 
-- A deployment context is one `AppInstanceRow`: a concrete host plus the
-  exact artifact version it is configured to run, ordered by host key, app
-  instance key and artifact ID. Host-only overlays affect only their concrete
+- A deployment context is one concrete host plus the exact artifact version
+  that the HostAgent would deploy there. Contexts come from app instances,
+  worker instances and explicit host artifact requirements. A host-neutral app
+  instance expands to every enabled host, and a template-targeted one to every
+  enabled host with an active assignment. Contexts are ranked applicable,
+  unavailable, not applicable before the output bound, then ordered by host
+  key, app instance key and artifact ID. An app instance that the HostAgent
+  would not deploy (disabled or disallowed instance, disabled artifact,
+  artifact without a path, disabled host) is one `NotApplicable` context with
+  the reason and no file list; worker instances and host requirements that
+  would not deploy are not listed. Host-only overlays affect only their concrete
   host; AllHosts overlays apply to every registered compatible context,
   obeying module/app/package/target selectors, the artifact minimum version
   and enabled state. Duplicate app keys on two hosts remain separate
@@ -185,12 +193,13 @@ delete, HostAgent or runtime behavior changes.
   preview (shared `ClassifyRemovalFile`, including lower-layer merge
   contributions); `ContextState` is `Applicable`, `NotApplicable` (saved
   selectors or state exclude the overlay; owned files stay listed as
-  `Unchanged` with the reason) or `Unavailable` (absent host or artifact
-  row, so nothing can resolve).
+  `Unchanged` with the reason; or the HostAgent would not deploy the app
+  instance, and then no files are listed) or `Unavailable` (no host or
+  artifact can be resolved).
 - Artifacts that match the overlay selectors but are referenced by no
-  configured app are listed separately as possible matches with exact
-  versions, never as deployments. Registered hosts without any configured
-  app context, truncation (`MaxInstallationContexts`,
+  deployment context are listed separately as possible matches with exact
+  versions, never as deployments. Registered hosts without any deployment
+  context, truncation (`MaxInstallationContexts`,
   `MaxPossibleArtifacts` with omitted counts) and the saved-rows-only scope
   are reported as diagnostics, so the bounded output never silently omits
   impacts.

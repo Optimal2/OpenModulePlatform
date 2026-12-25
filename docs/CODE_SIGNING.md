@@ -154,8 +154,9 @@ operations also differ from each other.
 
 The HostAgent import refuses changed content under an unchanged version. Release
 signing does not weaken that identity check. Before spending the first
-signature, the Bootstrapper release route checks every component against the
-registered `omp.Artifacts` identity. If a component that must be rebuilt and
+component signature (the signer probe, when needed, has already used one), the
+Bootstrapper release route checks every component against the registered
+`omp.Artifacts` identity. If a component that must be rebuilt and
 signed already has its version registered, the entire release is refused and all
 blocked components are listed. An unreadable registered state also fails the
 release closed. Bump each affected version with the canonical command shown in

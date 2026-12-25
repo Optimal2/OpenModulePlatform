@@ -27,7 +27,10 @@ Two layers, deliberately separated:
   `scripts/omp/validate-component-versions.helpers.ps1` holds the generic
   helpers (BOM-safe reading, fail-loud git readers, version/SQL/hash
   utilities, the canonical `-SelfTest`). It is copied verbatim into every
-  OMP-compatible repository and the shared-script drift guard
+  OMP-compatible repository with .NET projects (a repository without them may
+  carry a reduced validator with only the static checks 1-6 and 10; it then has
+  no shared core, no Check 15 and no base-diff checks, so "every repository" in
+  the table below includes it only for those checks), and the shared-script drift guard
   (`validate-shared-scripts.ps1`, wired as Check 15 in consumer validators)
   compares every copy byte-for-byte against this one. The same guard covers
   `scripts/omp/bump-version.ps1`, and -- in every repository that runs Pester
@@ -61,26 +64,26 @@ with a future canonical check. Reserve a number here before using it.
 | 2 | `repositoryVersion` presence and format | static | every repository |
 | 3 | Component `version` presence and format | static | every repository |
 | 4 | Module-definition version sync (manifest = definition file) | static | every repository with module definitions |
-| 4b | Worker plugin host-contract (`minWorkerHostVersion` only on worker/worker-plugin) | static | **measured 2026-09-07: this platform repository and Contoso only** — exactly the two manifests that declare `minWorkerHostVersion`. See "Present-but-vacuous is not applied uniformly" below. |
+| 4b | Worker plugin host-contract (`minWorkerHostVersion` only on worker/worker-plugin) | static | **this platform repository and Contoso only**, although three manifests declare `minWorkerHostVersion`: one more consumer repository declares it on its workers without having Check 4b, which is drift. See "Present-but-vacuous is not applied uniformly" below. |
 | 5 | Component-to-module mapping integrity | static | every repository with module definitions |
 | 6 | `minModuleDefinitionVersion` sanity (≤ declared definitionVersion) | static | every repository with module definitions |
-| 7 | Shared-project cascade version bumps (a Markdown-only change outside the build output needs no bump; see `docs/OMP_COMPONENT_MANIFEST.md`) | base-diff | **bites** only where `sharedProjects` is declared (measured 2026-09-07: this platform repository alone). **Present but vacuous** in seven consumers; **absent by design** in Contoso only. See below. |
+| 7 | Shared-project cascade version bumps (a Markdown-only change outside the build output needs no bump; see `docs/OMP_COMPONENT_MANIFEST.md`). Files linked from outside the project folder are watched too | base-diff | **bites** only where `sharedProjects` is declared (this platform repository alone). **Present but vacuous** in eight consumers; **absent by design** in Contoso, and also absent in two more consumers. See below. |
 | 8 | Module-definition SQL diff enforcement (material SQL change ⇒ definitionVersion bump) | base-diff | every repository whose definitions own SQL |
 | 8b | `minModuleDefinitionVersion` must not lag a bumped definitionVersion | base-diff | follows Check 8 (OpenDocViewer runs the stricter variant: must EQUAL — a superset that never passes where the canonical rule fails) |
-| 9 | Transitive ProjectReference lockstep bumps | base-diff | every repository (vacuous without intra-repo references) |
+| 9 | Transitive ProjectReference lockstep bumps, including files that a referenced project links from outside its folder | base-diff | every repository (vacuous without intra-repo references) |
 | 10 | compatibleArtifacts range sanity | static | every repository with compatibleArtifacts |
 | 11 | Web.Shared binary identity (parent vs HEAD, same environment; a single archive/extract/build serves both sides when the base and HEAD trees are provably identical, otherwise both cycles run as before) | base-diff + build | this platform repository only |
 | 12 | Module-definition content diff enforcement (any content change ⇒ definitionVersion bump) | base-diff + worktree | every repository with module definitions |
 | 13 | LOCKSTEP: own project source changed ⇒ component version AND repositoryVersion must move. Docs-only `*.md` changes are exempt EXCEPT under `wwwroot` (dotnet publish copies `wwwroot` verbatim, so such markdown is payload). Out-of-project payload inputs (csproj `Content`/`None`/`Compile` includes that escape the project directory, e.g. `..\tools\…` published into `wwwroot`) are watched too | base-diff + worktree | every repository |
-| 14 | Cross-repository shared project cascade (calls `validate-shared-dependencies.ps1` here) | cross-repo | consumer repositories with `sharedDependencies`; intentionally absent here and in consumers that reference no shared projects |
+| 14 | Cross-repository shared project cascade: when the shared tree moves, bump every listed consumer component first and then re-record its `treeId`. A re-record without the bumps is an error, and so are bumps without a re-record (calls `validate-shared-dependencies.ps1` here) | cross-repo | consumer repositories with `sharedDependencies`; intentionally absent here and in consumers that reference no shared projects |
 | 15 | Shared-script drift guard (calls `validate-shared-scripts.ps1` here) | cross-repo | consumer validators; this repository is the canonical source and self-skips |
 | 16 | Embedded sqlScripts freshness (embedded content/sha256 = on-disk SQL) | worktree | every repository whose definitions embed SQL |
 | 17 | (repo-local) unconditional artifact-pointer overwrite guard | static SQL scan | exactly one consumer repository |
-| 18 | consistentArtifactSets lockstep (`exact` versionMatchRule) | static | repositories whose module definitions declare `consistentArtifactSets` (currently this platform repository and Contoso) |
+| 18 | consistentArtifactSets lockstep (`exact` versionMatchRule) | static | repositories whose module definitions declare `consistentArtifactSets` (currently this platform repository, Contoso and one more consumer repository) |
 | 19 | (repo-local) runtime cascade-bump | base-diff | exactly one consumer repository |
 | 20 | Embedded sqlScripts line endings must match what `.gitattributes` declares for the SQL path (`git check-attr text eol`; text unset or no eol attribute = any form accepted; a git lookup that cannot answer at all is a validation **error**, never a silent "bytes untouched") | worktree | every repository whose definitions embed SQL |
 | 21 | Direct `TimeZoneInfo.FindSystemTimeZoneById`/`TryFindSystemTimeZoneById`/`TryConvertIanaIdToWindowsId` use is confined to the sanctioned lookup file in production `.cs` files, because hosts without `icu.dll` (before Windows 10 1903 / Server 2019) run .NET in NLS mode where all three fail for IANA ids; production code resolves zones through `OmpTimeZoneLookup`. Matching runs on source with comments and string/char literals masked out -- verbatim and raw strings are masked across line breaks, while interpolation holes (`$"...{expr}..."`) are scanned as code, so a call inside a hole counts. It catches `using static System.TimeZoneInfo` bare calls, `using X = System.TimeZoneInfo` aliases (including the `global using` forms, which are collected repo-wide because a global using applies to every file in the compilation wherever it is declared), fully qualified `System.TimeZoneInfo.…`/`global::` forms, whitespace/newlines around the `.`, and method-group use without parentheses; `nameof(...)` is a name lookup, not a call, and never matches. Excluded: `bin`/`obj`, directories named exactly `test`/`tests` or ending in `.Test`/`.Tests`, and files under a test `.csproj` (name ends in `.Test(s)` or references `Microsoft.NET.Test.Sdk` / sets `<IsTestProject>true</IsTestProject>`). The exemption is exact: the whole file must be named `*TimeZoneLookup.cs` (letters/digits/underscore only, e.g. `OmpTimeZoneLookup.cs` or `NotATimeZoneLookup.cs`) AND the file must declare a type named exactly like the file -- `OmpTimeZoneLookup.cs` declaring `class OmpTimeZoneLookup` is exempt, as is `NotATimeZoneLookup.cs` declaring `class NotATimeZoneLookup`; a file whose name merely carries the substring but declares no eponymous type (`NotATimeZoneLookup.cs` holding only `class Calendar`) is not exempt | worktree | this platform repository; synced to consumer validators by the omp-tidszon-utan-icu-server2016 campaign |
-| 22 | The embed tool's line-ending helpers (`Get-GitDeclaredLineEnding`, `ConvertTo-DeclaredLineEndings` in `scripts/dev/embed-module-definition-sql.ps1`) are byte-identical copies of the shared core (function texts compared via the PowerShell parser) | worktree | this platform repository only (vacuous where the embed tool is absent) |
+| 22 | The line-ending helpers (`Get-GitDeclaredLineEnding`, `ConvertTo-DeclaredLineEndings`) in `scripts/dev/embed-module-definition-sql.ps1` and in `scripts/omp/validate-module-definitions.ps1` are byte-identical copies of the shared core (function texts compared via the PowerShell parser) | worktree | this platform repository only (each comparison is vacuous where its file is absent) |
 | 23 | (repo-local) `minModuleDefinitionVersion` must not lag the module's current definitionVersion | static | exactly one consumer repository — renumbered from its local "Check 20" on 2026-10-07 to resolve the collision with canonical Check 20 |
 
 Checks 7, 8, 9, 11, 12, 13 and 19, and the unnumbered `repositoryVersion`
@@ -190,24 +193,24 @@ that already carried a `treeId`, and one with a `ProjectReference` but no
 `sharedDependencies` block at all. Both are invisible until someone lists the
 references mechanically.
 
-## Present-but-vacuous is not applied uniformly (measured 2026-09-07)
+## Present-but-vacuous is not applied uniformly
 
 The rule above says a numbered check "must still be *present but vacuous*" where its guarded
-artifact kind is absent. Measuring the nine OMP-compatible validators shows the family does not
+artifact kind is absent. Measuring the twelve OMP-compatible validators shows the family does not
 follow that rule consistently — and the two exceptions point in **opposite** directions:
 
 | | Declares the artifact | Check present in validator | Check absent |
 |---|---|---|---|
-| **Check 7** (`sharedProjects`) | OpenModulePlatform only | OpenModulePlatform + 7 consumers (vacuous) | **Contoso only** — explicitly "Absent by design" in its own header |
-| **Check 4b** (`minWorkerHostVersion`) | OpenModulePlatform + Contoso | exactly those two | **the other 7 consumers** |
+| **Check 7** (`sharedProjects`) | OpenModulePlatform only | OpenModulePlatform + 8 consumers (vacuous) | **Contoso** — explicitly "Absent by design" in its own header — one more .NET consumer, and the reduced validator of a repository without .NET projects |
+| **Check 4b** (`minWorkerHostVersion`) | OpenModulePlatform + Contoso + one more consumer | OpenModulePlatform + Contoso | **the other 10 consumers**, including the one that declares the artifact |
 
-So Check 7 is kept present-and-vacuous almost everywhere, while Check 4b is dropped wherever it
-would be vacuous. Both patterns are defensible on their own; having both at once means the phrase
+So Check 7 is kept present-and-vacuous in most consumers, while Check 4b is dropped wherever it
+would be vacuous, and is also missing in one consumer where it would bite. Both patterns are defensible on their own; having both at once means the phrase
 "present but vacuous" does not currently describe the family.
 
 **This is a validator question, not a documentation question** — the table above records what the
 scripts do today, deliberately without changing them. Deciding which pattern is the contract (and
-making the nine validators agree) needs a campaign; until then, read "Runs where" as *measured*,
+making the validators agree) needs a campaign; until then, read "Runs where" as *measured*,
 not as *specified*.
 
 Method, so this is reproducible: `grep -oE "Check [0-9]+[a-b]?"` over each
@@ -237,10 +240,12 @@ as a *measurement with a date*, not as a hash list to maintain — see the parag
 The canonical files ARE the reference; there is no hash list to update.
 Changing `bump-version.ps1` or `validate-component-versions.helpers.ps1`
 here turns Check 15 red in every consumer whose copy is stale — that is the
-guard working. The update path is: change the canonical file, copy it
-verbatim into each consumer repository in the same campaign, and let each
-repository's validator prove the copy landed. `validate-shared-scripts.ps1`
-prints exactly which repositories still need the copy.
+guard working. The update path is: change the canonical file, run
+`scripts/omp/sync-shared-files.ps1` to update the copies in the local consumer
+checkouts, commit them in the same campaign, and let each repository's validator
+prove the copy landed. `scripts/omp/validate-shared-file-propagation.ps1` lists
+which consumer checkouts still differ or could not be measured;
+`validate-shared-scripts.ps1` checks one consumer repository at a time.
 
 When a validator change alters which checks exist or what a number means,
 update this document in the same commit.

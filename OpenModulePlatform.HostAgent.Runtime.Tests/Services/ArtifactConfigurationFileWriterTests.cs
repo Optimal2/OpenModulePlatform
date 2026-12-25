@@ -1,4 +1,6 @@
+using System.Text;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.Configuration;
 using OpenModulePlatform.HostAgent.Runtime.Models;
 using OpenModulePlatform.HostAgent.Runtime.Services;
 
@@ -33,6 +35,50 @@ public sealed class ArtifactConfigurationFileWriterTests
         Assert.Equal(deployment.AppInstanceId.ToString("D"), worker["AppInstanceId"]!.GetValue<string>());
         Assert.Equal(30, worker["PollSeconds"]!.GetValue<int>());
     }
+
+    [Theory]
+    [InlineData("""{ "Worker:AppInstanceId": "stale", "Worker:PollSeconds": 30 }""")]
+    [InlineData("""{ "worker:appInstanceId": "stale", "Worker": { "PollSeconds": 30, "AppInstanceId": "older" } }""")]
+    public void ServiceAppOverlay_WithFlatWorkerKey_SuppliesTheLiveIdOnce(string content)
+    {
+        var deployment = CreateDeployment();
+
+        var result = ArtifactConfigurationFileWriter.WithBuiltInServiceAppConfiguration(
+            [CreateOverlay(content)],
+            deployment,
+            "Server=localhost;Database=OpenModulePlatform;",
+            new HostAgentSettings());
+
+        var configuration = Load(Assert.Single(result).FileContent);
+        Assert.Equal(deployment.AppInstanceId.ToString("D"), configuration["Worker:AppInstanceId"]);
+        Assert.Equal("30", configuration["Worker:PollSeconds"]);
+    }
+
+    [Theory]
+    [InlineData("""{ "WorkerManager:HostKey": "stale", "WorkerManager:HostName": "stale", "WorkerManager:HostAgentRpc:PipeName": "stale" }""")]
+    [InlineData("""{ "WorkerManager": { "HostAgentRpc:PipeName": "stale" }, "WorkerManager:HostAgentRpc": { "PipeName": "stale" } }""")]
+    public void WorkerManagerOverlay_WithFlatIdentityKeys_SuppliesTheLiveIdentityOnce(string content)
+    {
+        var deployment = CreateWorkerManagerDeployment();
+        var settings = new HostAgentSettings();
+
+        var result = ArtifactConfigurationFileWriter.WithBuiltInServiceAppConfiguration(
+            [CreateOverlay(content)],
+            deployment,
+            "Server=localhost;Database=OpenModulePlatform;",
+            settings);
+
+        var configuration = Load(Assert.Single(result).FileContent);
+        Assert.Equal(deployment.HostKey, configuration["WorkerManager:HostKey"]);
+        Assert.Equal(Environment.MachineName, configuration["WorkerManager:HostName"]);
+        Assert.Equal(settings.ResolveRpcPipeName(), configuration["WorkerManager:HostAgentRpc:PipeName"]);
+    }
+
+    // The provider itself throws on a file that supplies a key twice.
+    private static IConfigurationRoot Load(string content)
+        => new ConfigurationBuilder()
+            .AddJsonStream(new MemoryStream(Encoding.UTF8.GetBytes(content)))
+            .Build();
 
     [Fact]
     public void ServiceAppOverlay_WithoutWorkerSection_GetsAppInstanceIdFromDeployment()
@@ -323,6 +369,45 @@ public sealed class ArtifactConfigurationFileWriterTests
         Assert.False(replaced);
         var root = JsonNode.Parse(Assert.Single(result).FileContent)!.AsObject();
         Assert.Equal(LiveConnectionString, root["ConnectionStrings"]!["OmpDb"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData("""{ "Portal": { "Title": "No push setting" } }""", true)]
+    [InlineData("""{ "PushEvents": { "Producers": { "UseOutboxForNotificationStateChanges": false } } }""", false)]
+    [InlineData("""{ "pushEvents": { "producers": { "useOutboxForNotificationStateChanges": false } } }""", false)]
+    [InlineData("""{ "PushEvents:Producers:UseOutboxForNotificationStateChanges": false }""", false)]
+    [InlineData("""{ "PushEvents": { "Producers:UseOutboxForNotificationStateChanges": false } }""", false)]
+    [InlineData("""{ "PushEvents:Dispatcher:Enabled": false }""", true)]
+    public void WebAppArtifactConfiguration_UsesTheOutboxForNotificationsUnlessTheArtifactSaysOtherwise(
+        string content,
+        bool expected)
+    {
+        var result = ArtifactConfigurationFileWriter.WithBuiltInWebAppConfiguration(
+            [CreateOverlay(content)],
+            CreateWebDeployment(),
+            LiveConnectionString,
+            new HostAgentSettings());
+
+        // Loaded as the web app loads it: the provider rejects a file that supplies one key twice.
+        var configuration = new ConfigurationBuilder()
+            .AddJsonStream(new MemoryStream(Encoding.UTF8.GetBytes(Assert.Single(result).FileContent)))
+            .Build();
+        Assert.Equal(
+            expected,
+            bool.Parse(configuration["PushEvents:Producers:UseOutboxForNotificationStateChanges"]!));
+    }
+
+    [Fact]
+    public void WebAppWithoutArtifactConfiguration_UsesTheOutboxForNotifications()
+    {
+        var result = ArtifactConfigurationFileWriter.WithBuiltInWebAppConfiguration(
+            [],
+            CreateWebDeployment(),
+            LiveConnectionString,
+            new HostAgentSettings());
+
+        var root = JsonNode.Parse(Assert.Single(result).FileContent)!.AsObject();
+        Assert.True(root["PushEvents"]!["Producers"]!["UseOutboxForNotificationStateChanges"]!.GetValue<bool>());
     }
 
     [Fact]

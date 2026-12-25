@@ -262,13 +262,15 @@ function Protect-ConnectionString {
 
     try {
         $builder = New-Object System.Data.Common.DbConnectionStringBuilder
-        $builder.ConnectionString = $ConnectionString
+        # PowerShell treats the builder as a dictionary, so .ConnectionString
+        # would address an entry with that name; call the property accessors.
+        $builder.set_ConnectionString($ConnectionString)
         foreach ($key in @('Password', 'Pwd', 'User ID', 'UID')) {
             if ($builder.ContainsKey($key)) {
                 $builder[$key] = '***'
             }
         }
-        return $builder.ConnectionString
+        return $builder.get_ConnectionString()
     }
     catch {
         return ($ConnectionString -replace '(?i)(password|pwd|user id|uid)\s*=\s*[^;]*', '$1=***')
@@ -751,7 +753,10 @@ SELECT
     CASE WHEN OBJECT_ID(N'omp.MaterializeInstanceTemplate', N'P') IS NULL THEN CAST(0 AS bit) ELSE CAST(1 AS bit) END AS ObjectExists,
     CASE WHEN OBJECT_ID(N'omp.MaterializeInstanceTemplate', N'P') IS NULL THEN NULL ELSE HAS_PERMS_BY_NAME(N'omp.MaterializeInstanceTemplate', 'OBJECT', 'EXECUTE') END AS CanExecute;
 '@
-        Add-Check 'SQL' 'HostAgent procedure permissions' ($(if ($procedureRows[0].ObjectExists -and $procedureRows[0].CanExecute -eq 1) { 'OK' } else { 'Warn' })) 'Materialization procedure permission.' $procedureRows
+        # A single row arrives unrolled as the row dictionary itself, whose [0]
+        # is its first column value; the array wrapper makes [0] the row.
+        $procedureRow = @($procedureRows)[0]
+        Add-Check 'SQL' 'HostAgent procedure permissions' ($(if ($procedureRow.ObjectExists -and $procedureRow.CanExecute -eq 1) { 'OK' } else { 'Warn' })) 'Materialization procedure permission.' $procedureRows
     }
     catch {
         Add-Check 'SQL' 'HostAgent procedure permissions' 'Fail' $_.Exception.Message

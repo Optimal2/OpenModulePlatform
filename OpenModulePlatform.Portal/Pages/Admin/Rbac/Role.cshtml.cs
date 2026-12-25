@@ -209,7 +209,16 @@ public sealed class RoleModel : Pages.Admin.OmpPortalPageModel
             return RedirectToSecurityRoles();
         }
 
-        await _repo.RemovePermissionFromRoleAsync(Input.RoleId, permissionId, ct);
+        try
+        {
+            await _repo.RemovePermissionFromRoleAsync(Input.RoleId, permissionId, ct);
+        }
+        catch (InvalidOperationException)
+        {
+            StatusMessage = T("This permission cannot be removed from the built-in role.");
+            return RedirectToSecurityRole(Input.RoleId);
+        }
+
         await WriteRoleEventAsync("role.permission_removed", $"Removed permission #{permissionId} from role #{Input.RoleId}",
             data: new Dictionary<string, object?> { ["permissionId"] = permissionId },
             args: new Dictionary<string, object?> { ["permissionId"] = permissionId }, ct);
@@ -246,14 +255,24 @@ public sealed class RoleModel : Pages.Admin.OmpPortalPageModel
             return Page();
         }
 
-        var result = await AddPrincipalCandidatesAsync(candidates, ct);
-        if (result.Added > 0)
+        var result = new PrincipalBatchResult();
+        try
         {
-            // The principal list is audit detail (data); the template only needs the count and the type.
-            await WriteRoleEventAsync("role.principals_added", $"Added {result.Added} principal(s) of type '{principalType}' to role #{Input.RoleId}",
-                data: new Dictionary<string, object?> { ["principalType"] = principalType, ["added"] = result.Added, ["candidates"] = candidates.Count, ["principals"] = result.AddedPrincipals.ToArray() },
-                args: new Dictionary<string, object?> { ["added"] = result.Added, ["principalType"] = principalType }, ct);
+            await AddPrincipalCandidatesAsync(candidates, result, ct);
         }
+        finally
+        {
+            // Each principal is committed on its own, so the ones already stored are logged
+            // even when a later one fails or the request is cancelled.
+            if (result.Added > 0)
+            {
+                // The principal list is audit detail (data); the template only needs the count and the type.
+                await WriteRoleEventAsync("role.principals_added", $"Added {result.Added} principal(s) of type '{principalType}' to role #{Input.RoleId}",
+                    data: new Dictionary<string, object?> { ["principalType"] = principalType, ["added"] = result.Added, ["candidates"] = candidates.Count, ["principals"] = result.AddedPrincipals.ToArray() },
+                    args: new Dictionary<string, object?> { ["added"] = result.Added, ["principalType"] = principalType }, CancellationToken.None);
+            }
+        }
+
         StatusMessage = BuildPrincipalBatchStatusMessage(result);
         return RedirectToSecurityRole(Input.RoleId);
     }
@@ -560,11 +579,11 @@ public sealed class RoleModel : Pages.Admin.OmpPortalPageModel
         return candidates;
     }
 
-    private async Task<PrincipalBatchResult> AddPrincipalCandidatesAsync(
+    private async Task AddPrincipalCandidatesAsync(
         IReadOnlyList<PrincipalCandidate> candidates,
+        PrincipalBatchResult result,
         CancellationToken ct)
     {
-        var result = new PrincipalBatchResult();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var candidate in candidates)
@@ -637,8 +656,6 @@ public sealed class RoleModel : Pages.Admin.OmpPortalPageModel
                 result.Fail(candidate.Principal, T(ToFriendlySqlMessage(ex, "The principal could not be added.")));
             }
         }
-
-        return result;
     }
 
     private string BuildPrincipalBatchStatusMessage(PrincipalBatchResult result)
@@ -721,9 +738,10 @@ public sealed class RoleModel : Pages.Admin.OmpPortalPageModel
                     return sid.Value;
                 }
             }
-            catch (Exception ex) when (
-                ex is IdentityNotMappedException or UnauthorizedAccessException or ArgumentException)
+            catch (SystemException)
             {
+                // Translate reports an unknown name as IdentityNotMappedException and a failed
+                // lookup as Win32Exception; both are SystemExceptions.
                 // Keep the entered value. Domain groups can still match by translated
                 // DOMAIN\Group names in the Windows login token when SID lookup is not
                 // available from this host.

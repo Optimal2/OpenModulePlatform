@@ -33,6 +33,9 @@ public static class OmpPerformanceTelemetryMiddleware
     public const string MetricTopBarDuration = "topbar.duration.ms";
     public const string MetricTopBarDbCalls = "topbar.db.calls";
 
+    /// <summary>Scope shared by every request that no route matched.</summary>
+    public const string UnmatchedScope = "(unmatched)";
+
     /// <summary>
     /// The application key this process reports under, published by the call that installs
     /// the middleware.
@@ -223,8 +226,9 @@ public static class OmpPerformanceTelemetryMiddleware
     /// Never the raw path. A raw path carries record ids, user ids and search terms, which
     /// would put identifying data into an operational table and give the metric key space
     /// no ceiling at all -- one key per document id. The Razor Pages route is already a
-    /// template ("/Admin/Artifacts"), so it is used when available; otherwise the first
-    /// path segment is enough to tell "the portal is slow" from "one module is slow".
+    /// template ("/Admin/Artifacts"), so it is used when available. Requests without a route
+    /// (static files, unknown paths) share one label: any part of the path is chosen by the
+    /// client and has no bound.
     /// </remarks>
     private static string ResolveScope(HttpContext context)
     {
@@ -238,12 +242,6 @@ public static class OmpPerformanceTelemetryMiddleware
         }
 
         var path = context.Request.Path.Value;
-        if (string.IsNullOrWhiteSpace(path) || path == "/")
-        {
-            return "/";
-        }
-
-        var firstSegmentEnd = path.IndexOf('/', 1);
-        return firstSegmentEnd < 0 ? path : path[..firstSegmentEnd];
+        return string.IsNullOrWhiteSpace(path) || path == "/" ? "/" : UnmatchedScope;
     }
 }

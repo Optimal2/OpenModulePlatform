@@ -138,9 +138,11 @@ internal static class ConfigurationContinuityGate
     /// Returns a human-readable violation message naming every lost top-level
     /// section (and every lost second-level key below an object section, e.g.
     /// "OmpAuth:Oidc") that the artifact did not declare retired, or null when the
-    /// deployment may proceed. An invalid retirement declaration fails even on first
-    /// deploy. With a valid or absent declaration, an absent previous file and an
-    /// invalid new appsettings file (reported by other validation) both yield null.
+    /// deployment may proceed. Keys compare as .NET configuration reads them: letter case
+    /// is ignored, and a flat "Section:Key" name equals the nested form.
+    /// An invalid retirement declaration fails even on first deploy. With a valid or absent
+    /// declaration, an absent previous file and an invalid new appsettings file (reported
+    /// by other validation) both yield null.
     /// An unreadable or non-object previous file fails closed.
     /// </summary>
     public static string? EvaluateViolation(
@@ -212,29 +214,27 @@ internal static class ConfigurationContinuityGate
                     return null;
                 }
 
+                var nextKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var nextSections = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                CollectKeyPaths(next.RootElement, string.Empty, nextKeys, nextSections);
+
                 var missing = new List<string>();
                 foreach (var section in previous.RootElement.EnumerateObject()
                              .Where(section => !HostOwnedTopLevelKeys.Contains(section.Name)
-                                 && retired?.Sections.Contains(section.Name) != true))
+                                 && !IsRetired(retired, section.Name)))
                 {
-                    if (!next.RootElement.TryGetProperty(section.Name, out var nextSection))
+                    if (!nextKeys.Contains(section.Name))
                     {
                         missing.Add(section.Name);
                         continue;
                     }
 
                     if (section.Value.ValueKind == JsonValueKind.Object
-                        && nextSection.ValueKind == JsonValueKind.Object)
+                        && nextSections.Contains(section.Name))
                     {
-                        foreach (var child in section.Value.EnumerateObject()
-                                     .Where(child => !nextSection.TryGetProperty(child.Name, out _)))
-                        {
-                            var path = section.Name + ":" + child.Name;
-                            if (retired?.ChildPaths.Contains(path) != true)
-                            {
-                                missing.Add(path);
-                            }
-                        }
+                        missing.AddRange(section.Value.EnumerateObject()
+                            .Select(child => section.Name + ":" + child.Name)
+                            .Where(path => !nextKeys.Contains(path) && !IsRetired(retired, path)));
                     }
                 }
 
@@ -257,6 +257,51 @@ internal static class ConfigurationContinuityGate
                     " on this host and retry the deployment";
             }
         }
+    }
+
+    /// <summary>
+    /// Collects every key path below <paramref name="element"/> the way .NET configuration
+    /// names it: a ':' inside a property name separates segments, so the flat
+    /// "ConnectionStrings:OmpDb" and the nested form give the same paths.
+    /// <paramref name="sections"/> receives the paths that have keys of their own.
+    /// </summary>
+    private static void CollectKeyPaths(
+        JsonElement element,
+        string prefix,
+        HashSet<string> keys,
+        HashSet<string> sections)
+    {
+        foreach (var property in element.EnumerateObject())
+        {
+            var path = prefix.Length == 0 ? property.Name : prefix + ":" + property.Name;
+            for (var i = path.IndexOf(':', prefix.Length == 0 ? 0 : prefix.Length + 1);
+                 i >= 0;
+                 i = path.IndexOf(':', i + 1))
+            {
+                keys.Add(path[..i]);
+                sections.Add(path[..i]);
+            }
+
+            keys.Add(path);
+            if (property.Value.ValueKind == JsonValueKind.Object)
+            {
+                sections.Add(path);
+                CollectKeyPaths(property.Value, path, keys, sections);
+            }
+        }
+    }
+
+    // A retired path covers its section or second-level key, including everything below it.
+    private static bool IsRetired((HashSet<string> Sections, HashSet<string> ChildPaths)? retired, string path)
+    {
+        if (retired is not { } declared)
+        {
+            return false;
+        }
+
+        var segments = path.Split(':');
+        return declared.Sections.Contains(segments[0])
+            || (segments.Length > 1 && declared.ChildPaths.Contains(segments[0] + ":" + segments[1]));
     }
 
     private static (HashSet<string> Sections, HashSet<string> ChildPaths)? ReadRetiredKeys(string content)

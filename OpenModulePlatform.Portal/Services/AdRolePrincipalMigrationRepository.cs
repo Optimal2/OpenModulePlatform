@@ -210,7 +210,8 @@ WHERE NOT EXISTS
                 }
             }
 
-            await tx.CommitAsync(ct);
+            // A cancelled commit has an unknown outcome, and the caller logs what was committed.
+            await tx.CommitAsync(CancellationToken.None);
             return new AdRolePrincipalMigrationReport(created, skipped, alreadyPresentCount);
         }
         catch

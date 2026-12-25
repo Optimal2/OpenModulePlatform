@@ -195,9 +195,10 @@ public sealed class ContextGuardService(
             : "<invalid>";
     }
 
+    // Profile keys are case-insensitive everywhere else, so their casing must not affect the hash.
     private static string HashCorrelation(string profileKey, string correlationValue)
         => Convert.ToHexString(SHA256.HashData(
-            Encoding.UTF8.GetBytes(profileKey + "\n" + correlationValue)));
+            Encoding.UTF8.GetBytes(profileKey.ToUpperInvariant() + "\n" + correlationValue)));
 }
 
 public sealed record RedeemedContext(GuardContext Context, IReadOnlyList<ContextGuardField> Fields);

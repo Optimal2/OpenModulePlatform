@@ -126,16 +126,16 @@ This document records a read-only audit performed on 2026-07-16. The per-reposit
 | Fabrikam | ADO.NET raw (`Microsoft.Data.SqlClient`) | `FabrikamConnectionFactory`; OMP + external source DBs | Inline C# + module `.sql` files | `FabrikamRepository`; processor queries source DBs directly | Mostly implicit; explicit `SqlTransaction` in 3 methods | Module-definition SQL; `omp_fabrikam` schema; no FKs into `omp.*` |
 | Northwind | ADO.NET raw (`Microsoft.Data.SqlClient`) | `NorthwindConnectionFactory` singleton; per-request open/dispose | Inline C# + module `.sql` files | Dedicated `NorthwindRepository` | Mostly implicit; one explicit `SqlTransaction` | Module-definition SQL; `omp_northwind` schema; depends on `omp.users` / `omp.notifications` |
 | AdventureWorks | ADO.NET raw (`Microsoft.Data.SqlClient`) | Shared OMP `SqlConnectionFactory`; optional legacy DB | Inline C# + module `.sql` files + legacy migrations | Services act as repositories (`*Service`) | Explicit `SqlTransaction` in write paths | Module-definition SQL; `omp_adventureworks` schema; dual legacy/OMP mode |
-| Tailwind | **Dapper** over `Microsoft.Data.SqlClient` | `SqlConnectionFactory` scoped; database catalog maps keys to connection strings | Inline SQL; table names interpolated from validated config | `Dapper*Repository` + `{Entity}Service` | **None** | External-schema module; no OMP-owned tables |
+| Tailwind | **Dapper** over `Microsoft.Data.SqlClient` | `SqlConnectionFactory` scoped; database catalog maps keys to connection strings | Inline SQL; table names interpolated from validated config | `Dapper*Repository` + `{Entity}Service` | Explicit `BeginTransaction` in repository write methods | External-schema module; no OMP-owned tables |
 | Globex | ADO.NET raw (`Microsoft.Data.SqlClient`) | Two singleton factories (OMP + legacy source DBs) | Inline C# + module `.sql` files | Dedicated `*Repository` classes; web facade + one direct access helper | Explicit `SqlTransaction` | Module-definition SQL; `omp_globex` schema + core table seeds/joins |
 | ODVGateway | **None** | **None** | **None** | In-memory / file-system services | **None** | Declares schema but `sqlScripts: []` |
 
 ### Divergences
 
-1. **ORM inconsistency.** Seven repos use raw ADO.NET; `Tailwind` uses **Dapper**. This forces the ecosystem to maintain two query authoring styles and two parameter-passing conventions.
+1. **ORM inconsistency.** Six repos use raw ADO.NET; `Tailwind` uses **Dapper**; `ODVGateway` has no database access. This forces the ecosystem to maintain two query authoring styles and two parameter-passing conventions.
 2. **Connection-factory shape.** Most factories expose `SqlConnection Create()`. `Northwind` adds `OpenOmpConnectionAsync`. `Fabrikam` adds source-DB support. `Globex` has two separate factories. `Tailwind` uses a catalog/key indirection. The DI lifetime varies (singleton vs scoped).
 3. **Repository layer gaps.** `Contoso` concentrates almost all data access in a single 4 000-line repository and has one Razor Page that executes SQL directly (`Index.cshtml.cs:128-135`). `AdventureWorks` uses `*Service` classes as repositories, blurring the data/business boundary. `Globex` has one web-layer class that queries `omp.user_auth` directly.
-4. **Transaction handling inconsistency.** `Tailwind` has **no transactions** at all. `Contoso`, `Fabrikam`, and `Northwind` rely mostly on implicit/auto-commit transactions, with only a few explicit `SqlTransaction` paths. Some `Contoso` SQL batches contain server-side `BEGIN TRANSACTION` without a client-side transaction. This makes cross-operation consistency hard to reason about.
+4. **Transaction handling inconsistency.** `Tailwind` opens explicit transactions in its Dapper repository write methods. `Contoso`, `Fabrikam`, and `Northwind` rely mostly on implicit/auto-commit transactions, with only a few explicit `SqlTransaction` paths. Some `Contoso` SQL batches contain server-side `BEGIN TRANSACTION` without a client-side transaction. This makes cross-operation consistency hard to reason about.
 5. **Parameterization style.** Most repos use `cmd.Parameters.AddWithValue(...)`, which can cause plan-cache pollution and implicit type/size issues. `Northwind` and parts of `OpenModulePlatform`/`Globex` use explicit `SqlParameter` with `SqlDbType`, which is safer.
 6. **Module-schema ownership.** `Fabrikam` and `Tailwind` do not declare FKs from module tables into `omp.*`. `AdventureWorks` supports a legacy mode that bypasses the module-definition SQL entirely. `ODVGateway` declares a schema name but owns no database objects.
 7. **Stored procedures.** Among the consumer repositories only `Contoso` has a runtime-called stored procedure; the rest use inline SQL. OpenModulePlatform core setup defines five procedures with real bodies (see section 1): `omp.MaterializeInstanceTemplate` and `omp.RequestHostDeployment` carry business logic, the other three serve telemetry retention.
@@ -150,7 +150,7 @@ For all new code and refactors, use:
 
 ### Why this standard
 
-- **Consistency with the platform.** OpenModulePlatform itself, plus six of the eight audited repos, already use raw ADO.NET with a connection factory. Aligning on this removes the need for a second mental model.
+- **Consistency with the platform.** OpenModulePlatform itself, plus five of the other seven audited repos, already use raw ADO.NET with a connection factory. Aligning on this removes the need for a second mental model.
 - **Predictable performance and security.** Raw ADO.NET gives full control over command text, parameter types, execution plans, and transaction boundaries. It avoids Dapper's automatic query generation and EF Core's change-tracking overhead.
 - **Simple dependency graph.** No extra NuGet packages beyond `Microsoft.Data.SqlClient`, which is already centrally versioned.
 - **Fits the module-definition model.** Module-owned tables are created by versioned `.sql` scripts at OMP import time. Runtime code only queries those tables and the shared `omp.*` core tables.
@@ -181,9 +181,9 @@ For all new code and refactors, use:
 ## 4. Migration notes per diverging repo
 
 ### Tailwind
-- **Current state:** Dapper-based repositories, no transactions, external-schema module with no OMP-owned tables.
-- **Migration:** Replace Dapper calls with raw ADO.NET `SqlCommand`; introduce a singleton `SqlConnectionFactory`; add explicit `SqlTransaction` around multi-step service operations; keep the external database catalog abstraction if needed, but route all access through repositories.
-- **Priority:** High — Dapper and missing transactions are the two largest divergences.
+- **Current state:** Dapper-based repositories with explicit `BeginTransaction` in their write methods, external-schema module with no OMP-owned tables.
+- **Migration:** Replace Dapper calls with raw ADO.NET `SqlCommand`; introduce a singleton `SqlConnectionFactory`; keep the explicit transactions; keep the external database catalog abstraction if needed, but route all access through repositories.
+- **Priority:** Medium — Dapper is the largest remaining divergence.
 
 ### Contoso
 - **Current state:** One oversized repository (~4 000 lines), one page with inline SQL, mixed implicit/explicit/T-SQL transactions, one runtime stored procedure.

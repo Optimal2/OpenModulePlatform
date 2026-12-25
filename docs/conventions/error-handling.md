@@ -328,65 +328,65 @@ This document summarizes how each repository handled errors at the audit date, h
 ### Tailwind (.NET)
 
 #### Custom exception types
-- `UnknownPrinterDatabaseException` (custom domain exception) — `src/PrintConnect.Web/Infrastructure/Configuration/UnknownPrinterDatabaseException.cs:3`; inherits `InvalidOperationException` and exposes `DatabaseKey`. Thrown at `src/PrintConnect.Web/Infrastructure/Configuration/PrinterDatabaseCatalog.cs:30`.
+- `UnknownPrinterDatabaseException` (custom domain exception) — `src/Tailwind.Web/Infrastructure/Configuration/UnknownPrinterDatabaseException.cs:3`; inherits `InvalidOperationException` and exposes `DatabaseKey`. Thrown at `src/Tailwind.Web/Infrastructure/Configuration/PrinterDatabaseCatalog.cs:30`.
 - `InvalidOperationException` used for configuration/validation failures:
-  - `src/PrintConnect.Web/Infrastructure/Configuration/PrinterDatabaseCatalog.cs:37` (no databases configured), `:46` (duplicate key), `:53` (invalid key), `:58` (missing DisplayName), `:63` (missing ConnectionStringName).
-  - `src/PrintConnect.Web/Infrastructure/Data/SqlIdentifier.cs:11` (empty identifier), `:18` (invalid multipart identifier), `:24` (invalid characters).
-  - `src/PrintConnect.Web/Infrastructure/Data/SqlConnectionFactory.cs:18` (missing connection string).
-  - `src/PrintConnect.Web/Infrastructure/Zebra/JsonZebraConfigStore.cs:152` (Zebra disabled), `:157` (missing file path), `:387` (missing directory), `:393` (missing file name).
+  - `src/Tailwind.Web/Infrastructure/Configuration/PrinterDatabaseCatalog.cs:37` (no databases configured), `:46` (duplicate key), `:53` (invalid key), `:58` (missing DisplayName), `:63` (missing ConnectionStringName).
+  - `src/Tailwind.Web/Infrastructure/Data/SqlIdentifier.cs:11` (empty identifier), `:18` (invalid multipart identifier), `:24` (invalid characters).
+  - `src/Tailwind.Web/Infrastructure/Data/SqlConnectionFactory.cs:18` (missing connection string).
+  - `src/Tailwind.Web/Infrastructure/Zebra/JsonZebraConfigStore.cs:152` (Zebra disabled), `:157` (missing file path), `:387` (missing directory), `:393` (missing file name).
 - `FileNotFoundException` / `IOException` used for Zebra JSON file problems — `JsonZebraConfigStore.cs:55`, `:122`, `:134`, `:337`, `:344`, `:350`.
 
 #### Try/catch patterns
 - Broad `catch (Exception ex)` used for cross-cutting concerns and consistently rethrows or translates:
-  - `src/PrintConnect.Web/Program.cs:121` — request diagnostics, logs then `throw;`.
-  - `src/PrintConnect.Web/Program.cs:181` — startup catch, writes to bootstrap log then `throw;`.
-  - `src/PrintConnect.Web/Program.cs:209` — API pipeline; converts to JSON response.
-  - `src/PrintConnect.Web/Application/Zebra/ZebraConfigService.cs:76`, `:104`, `:123`, `:187`, `:248`, `:275`, `:302`, `:335`, `:473` — each catches `Exception` only when `IsExpectedException` returns true, then maps to `ServiceResult` failure.
+  - `src/Tailwind.Web/Program.cs:121` — request diagnostics, logs then `throw;`.
+  - `src/Tailwind.Web/Program.cs:181` — startup catch, writes to bootstrap log then `throw;`.
+  - `src/Tailwind.Web/Program.cs:209` — API pipeline; converts to JSON response.
+  - `src/Tailwind.Web/Application/Zebra/ZebraConfigService.cs:76`, `:104`, `:123`, `:187`, `:248`, `:275`, `:302`, `:335`, `:473` — each catches `Exception` only when `IsExpectedException` returns true, then maps to `ServiceResult` failure.
 - Specific catches for known I/O races in `JsonZebraConfigStore`:
-  - `src/PrintConnect.Web/Infrastructure/Zebra/JsonZebraConfigStore.cs:128` — `catch (IOException ex) when (!tempFileCreated)`.
+  - `src/Tailwind.Web/Infrastructure/Zebra/JsonZebraConfigStore.cs:128` — `catch (IOException ex) when (!tempFileCreated)`.
   - `:259` — `catch (FileNotFoundException)`, `:264` — `catch (DirectoryNotFoundException)`, `:335` — `catch (FileNotFoundException ex)`.
 - Specific SQL handling:
-  - `src/PrintConnect.Web/Application/Printers/PrinterService.cs:46`, `:76` — `catch (SqlException ex) when (IsUserCorrectableSqlError(ex))`.
+  - `src/Tailwind.Web/Application/Printers/PrinterService.cs:46`, `:76` — `catch (SqlException ex) when (IsUserCorrectableSqlError(ex))`.
 - No `throw ex;` usage found; all rethrows use `throw;`.
 
 #### Global error handling
-- Custom request diagnostics middleware — `src/PrintConnect.Web/Program.cs:97`.
-- Custom `/api/*` exception wrapper middleware — `src/PrintConnect.Web/Program.cs:166`.
+- Custom request diagnostics middleware — `src/Tailwind.Web/Program.cs:97`.
+- Custom `/api/*` exception wrapper middleware — `src/Tailwind.Web/Program.cs:166`.
   - Disables status-code pages for API requests (`Program.cs:189`).
   - Rethrows client-canceled requests (`Program.cs:205`), otherwise returns JSON errors (`Program.cs:220`).
-- Process-level handlers installed before startup — `src/PrintConnect.Web/Diagnostics/BootstrapDiagnostics.cs:10`:
+- Process-level handlers installed before startup — `src/Tailwind.Web/Diagnostics/BootstrapDiagnostics.cs:10`:
   - `AppDomain.CurrentDomain.UnhandledException` (`:12`).
   - `TaskScheduler.UnobservedTaskException` (`:17`).
   - `AppDomain.CurrentDomain.ProcessExit` (`:22`).
 - Error page:
-  - `src/PrintConnect.Web/Pages/Error.cshtml:1` delegates to shared OMP `OmpError` component via `OmpErrorPageModelBase`.
-  - `src/PrintConnect.Web/Pages/Status.cshtml:1` uses `OmpStatusPageModelBase`.
+  - `src/Tailwind.Web/Pages/Error.cshtml:1` delegates to shared OMP `OmpError` component via `OmpErrorPageModelBase`.
+  - `src/Tailwind.Web/Pages/Status.cshtml:1` uses `OmpStatusPageModelBase`.
 - No repo-owned calls to `UseExceptionHandler`, `UseDeveloperExceptionPage`, or `UseStatusCodePages`; OMP shared middleware likely supplies generic web error handling.
 
 #### Log vs user-facing
-- Request failures logged at `LogError` — `src/PrintConnect.Web/Program.cs:124`.
-- Unexpected API failures logged at `LogError` — `src/PrintConnect.Web/Program.cs:215`.
-- Warning for non-fatal config ambiguity — `src/PrintConnect.Web/Infrastructure/Zebra/JsonZebraConfigStore.cs:215`.
+- Request failures logged at `LogError` — `src/Tailwind.Web/Program.cs:124`.
+- Unexpected API failures logged at `LogError` — `src/Tailwind.Web/Program.cs:215`.
+- Warning for non-fatal config ambiguity — `src/Tailwind.Web/Infrastructure/Zebra/JsonZebraConfigStore.cs:215`.
 - User-facing errors:
-  - `ModelState.AddModelError(string.Empty, error)` in Razor Page handlers — `src/PrintConnect.Web/Pages/Printers/Edit.cshtml.cs:90`, `src/PrintConnect.Web/Pages/PrinterConnections/Create.cshtml.cs:127`, `src/PrintConnect.Web/Pages/Zebra/Create.cshtml.cs:105`.
+  - `ModelState.AddModelError(string.Empty, error)` in Razor Page handlers — `src/Tailwind.Web/Pages/Printers/Edit.cshtml.cs:90`, `src/Tailwind.Web/Pages/PrinterConnections/Create.cshtml.cs:127`, `src/Tailwind.Web/Pages/Zebra/Create.cshtml.cs:105`.
   - API JSON error bodies with localized messages — `Program.cs:220` (500), `Program.cs:200`/`258`/`271` (404/405).
-  - Localized resource strings for all business/database/Zebra errors in `src/PrintConnect.Web/Resources/Localization.PrintConnectResource.resx` (`:95-136`).
+  - Localized resource strings for all business/database/Zebra errors in `src/Tailwind.Web/Resources/Localization.TailwindResource.resx` (`:95-136`).
 
 #### Result/Either pattern
-- Home-grown `ServiceResult` / `ServiceResult<T>` records — `src/PrintConnect.Web/Application/Common/ServiceResult.cs:3` and `:12`.
+- Home-grown `ServiceResult` / `ServiceResult<T>` records — `src/Tailwind.Web/Application/Common/ServiceResult.cs:3` and `:12`.
 - Used throughout application services:
-  - `src/PrintConnect.Web/Application/Printers/PrinterService.cs:30`, `:52`, `:82`.
-  - `src/PrintConnect.Web/Application/PrinterConnections/PrinterConnectionService.cs:28`, `:43`, `:60`.
-  - `src/PrintConnect.Web/Application/Zebra/ZebraConfigService.cs` (all public methods return `ServiceResult`/`ServiceResult<T>`).
+  - `src/Tailwind.Web/Application/Printers/PrinterService.cs:30`, `:52`, `:82`.
+  - `src/Tailwind.Web/Application/PrinterConnections/PrinterConnectionService.cs:28`, `:43`, `:60`.
+  - `src/Tailwind.Web/Application/Zebra/ZebraConfigService.cs` (all public methods return `ServiceResult`/`ServiceResult<T>`).
 - Errors are plain localized strings; no error-code enum, `OneOf`, or discriminated union.
 
 #### Swallowed exceptions
 - Best-effort diagnostics suppress all failures intentionally:
-  - `src/PrintConnect.Web/Diagnostics/BootstrapDiagnostics.cs:41`, `:61`, `:77` — empty catch bodies; filter `ShouldSuppressBestEffortDiagnosticsFailure` returns `true` for any exception.
+  - `src/Tailwind.Web/Diagnostics/BootstrapDiagnostics.cs:41`, `:61`, `:77` — empty catch bodies; filter `ShouldSuppressBestEffortDiagnosticsFailure` returns `true` for any exception.
 - Temporary-file cleanup suppression:
-  - `src/PrintConnect.Web/Infrastructure/Zebra/JsonZebraConfigStore.cs:234` — `catch (Exception ex) when (ShouldSuppressTempCleanupFailure(ex))` with empty body.
+  - `src/Tailwind.Web/Infrastructure/Zebra/JsonZebraConfigStore.cs:234` — `catch (Exception ex) when (ShouldSuppressTempCleanupFailure(ex))` with empty body.
 - Backup-race continuation:
-  - `src/PrintConnect.Web/Infrastructure/Zebra/JsonZebraConfigStore.cs:259` — `catch (FileNotFoundException)` and `:264` — `catch (DirectoryNotFoundException)` continue without backup.
+  - `src/Tailwind.Web/Infrastructure/Zebra/JsonZebraConfigStore.cs:259` — `catch (FileNotFoundException)` and `:264` — `catch (DirectoryNotFoundException)` continue without backup.
 
 ---
 
@@ -613,12 +613,12 @@ This document summarizes how each repository handled errors at the audit date, h
 |---|---|---|---|---|---|---|
 | **OpenModulePlatform** | Sparse domain exceptions (`HtmlContentFileException`, `ServerReportException`); heavy BCL use | Specific typed catches + filtered `catch (Exception) when (...)`; `throw;` only | Shared `UseOmpWebDefaults` pipeline (`UseExceptionHandler`, `UseStatusCodePages`, `/error`, `/status`). `OpenModulePlatform.Auth` omits it | `LogError` in catches; Razor `ModelState` + localized messages; minimal-API `Results.BadRequest` | Hand-rolled result records (`UniversalPackageImportResult`, `AppDeploymentResult`) + status enums | Several log-and-continue loops in worker/scheduler code |
 | **Contoso** | None; BCL only (`InvalidOperationException`, `IOException`, `JsonException`) | Mostly specific; filtered broad catches in worker/channel; `throw;` only | Delegated to `UseOmpWebDefaults`; no explicit middleware | `LogError`/`LogWarning`; Razor `FeedbackError`/`FeedbackMessage` via `[TempData]` | `ChannelConfigValidationResult` (IsValid/Errors); RPC response DTOs | Many best-effort empty/comment catches in lock-file and batch-cleanup paths |
-| **Fabrikam** | None; BCL only | Specific first, filtered broad second; `throw;` only | Delegated to `UseOmpWebDefaults`; service host has no startup guard | Worker persists errors to DB; web UI shows localized status messages; `Forbid()`/`NotFound()` | `ValidateOptionsResult`; tuple soft-cap flags | Worker loops swallow DB/timeout/invalid-operation and continue; service startup seeding unguarded |
-| **Northwind** | None; BCL only | Specific + filtered broad; `throw;` only | Delegated to `UseOmpWebDefaults`; service host has no global handler | `LogError`/`LogWarning`; `TempData["StatusMessage"]`, static `Error.cshtml`, `Forbid()` | Domain status enums (`FolderCheckStatus`, `ScanRunStatus`) + result records | `FolderScanner` silently skips `UnauthorizedAccessException`/`IOException` subdirectories; notification/push failures logged and continued |
+| **Fabrikam** | None; BCL only | Specific first, filtered broad second; `throw;` only | Delegated to `UseOmpWebDefaults`; service host has no startup guard | Worker persists errors to DB; web UI shows localized status messages; `Forbid()`/`NotFound()` | `ValidateOptionsResult`; tuple soft-cap flags | Worker loops swallow DB/timeout/invalid-operation and continue |
+| **Northwind** | None; BCL only | Specific + filtered broad; `throw;` only | Delegated to `UseOmpWebDefaults`; service host has no global handler | `LogError`/`LogWarning`; `TempData["StatusMessage"]`, static `Error.cshtml`, `Forbid()` | Domain status enums (`FolderCheckStatus`, `ScanRunStatus`) + result records | Notification/push failures logged and continued; `FolderScanner` reports inaccessible directories as an error status on the target |
 | **AdventureWorks** | None; BCL only | Exception-filter helpers (`Is...Failure`); bare `catch` for rollback; `throw;` only | Delegated to `UseOmpWebDefaults` | Services log + rethrow; pages catch and use `ModelState.AddModelError` / `ShowNotice`; generic 500 JSON | None | Missing-table / corrupt-user-settings caught and returned as `null`; path normalization returns `NotFound` |
 | **Tailwind** | One domain exception (`UnknownPrinterDatabaseException`) | Broad but filtered catches in Zebra/API pipeline; specific SQL/IO catches; `throw;` only | Custom API exception wrapper middleware + bootstrap diagnostics + OMP shared error pages | `LogError` for request/API failures; `ModelState.AddModelError`; localized API JSON | Home-grown `ServiceResult` / `ServiceResult<T>` | Bootstrap diagnostics suppress all failures; temp-cleanup and backup-race catches suppressed |
 | **Globex** | One domain exception (`RegistrationWriteException`) | Specific + filtered broad; `throw;` only | Delegated to `UseOmpWebDefaults`; backend service has no global handler | Backend `LogError`; web data service returns typed responses; `StatusMessage`/`ModelState` | `WriteOperationResponse`, `WorkOrderQueueResult` + enum | `GlobexDataService` swallows non-cancellation exceptions and returns defaults; backend retry loop swallows and continues indefinitely |
-| **ODVGateway** | One custom exception (`SourcePackPayloadTooLargeException`); `InvalidDataException` for prep/sessiondata | All specific; no `catch (Exception)`; exceptions wrapped or converted to results | **None** — no `UseExceptionHandler`, `UseStatusCodePages`, or exception filters | `LogError`/`LogWarning`; endpoint-local `Results.BadRequest`/`NotFound`/`Json` + HTML status pages | Lightweight result records (`GatewaySessionStoreResult`, `HandoffGuardResult`, `SourcePackPayload`) | `DirectSourceFileResolver` swallows `UnauthorizedAccessException`/IO during probing; `GatewaySessionStore` defensive parsing catches |
+| **ODVGateway** | One custom exception (`SourcePackPayloadTooLargeException`); `InvalidDataException` for prep/sessiondata | All specific; no `catch (Exception)`; exceptions wrapped or converted to results | Own `UseExceptionHandler` (plain-text 500 with correlation ID and security headers) and `UseStatusCodePages` in `Program.cs` | `LogError`/`LogWarning`; endpoint-local `Results.BadRequest`/`NotFound`/`Json` + HTML status pages | Lightweight result records (`GatewaySessionStoreResult`, `HandoffGuardResult`, `SourcePackPayload`) | `DirectSourceFileResolver` returns `false` on IO errors during probing, and logs a warning first for `UnauthorizedAccessException`; `GatewaySessionStore` defensive parsing catches |
 | **OpenDocViewer** | No `extends Error`; domain error factories with discriminator properties | All catches generic (`catch (error)`); some inspect `error.code`; `throw error;` preserved | React Error Boundary + Express final error handlers; **no** `window.onerror` / `unhandledrejection` | `systemLogger.error` POSTs to backend; `ErrorBoundary` shows localized fallback; `ViewerProblemNotice` for session failures | Manual `{ ok: boolean }` objects (`printParse`, `bootConfig`, `portableBundle`) | Pervasive empty/defensive `catch {}` for cleanup/disposal/timers/workers; `userLogger` silently drops fetch failures |
 | **AgentDocMap** | None; plain `Error` throws | Bare `catch { }` for optional I/O; wrap/replace in JSON parse | CLI-level `main().catch(...)` only | `console.error` to stderr; `parseError` field in output map | None | `pathExists`, `walk`, `git()` treat any failure as non-existent/null; `withTempDir` cleanup logs but does not throw |
 
@@ -626,16 +626,16 @@ This document summarizes how each repository handled errors at the audit date, h
 
 1. **Missing global exception handling**
    - `OpenModulePlatform.Auth` does not call `UseOmpWebDefaults` and has no explicit `UseExceptionHandler` / `UseStatusCodePages`.
-   - `ODVGateway` has no global exception middleware at all; unhandled exceptions fall back to ASP.NET Core defaults.
+   - `ODVGateway` does not use the shared pipeline but registers its own `UseExceptionHandler` and `UseStatusCodePages`.
    - Several backend Windows services (`Fabrikam.Service`, `Northwind.Service`, `Globex.Backend`) have no global startup exception handler; all resilience is per-loop inside the worker.
 
 2. **Heavy reliance on swallowed / log-and-continue exceptions**
    - `OpenModulePlatform` worker loops (`WorkerManagerHostedService`, `MaintenanceScanScheduler`) swallow expected failures after logging.
    - `Contoso` has numerous intentional best-effort empty catches in file/lock cleanup.
    - `Fabrikam` worker and job processor swallow DB/timeout/invalid-operation and continue.
-   - `Northwind` silently skips inaccessible directories during enumeration.
+   - `Northwind` logs notification and push-event failures and continues.
    - `Globex` `GlobexDataService` returns default values after swallowing non-cancellation exceptions.
-   - `ODVGateway` `DirectSourceFileResolver` swallows `UnauthorizedAccessException`, masking real permission issues.
+   - `ODVGateway` `DirectSourceFileResolver` logs a warning for `UnauthorizedAccessException` and then returns `false`.
    - `OpenDocViewer` has pervasive empty `catch {}` around cleanup and worker termination.
    - `AgentDocMap` treats all I/O/git failures as benign null/false results.
 
@@ -666,7 +666,7 @@ This document summarizes how each repository handled errors at the audit date, h
 1. **Global pipeline (already implemented in `OpenModulePlatform.Web.Shared`)**
    - Use `UseOmpWebDefaults` (or equivalent) in every ASP.NET Core host.
    - Ensure `UseExceptionHandler("/Error")`, `UseStatusCodePagesWithReExecute("/status/{0}")`, and the shared `OmpErrorPageModelBase` / `OmpStatusPageModelBase` pages are wired.
-   - **Action:** `OpenModulePlatform.Auth` should adopt the same shared pipeline. `ODVGateway` should add a minimal global exception handler/status-code middleware or explicitly opt into a shared variant.
+   - **Action:** `OpenModulePlatform.Auth` should add its own exception handler and status-code handling; it deliberately does not call `UseOmpWebDefaults`.
 
 2. **Catch specificity**
    - Prefer specific typed catches (`SqlException`, `IOException`, `OperationCanceledException`, `TimeoutException`).
@@ -725,7 +725,7 @@ This document summarizes how each repository handled errors at the audit date, h
 
 ### OpenModulePlatform
 - **Current state:** Mature shared pipeline for most web apps; typed/filtered catches; structured logging; ad-hoc result records; several production log-and-continue catches.
-- **Migration:** Add the shared `UseOmpWebDefaults` pipeline to `OpenModulePlatform.Auth`. Review worker/scheduler log-and-continue catches (`WorkerManagerHostedService`, `MaintenanceScanScheduler`, `WorkerProcessHostedService`) and convert the most operationally significant ones to persisted health-state or circuit-breaker behavior instead of relying only on logs.
+- **Migration:** Give `OpenModulePlatform.Auth` its own exception handler and status-code handling in its hand-built pipeline. Do not call `UseOmpWebDefaults` there: Auth is a deliberate exception (see `dependency-injection.md`). It already maps `/localization/set-language` and the CSP report endpoint itself, and does not register the notification, message and hub services that the shared call maps endpoints for. Review worker/scheduler log-and-continue catches (`WorkerManagerHostedService`, `MaintenanceScanScheduler`, `WorkerProcessHostedService`) and convert the most operationally significant ones to persisted health-state or circuit-breaker behavior instead of relying only on logs.
 - **Priority:** Medium.
 
 ### Contoso
@@ -734,13 +734,13 @@ This document summarizes how each repository handled errors at the audit date, h
 - **Priority:** Low.
 
 ### Fabrikam
-- **Current state:** No custom exceptions; good filtered catches; worker swallows DB/timeout/invalid-operation; service startup seeding unguarded.
-- **Migration:** Add a try/catch around `FabrikamSourceSeeder.ApplyConfiguredSourcesAsync` in `Fabrikam.Service/Program.cs`. Promote swallowed worker-loop errors to persisted job-state with severity so the UI can surface them. Consider a small `Result<T>` for report-builder soft-cap logic.
+- **Current state:** No custom exceptions; good filtered catches; worker swallows DB/timeout/invalid-operation. Neither host seeds sources at startup.
+- **Migration:** Promote swallowed worker-loop errors to persisted job-state with severity so the UI can surface them. Consider a small `Result<T>` for report-builder soft-cap logic.
 - **Priority:** Medium.
 
 ### Northwind
-- **Current state:** No custom exceptions; disciplined per-component handling; `FolderScanner` silently skips inaccessible directories; no service global handler.
-- **Migration:** Add a top-level try/catch in `Northwind.Service/Program.cs` for startup failures. Make `FolderScanner` directory-skip behavior observable (increment a counter or log a warning) so permission problems are detectable.
+- **Current state:** No custom exceptions; disciplined per-component handling; `FolderScanner` reports inaccessible directories as `AccessDenied`/`NotFound`/`Error` on the target; no service global handler.
+- **Migration:** Add a top-level try/catch in `Northwind.Service/Program.cs` for startup failures.
 - **Priority:** Low.
 
 ### AdventureWorks
@@ -759,9 +759,9 @@ This document summarizes how each repository handled errors at the audit date, h
 - **Priority:** Medium.
 
 ### ODVGateway
-- **Current state:** No global exception middleware; endpoint-local error responses; lightweight result records; `DirectSourceFileResolver` swallows `UnauthorizedAccessException`.
-- **Migration:** Add `UseExceptionHandler` + `UseStatusCodePages` (or a shared variant) so unhandled exceptions produce consistent JSON/HTML responses. Stop swallowing `UnauthorizedAccessException` in `DirectSourceFileResolver`; treat it as an explicit failure and log at warning/error level.
-- **Priority:** High.
+- **Current state:** `Program.cs` registers `UseExceptionHandler` (plain-text 500 with correlation ID and security headers) and `UseStatusCodePages`; endpoint-local error responses; lightweight result records; `DirectSourceFileResolver` logs a warning for `UnauthorizedAccessException` and then returns `false`.
+- **Migration:** None remaining.
+- **Priority:** Low (complete).
 
 ### OpenDocViewer
 - **Current state:** Good React Error Boundary and Express handlers; pervasive empty/defensive catches; no global `window.onerror` / `unhandledrejection` coverage.

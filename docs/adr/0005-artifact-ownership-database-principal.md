@@ -111,14 +111,14 @@ These must keep working when module SQL runs under the restricted principal:
   not inside module SQL, so they are unaffected as long as those identities
   hold explicit `GRANT`s. The exemption is expressed as permissions on the
   platform identities — never as a text carve-out in the guard.
-- **`omp.MaterializeInstanceTemplate` is invoked from module SQL.** If the
-  procedure and the `omp` tables share the same owner (both `dbo` today),
-  ownership chaining lets the restricted principal execute the procedure and
-  write through it without holding table permissions. This is the intended
-  owner path and should be preserved deliberately: keep procedure and tables
-  under one owner, and do not add dynamic SQL inside the procedure (dynamic
-  SQL breaks ownership chaining and would silently fail under the restricted
-  principal).
+- **`omp.MaterializeInstanceTemplate` is invoked by HostAgent, not by module
+  SQL.** `OmpHostArtifactRepository.MaterializeTemplatesForHostAsync` executes
+  it under the HostAgent identity, so the restricted principal needs no
+  `EXECUTE` permission on it. Module SQL touches the procedure only in the core
+  setup script, which creates and alters it. Keep procedure and tables under
+  one owner (both `dbo` today) so that ownership chaining works for a caller
+  without table permissions, and do not add dynamic SQL inside the procedure
+  (dynamic SQL breaks ownership chaining).
 
 ## What this breaks / costs
 
@@ -133,8 +133,9 @@ These must keep working when module SQL runs under the restricted principal:
   restricted principal before rollout.
 - **Ownership chaining is subtle.** A future refactor that moves
   `omp.MaterializeInstanceTemplate` to a differently-owned schema, or
-  introduces dynamic SQL inside it, breaks the model. This needs a regression
-  test at the database level, not just a code comment.
+  introduces dynamic SQL inside it, breaks the chain for any caller without
+  table permissions. This needs a regression test at the database level, not
+  just a code comment.
 - **Bootstrapper setup runs as a high-privilege principal** (it creates the
   database). Only the module-definition import/apply path should switch to the
   restricted principal; setup scripts are platform-owned and stay unrestricted.
@@ -147,11 +148,13 @@ These must keep working when module SQL runs under the restricted principal:
 - **Keep hardening the regex guard.** Rejected for the open families: dynamic
   SQL and procedure bodies cannot be analyzed without a full T-SQL parser, and
   even a parser cannot resolve synonyms/views without catalog access.
-- **Ship a real T-SQL parser** (for example ScriptDom) and analyze batches
-  including procedure bodies. Raises the bar significantly but still cannot
-  resolve dynamic SQL built at runtime, and adds a dependency to three mirrors.
-  A reasonable intermediate step; not a boundary.
-- **Do nothing beyond the 2026-09 hardening.** Leaves the two known holes
+- **Extend the existing ScriptDom rule to the artifact surface** and analyze
+  batches including procedure bodies. All three executors already use ScriptDom
+  for the configuration tables (`shared/ModuleDefinitionSqlOwnership.cs`), so
+  this adds no new dependency. Raises the bar significantly but still cannot
+  resolve dynamic SQL built at runtime, or synonyms and views without catalog
+  access. A reasonable intermediate step; not a boundary.
+- **Do nothing beyond the 2026-09 hardening.** Leaves the three known families
   documented but open. Acceptable only if the guard is explicitly framed as
   early validation, which is what the hardening round does.
 

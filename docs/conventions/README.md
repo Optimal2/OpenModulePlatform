@@ -23,7 +23,7 @@ module-definition JSON filename). Do not mix consumers within one example.
 | Field | Contoso | Fabrikam | Northwind | AdventureWorks | Tailwind | Globex | ODVGateway (real) |
 |---|---|---|---|---|---|---|---|
 | Repo directory | `<workspace>\Contoso` | `<workspace>\Fabrikam` | `<workspace>\Northwind` | `<workspace>\AdventureWorks` | `<workspace>\Tailwind` | `<workspace>\Globex` | `<workspace>\ODVGateway` |
-| Solution | `Contoso.sln` | `Fabrikam.sln` | `Northwind.sln` | `AdventureWorks.sln` | `Tailwind.sln` | `Globex.sln` | `ODVGateway.sln` |
+| Solution | `Contoso.sln` | `Fabrikam.sln` | `Northwind.sln` | `AdventureWorks.sln` | `Tailwind.sln` | `Globex.sln` | — (no solution file; build `src/ODVGateway/ODVGateway.csproj`) |
 | Web project | `Contoso.Web/Contoso.Web.csproj` | `Fabrikam.Web/Fabrikam.Web.csproj` | `Northwind.Web/Northwind.Web.csproj` | `RazorPages/AdventureWorks.Web.RazorPages.csproj` | `src/Tailwind.Web/Tailwind.Web.csproj` | `Globex.Web/Globex.Web.csproj` | `src/ODVGateway/ODVGateway.csproj` |
 | Worker project | `Contoso.Worker/Contoso.Worker.csproj` | `Fabrikam.Service/Fabrikam.Service.csproj` | `Northwind.Service/Northwind.Service.csproj` | — | — | `Globex.Backend/Globex.Backend.csproj` | — |
 | Runtime library | `Contoso.Runtime/Contoso.Runtime.csproj` | `Fabrikam.Runtime/Fabrikam.Runtime.csproj` | `Northwind.Runtime/Northwind.Runtime.csproj` | — | — | `Globex.Application/Globex.Application.csproj` | — |

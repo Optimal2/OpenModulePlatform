@@ -96,7 +96,9 @@ public static class OmpUrlSafety
 
         if (Uri.TryCreate(trimmed, UriKind.Absolute, out var absolute))
         {
-            return IsAllowedAbsoluteScheme(absolute) ? absolute.ToString() : null;
+            // Not ToString(): it unescapes reserved characters, so "%26" in a query value
+            // would become a parameter separator.
+            return IsAllowedAbsoluteScheme(absolute) ? absolute.AbsoluteUri : null;
         }
 
         return IsSafeRelativeHref(trimmed) ? trimmed : null;

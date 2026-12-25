@@ -99,8 +99,9 @@ Examples:
 - DOMAIN\OMP Portal Admins
 
 The core initialization script owns the initial role principal insert. This
-script only ensures the configured principal is present and intentionally does
-not overwrite existing PortalAdmins principals.
+script adds the configured principal only while PortalAdmins has no principals
+other than the DOMAIN\UserOrGroup value of the shipped sample profiles, so a
+rerun does not restore an administrator that has been removed.
 
 Do not pass the principal through sqlcmd -v. SQLCMD variables are textual
 substitution before T-SQL parsing, so values containing SQL metacharacters cannot
@@ -108,7 +109,16 @@ be safely validated inside this script after substitution. Use the PowerShell
 installer for automated local runs, or manually escape single quotes in the
 literal above.
 */
+-- The first check ignores the principal type, because the core script may have
+-- stored the configured principal as a group.
 IF @PortalAdminsRoleId IS NOT NULL
+   AND NOT EXISTS
+   (
+       SELECT 1
+       FROM omp.RolePrincipals
+       WHERE RoleId = @PortalAdminsRoleId
+         AND (Principal <> N'DOMAIN\UserOrGroup' OR Principal = @BootstrapPortalAdminPrincipal)
+   )
    AND NOT EXISTS
    (
        SELECT 1
@@ -122,6 +132,9 @@ BEGIN
     VALUES(@PortalAdminsRoleId, N'ADUser', @BootstrapPortalAdminPrincipal);
 END
 
+-- The registration rows below are seeded in full on INSERT only. A rerun refreshes
+-- names and sort order, but keeps the enabled flags, state and host placement an
+-- operator has chosen, and fills the route and installation name only when missing.
 IF EXISTS (SELECT 1 FROM omp.Modules WHERE ModuleKey = N'omp_portal')
 BEGIN
     UPDATE omp.Modules
@@ -129,7 +142,6 @@ BEGIN
         ModuleType = N'WebAppModule',
         SchemaName = N'omp_portal',
         Description = N'Core portal web app for OpenModulePlatform',
-        IsEnabled = 1,
         SortOrder = 100,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleKey = N'omp_portal';
@@ -148,7 +160,6 @@ BEGIN
     SET DisplayName = N'OMP Portal',
         AppType = N'Portal',
         Description = N'Primary OMP portal web application',
-        IsEnabled = 1,
         SortOrder = 100,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleId = @PortalModuleId AND AppKey = N'omp_portal';
@@ -200,7 +211,6 @@ BEGIN
         ModuleInstanceKey = N'omp_portal',
         DisplayName = N'OMP Portal',
         Description = N'Portal app instance for the default OMP instance',
-        IsEnabled = 1,
         SortOrder = 100,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleInstanceId = @DefaultPortalModuleInstanceId;
@@ -255,16 +265,12 @@ ELSE
 BEGIN
     UPDATE omp.AppInstances
     SET ModuleInstanceId = @DefaultPortalModuleInstanceId,
-        HostId = NULL,
         AppId = @PortalAppId,
         AppInstanceKey = N'omp_portal',
         DisplayName = N'OMP Portal',
         Description = N'Primary OMP portal app instance for the default OMP instance',
-        RoutePath = N'',
-        InstallationName = N'portal',
-        IsEnabled = 1,
-        IsAllowed = 1,
-        DesiredState = 1,
+        RoutePath = COALESCE(RoutePath, N''),
+        InstallationName = COALESCE(NULLIF(InstallationName, N''), N'portal'),
         SortOrder = 100,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE AppInstanceId = @DefaultPortalAppInstanceId;
@@ -285,12 +291,6 @@ BEGIN
         @DefaultTemplatePortalModuleInstanceId, NULL, @PortalAppId, N'omp_portal', N'OMP Portal',
         N'Primary OMP portal app instance for the default template', N'', N'portal', 1, 100);
 END
-
-UPDATE omp.InstanceTemplateAppInstances
-SET InstanceTemplateHostId = NULL,
-    TargetHostTemplateId = NULL
-WHERE InstanceTemplateModuleInstanceId = @DefaultTemplatePortalModuleInstanceId
-  AND AppInstanceKey = N'omp_portal';
 GO
 
 -------------------------------------------------------------------------------

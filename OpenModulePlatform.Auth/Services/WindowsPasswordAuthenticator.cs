@@ -1,5 +1,8 @@
 // File: OpenModulePlatform.Auth/Services/WindowsPasswordAuthenticator.cs
+using System.ComponentModel;
 using System.DirectoryServices.AccountManagement;
+using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Claims;
 using System.Security.Principal;
@@ -11,10 +14,19 @@ public sealed class WindowsPasswordAuthenticator
     private const string AuthenticationType = "WindowsPassword";
 
     private readonly ILogger<WindowsPasswordAuthenticator> _log;
+    private readonly Func<IReadOnlyCollection<string>> _readTrustedDomainNames;
 
     public WindowsPasswordAuthenticator(ILogger<WindowsPasswordAuthenticator> log)
+        : this(log, ReadTrustedDomainNames)
+    {
+    }
+
+    internal WindowsPasswordAuthenticator(
+        ILogger<WindowsPasswordAuthenticator> log,
+        Func<IReadOnlyCollection<string>> readTrustedDomainNames)
     {
         _log = log;
+        _readTrustedDomainNames = readTrustedDomainNames;
     }
 
     public WindowsPasswordAuthenticationResult Authenticate(string accountName, string password)
@@ -44,9 +56,34 @@ public sealed class WindowsPasswordAuthenticator
         string? domain,
         string password)
     {
+        // PrincipalContext treats the domain as the name of the server to contact, so
+        // only a name from this server's own trust list may reach it, never form text.
+        var directoryName = domain;
+        if (!string.IsNullOrWhiteSpace(domain) && !IsLocalDomain(domain))
+        {
+            try
+            {
+                directoryName = FindTrustedDomainName(domain, _readTrustedDomainNames());
+            }
+            catch (Win32Exception ex)
+            {
+                _log.LogWarning(ex, "Alternate Windows sign-in could not read the trusted domains for '{AccountName}'.", accountName);
+                return WindowsPasswordAuthenticationResult.InfrastructureError("Windows credentials could not be validated because the directory service is unavailable.");
+            }
+
+            if (directoryName is null)
+            {
+                _log.LogWarning(
+                    "Alternate Windows sign-in was rejected for account '{AccountName}' because domain '{Domain}' is not trusted by this server.",
+                    accountName,
+                    domain);
+                return WindowsPasswordAuthenticationResult.Failed("The Windows account name or password is incorrect.");
+            }
+        }
+
         try
         {
-            using var context = CreatePrincipalContext(domain);
+            using var context = CreatePrincipalContext(directoryName);
             if (!context.ValidateCredentials(userName, password, ContextOptions.Negotiate))
             {
                 _log.LogWarning(
@@ -57,7 +94,21 @@ public sealed class WindowsPasswordAuthenticator
             }
 
             var user = FindUserPrincipal(context, userName);
-            var principal = CreateClaimsPrincipal(user, accountName, userName, domain);
+
+            IReadOnlyList<Principal> groups;
+            try
+            {
+                groups = GetAuthorizationGroups(user, accountName);
+            }
+            catch (Exception ex) when (ex is PrincipalException or UnauthorizedAccessException)
+            {
+                // A session issued without its group roles would lack access until it
+                // expires, and the password was correct, so this is not a failed attempt.
+                _log.LogWarning(ex, "Could not enumerate authorization groups for alternate Windows sign-in account '{AccountName}'.", accountName);
+                return WindowsPasswordAuthenticationResult.InfrastructureError("Windows group memberships could not be read because the directory service is unavailable.");
+            }
+
+            var principal = CreateClaimsPrincipal(user, groups, accountName, userName, domain);
             return WindowsPasswordAuthenticationResult.Success(principal);
         }
         catch (PrincipalServerDownException ex)
@@ -68,7 +119,7 @@ public sealed class WindowsPasswordAuthenticator
             _log.LogWarning(ex, "Alternate Windows sign-in could not reach the account authority for '{AccountName}'.", accountName);
             return WindowsPasswordAuthenticationResult.InfrastructureError("Windows credentials could not be validated because the directory service is unavailable.");
         }
-        catch (PrincipalOperationException ex)
+        catch (PrincipalException ex)
         {
             _log.LogWarning(ex, "Alternate Windows sign-in failed for account '{AccountName}'.", accountName);
             return WindowsPasswordAuthenticationResult.Failed("Windows credentials could not be validated.");
@@ -93,6 +144,62 @@ public sealed class WindowsPasswordAuthenticator
             : new PrincipalContext(ContextType.Domain, domain);
     }
 
+    /// <summary>
+    /// Returns the trust list's own spelling of <paramref name="domain"/>, or null
+    /// when this server does not trust a domain with that NetBIOS or DNS name.
+    /// </summary>
+    internal static string? FindTrustedDomainName(string domain, IEnumerable<string> trustedDomainNames)
+        => trustedDomainNames.FirstOrDefault(
+            name => string.Equals(name, domain, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Reads the NetBIOS and DNS names of the server's own domain, the other domains
+    /// in its forest and the domains it trusts directly.
+    /// </summary>
+    private static IReadOnlyCollection<string> ReadTrustedDomainNames()
+    {
+        const uint domainInForest = 0x0001;
+        const uint domainDirectOutbound = 0x0002;
+        const uint domainPrimary = 0x0008;
+
+        var error = DsEnumerateDomainTrusts(
+            null,
+            domainInForest | domainDirectOutbound | domainPrimary,
+            out var domains,
+            out var domainCount);
+        if (error != 0)
+        {
+            throw new Win32Exception((int)error);
+        }
+
+        try
+        {
+            var names = new List<string>();
+            var size = Marshal.SizeOf<DomainTrust>();
+            for (var index = 0; index < (int)domainCount; index++)
+            {
+                var trust = Marshal.PtrToStructure<DomainTrust>(IntPtr.Add(domains, index * size));
+                foreach (var name in new[]
+                         {
+                             Marshal.PtrToStringUni(trust.NetbiosDomainName),
+                             Marshal.PtrToStringUni(trust.DnsDomainName)
+                         })
+                {
+                    if (!string.IsNullOrWhiteSpace(name))
+                    {
+                        names.Add(name);
+                    }
+                }
+            }
+
+            return names;
+        }
+        finally
+        {
+            _ = NetApiBufferFree(domains);
+        }
+    }
+
     [SupportedOSPlatform("windows")]
     private static UserPrincipal? FindUserPrincipal(PrincipalContext context, string userName)
     {
@@ -107,8 +214,9 @@ public sealed class WindowsPasswordAuthenticator
     }
 
     [SupportedOSPlatform("windows")]
-    private ClaimsPrincipal CreateClaimsPrincipal(
+    private static ClaimsPrincipal CreateClaimsPrincipal(
         UserPrincipal? user,
+        IReadOnlyList<Principal> groups,
         string accountName,
         string userName,
         string? domain)
@@ -123,7 +231,7 @@ public sealed class WindowsPasswordAuthenticator
             identity.AddClaim(new Claim(ClaimTypes.NameIdentifier, user.Sid.Value));
         }
 
-        foreach (var group in GetAuthorizationGroups(user, canonicalName))
+        foreach (var group in groups)
         {
             AddGroupClaims(identity, group);
         }
@@ -132,22 +240,53 @@ public sealed class WindowsPasswordAuthenticator
     }
 
     [SupportedOSPlatform("windows")]
-    private IEnumerable<Principal> GetAuthorizationGroups(UserPrincipal? user, string canonicalName)
+    private IReadOnlyList<Principal> GetAuthorizationGroups(UserPrincipal? user, string accountName)
     {
         if (user is null)
         {
             return [];
         }
 
-        try
+        return ReadResolvableGroups(
+            user.GetAuthorizationGroups(),
+            ex => _log.LogWarning(
+                ex,
+                "Skipped an authorization group that could not be resolved for alternate Windows sign-in account '{AccountName}'.",
+                accountName));
+    }
+
+    /// <summary>
+    /// Reads the groups one at a time and skips those that cannot be resolved, such
+    /// as an orphaned SID. Throws when the directory is unreachable, when the
+    /// enumeration itself fails, or when groups exist but none could be read.
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    internal static IReadOnlyList<T> ReadResolvableGroups<T>(
+        IEnumerable<T> groups,
+        Action<PrincipalException> onSkipped)
+    {
+        var result = new List<T>();
+        PrincipalException? lastFailure = null;
+        using var enumerator = groups.GetEnumerator();
+        while (enumerator.MoveNext())
         {
-            return user.GetAuthorizationGroups().ToArray();
+            try
+            {
+                result.Add(enumerator.Current);
+            }
+            catch (PrincipalException ex) when (ex is not PrincipalServerDownException)
+            {
+                lastFailure = ex;
+                onSkipped(ex);
+            }
         }
-        catch (PrincipalOperationException ex)
+
+        if (result.Count == 0 && lastFailure is not null)
         {
-            _log.LogWarning(ex, "Could not enumerate authorization groups for alternate Windows sign-in account '{AccountName}'.", canonicalName);
-            return [];
+            ExceptionDispatchInfo.Throw(lastFailure);
         }
+
+        return result;
     }
 
     [SupportedOSPlatform("windows")]
@@ -261,6 +400,32 @@ public sealed class WindowsPasswordAuthenticator
             return null;
         }
     }
+
+    // Layout of DS_DOMAIN_TRUSTSW.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DomainTrust
+    {
+        public IntPtr NetbiosDomainName;
+        public IntPtr DnsDomainName;
+        public uint Flags;
+        public uint ParentIndex;
+        public uint TrustType;
+        public uint TrustAttributes;
+        public IntPtr DomainSid;
+        public Guid DomainGuid;
+    }
+
+    // CodeQL cs/unmanaged-code: kept - only this API returns both the NetBIOS and DNS names of the trusted domains.
+    [DllImport("netapi32.dll", EntryPoint = "DsEnumerateDomainTrustsW", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern uint DsEnumerateDomainTrusts(
+        [MarshalAs(UnmanagedType.LPWStr)] string? serverName,
+        uint flags,
+        out IntPtr domains,
+        out uint domainCount);
+
+    // CodeQL cs/unmanaged-code: kept - the trust list must be released by its matching API.
+    [DllImport("netapi32.dll", EntryPoint = "NetApiBufferFree", ExactSpelling = true, CharSet = CharSet.None)]
+    private static extern uint NetApiBufferFree(IntPtr buffer);
 }
 
 public sealed record WindowsPasswordAuthenticationResult(

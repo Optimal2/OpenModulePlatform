@@ -43,8 +43,10 @@ Follow the process described in [SECURITY.md](SECURITY.md).
 ## Versioning and release discipline
 
 The repository is on the `0.3.x` line; the current version is the
-`repositoryVersion` value in `omp-components.json` (bumped automatically on
-push by `scripts/omp/push-with-rebump.ps1`, never by hand).
+`repositoryVersion` value in `omp-components.json`. It is raised by
+`scripts/omp/bump-version.ps1`, which you run before pushing;
+`scripts/omp/push-with-rebump.ps1` only redoes an existing component bump when
+origin has moved. Never edit it by hand.
 Breaking changes should be documented clearly and coordinated with release notes.
 
 ## Repository hygiene

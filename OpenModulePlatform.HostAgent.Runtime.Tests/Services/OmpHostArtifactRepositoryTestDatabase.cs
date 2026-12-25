@@ -680,6 +680,7 @@ CREATE TABLE omp.MaintenanceFindings
     Severity tinyint NOT NULL DEFAULT(1),
     Confidence tinyint NOT NULL DEFAULT(80),
     DetectedByHostAgentJobId bigint NULL,
+    CleanupHostAgentJobId bigint NULL,
     ResultMessage nvarchar(max) NULL,
     DetectedUtc datetime2(3) NOT NULL,
     LastSeenUtc datetime2(3) NOT NULL,

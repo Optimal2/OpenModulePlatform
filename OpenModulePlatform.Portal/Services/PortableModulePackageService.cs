@@ -457,7 +457,12 @@ public sealed class PortableModulePackageService
                 .Where(static item => item.Kind == UniversalModulePackageItemKind.ArtifactPackage)
                 .ToArray();
 
-            foreach (var item in packageItems.Where(static item => item.Kind == UniversalModulePackageItemKind.ModuleDefinition))
+            // Platform core first, as in the HostAgent import: its setup adds the columns other
+            // modules' initialize scripts write to. See ModuleDefinitionApplyOrder.
+            foreach (var item in packageItems
+                         .Where(static item => item.Kind == UniversalModulePackageItemKind.ModuleDefinition)
+                         .OrderBy(static item => ModuleDefinitionApplyOrder.GetApplyRankForPath(item.Path))
+                         .ThenBy(static item => item.Path, StringComparer.OrdinalIgnoreCase))
             {
                 try
                 {
@@ -536,7 +541,9 @@ public sealed class PortableModulePackageService
                         ? new UniversalPackageImportItemResult(
                             "module-definition",
                             item.Path,
-                            importResult.Applied ? "Applied" : "Stored",
+                            importResult.IsSchemaIncomplete
+                                ? "Failed"
+                                : importResult.Applied ? "Applied" : "Stored",
                             moduleResultMessage)
                         : new UniversalPackageImportItemResult(
                             "module-definition",
@@ -640,7 +647,8 @@ public sealed class PortableModulePackageService
                     "The artifact package filename does not follow the standard module__app__packageType__target__version.zip format.");
             }
 
-            if (quickImportState?.TryGetArtifactSkipMessage(artifact, out var skipMessage) == true)
+            if (quickImportState?.TryGetArtifactSkipMessage(artifact, out var skipMessage) == true
+                && !await IsPackageConfigurationMissingAsync(quickImportState, artifact, item.ExtractedPath, ct))
             {
                 return new UniversalPackageImportItemResult(
                     "artifact-package",
@@ -977,6 +985,7 @@ public sealed class PortableModulePackageService
 
         var packageFileName = $"{SanitizePathSegment(packageKey)}__{SanitizePathSegment(packageVersion)}.zip";
         var packagePath = Path.Join(downloadRoot, $"{Guid.NewGuid():N}-{packageFileName}");
+        var omittedArtifacts = new List<string>();
 
         try
         {
@@ -985,6 +994,7 @@ public sealed class PortableModulePackageService
                 var items = new JsonArray();
                 var usedEntryNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 var exportedArtifactIds = new HashSet<int>();
+                var missingRequiredArtifacts = new List<string>();
 
                 foreach (var moduleKey in request.ModuleKeys
                              .Where(static key => !string.IsNullOrWhiteSpace(key))
@@ -1009,6 +1019,12 @@ public sealed class PortableModulePackageService
                             moduleKey,
                             request.IncludeAllArtifactVersions,
                             ct);
+                        var requiredArtifactIds = (request.IncludeAllArtifactVersions
+                                ? await _repo.GetModuleArtifactPackagesAsync(moduleKey, false, ct)
+                                : moduleArtifacts)
+                            .Select(static artifact => artifact.ArtifactId)
+                            .Concat(request.ArtifactIds)
+                            .ToHashSet();
                         foreach (var artifact in moduleArtifacts.Where(artifact => !exportedArtifactIds.Contains(artifact.ArtifactId)))
                         {
                             exportedArtifactIds.Add(artifact.ArtifactId);
@@ -1028,8 +1044,21 @@ public sealed class PortableModulePackageService
                             {
                                 items.Add(CreateUniversalPackageItem("artifact-package", artifactEntryName, artifact.Version));
                             }
+                            else
+                            {
+                                (requiredArtifactIds.Contains(artifact.ArtifactId) ? missingRequiredArtifacts : omittedArtifacts)
+                                    .Add($"{artifact.ModuleKey}/{artifact.AppKey} {artifact.Version} ({artifact.PackageType}, {artifact.TargetName ?? "no target name"})");
+                            }
                         }
                     }
+                }
+
+                if (missingRequiredArtifacts.Count > 0)
+                {
+                    throw new InvalidOperationException(
+                        "The package would be incomplete. These artifacts are in use or selected, but their files are missing from the artifact store or their registration has no valid path or target name: "
+                        + string.Join("; ", missingRequiredArtifacts)
+                        + ". Import the artifact packages again, or export the modules without artifacts.");
                 }
 
                 foreach (var artifactId in request.ArtifactIds.Distinct().Order())
@@ -1115,8 +1144,20 @@ public sealed class PortableModulePackageService
                     targetHostProfile);
             }
 
+            if (omittedArtifacts.Count > 0)
+            {
+                _logger.LogWarning(
+                    "Universal package export omitted historical artifacts whose payload is missing. PackageKey={PackageKey}, PackageVersion={PackageVersion}, Artifacts={Artifacts}",
+                    packageKey,
+                    packageVersion,
+                    string.Join("; ", omittedArtifacts));
+            }
+
             TryDelete(tempRoot);
-            return new PortableModulePackageExportResult(packagePath, packageFileName);
+            return new PortableModulePackageExportResult(packagePath, packageFileName)
+            {
+                OmittedArtifacts = omittedArtifacts
+            };
         }
         catch
         {
@@ -1192,37 +1233,68 @@ public sealed class PortableModulePackageService
         CancellationToken ct,
         bool throwOnDefinitionSqlFailure = true)
     {
-        var saveResult = await _repo.SaveModuleDefinitionDocumentAsync(
-            definition,
-            options.ReplaceExistingModuleDefinition
-                || (options.QuickImport && RequiresPreApplySqlRepairs(definition)),
-            ct);
+        // Saving overwrites the stored row, and the row of the applied version is what the
+        // installation runs on. Refuse before anything is written when the new content would
+        // not also be applied.
+        if (options.ReplaceExistingModuleDefinition
+            && !options.ApplyModuleDefinition
+            && await _repo.GetAppliedModuleDefinitionDocumentAsync(definition.ModuleKey, ct) is { } current
+            && string.Equals(current.DefinitionVersion, definition.DefinitionVersion, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(current.DefinitionSha256, definition.DefinitionSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                "This module definition version is currently applied. Select Apply immediately to replace it, or use a new definition version.");
+        }
 
         var appliedDefinition = await _repo.GetAppliedModuleDefinitionDocumentAsync(definition.ModuleKey, ct);
         var keepNewerAppliedDefinition = appliedDefinition is not null
             && ArtifactVersionComparer.Compare(appliedDefinition.DefinitionVersion, definition.DefinitionVersion) > 0;
 
+        var replaceExisting = options.ReplaceExistingModuleDefinition
+            || (options.QuickImport && RequiresPreApplySqlRepairs(definition));
+        var runsPreApplyRepairs = options.ExecuteSqlRepairs && RequiresPreApplySqlRepairs(definition);
+        var appliesDefinition = options.ApplyModuleDefinition && !keepNewerAppliedDefinition;
+
+        ModuleDefinitionSaveResult saveResult;
         var applied = false;
         var repairCount = 0;
         var warnings = new List<string>();
 
-        // Platform-core schema repairs must run even when the definition itself
-        // will not be applied (installed version >= package version).
-        if (options.ExecuteSqlRepairs && RequiresPreApplySqlRepairs(definition))
+        if (appliesDefinition && !runsPreApplyRepairs)
         {
-            var repairResult = await _repo.ExecuteModuleDefinitionSqlRepairsAsync(
-                saveResult.ModuleDefinitionDocumentId,
-                ct);
-            repairCount += repairResult.ExecutedCount;
-        }
-
-        if (options.ApplyModuleDefinition && !keepNewerAppliedDefinition)
-        {
-            var applyResult = await _repo.ApplyModuleDefinitionDocumentAsync(
-                saveResult.ModuleDefinitionDocumentId,
+            // One transaction, so a failed apply leaves the stored definition unchanged.
+            var (savedDefinition, applyResult) = await _repo.SaveAndApplyModuleDefinitionDocumentAsync(
+                definition,
+                replaceExisting,
                 options.AllowTemporaryIncompatibleArtifacts,
                 ct);
+            saveResult = savedDefinition
+                ?? throw new InvalidOperationException(
+                    "The definition is not compatible with one or more currently selected artifacts. Confirm temporary incompatibility if the matching artifact update is the next step.");
             applied = applyResult.Applied;
+        }
+        else
+        {
+            saveResult = await _repo.SaveModuleDefinitionDocumentAsync(definition, replaceExisting, ct);
+
+            // Platform-core schema repairs run between the save and the apply. They must run even
+            // when the definition itself will not be applied (installed version >= package version).
+            if (runsPreApplyRepairs)
+            {
+                var repairResult = await _repo.ExecuteModuleDefinitionSqlRepairsAsync(
+                    saveResult.ModuleDefinitionDocumentId,
+                    ct);
+                repairCount += repairResult.ExecutedCount;
+            }
+
+            if (appliesDefinition)
+            {
+                var applyResult = await _repo.ApplyModuleDefinitionDocumentAsync(
+                    saveResult.ModuleDefinitionDocumentId,
+                    options.AllowTemporaryIncompatibleArtifacts,
+                    ct);
+                applied = applyResult.Applied;
+            }
         }
 
         // Non-core SQL runs AFTER the artifact loop below, so seed scripts that read
@@ -1244,7 +1316,8 @@ public sealed class PortableModulePackageService
                 continue;
             }
 
-            if (quickImportState?.TryGetArtifactSkipMessage(plan.Identity, out var quickSkipMessage) == true)
+            if (quickImportState?.TryGetArtifactSkipMessage(plan.Identity, out var quickSkipMessage) == true
+                && !await IsPackageConfigurationMissingAsync(quickImportState, plan.Identity, plan.Path, ct))
             {
                 artifactResults.Add(new PortableModulePackageArtifactImportResult(
                     Path.GetFileName(plan.Path),
@@ -1288,6 +1361,13 @@ public sealed class PortableModulePackageService
         var failedArtifactCount = artifactResults.Count(static item => item.Status == "Failed");
         string? definitionSqlError = null;
         var definitionSqlDeferred = false;
+        var isAppliedDefinition = !keepNewerAppliedDefinition
+            && (applied
+                || (appliedDefinition is not null
+                    && ArtifactVersionComparer.Compare(appliedDefinition.DefinitionVersion, definition.DefinitionVersion) == 0));
+        var healedScriptCount = 0;
+        IReadOnlyList<string> missingBefore = [];
+        IReadOnlyList<string>? stillMissing = null;
         if (options.ExecuteSqlRepairs && !RequiresPreApplySqlRepairs(definition) && failedArtifactCount > 0)
         {
             definitionSqlDeferred = true;
@@ -1326,32 +1406,9 @@ public sealed class PortableModulePackageService
                                 scriptKeys,
                                 ct, repairScope.Connection);
                             repairCount += repairResult.ExecutedCount;
+                            healedScriptCount = repairResult.ExecutedCount;
                             healedKeys.UnionWith(scriptKeys);
-                            var missingBefore = missingByScript.SelectMany(static item => item.Value).ToList();
-
-                            // Measure again. Saying "healed" without re-checking is how R4-B1's unique
-                            // index sat booked as fixed for four days while no database had it - the
-                            // comment on the sibling path in ArtifactZipImportService says exactly that,
-                            // and then neither path re-checked. A repair that silently failed produced a
-                            // message identical to one that worked.
-                            var missingAfter = await _repo.GetMissingRequiredObjectsByScriptKeyAsync(
-                                definition.DefinitionJson,
-                                ct);
-
-                            if (missingAfter.Count == 0)
-                            {
-                                warnings.Add(
-                                    $"Schema drift healed: re-executed {repairResult.ExecutedCount} script(s) for module '{definition.ModuleKey}'. "
-                                    + $"Objects that were missing and are now present: {string.Join(", ", missingBefore)}.");
-                            }
-                            else
-                            {
-                                var stillMissing = missingAfter.SelectMany(static item => item.Value).ToList();
-                                warnings.Add(
-                                    $"Schema repair INCOMPLETE for module '{definition.ModuleKey}': re-executed {repairResult.ExecutedCount} script(s), "
-                                    + $"but {stillMissing.Count} required object(s) are STILL missing: {string.Join(", ", stillMissing)}. "
-                                    + "The import is recorded, but this module's storage is not in the state its definition declares.");
-                            }
+                            missingBefore = missingByScript.SelectMany(static item => item.Value).ToArray();
                         }
 
                         // The heal above ran only the scripts with missing declared
@@ -1362,9 +1419,7 @@ public sealed class PortableModulePackageService
                         // equal-version re-import whose scripts never ran: the
                         // strictly-newer-installed gate stays (an older package
                         // version never runs its scripts here).
-                        var definitionVersionEqualsApplied = appliedDefinition is not null
-                            && ArtifactVersionComparer.Compare(appliedDefinition.DefinitionVersion, definition.DefinitionVersion) == 0;
-                        if (!keepNewerAppliedDefinition && (applied || definitionVersionEqualsApplied))
+                        if (isAppliedDefinition)
                         {
                             var pendingKeys = (await _repo.GetPendingDefinitionScriptsAsync(
                                 saveResult.ModuleDefinitionDocumentId, repairScope.Connection, ct))
@@ -1380,6 +1435,14 @@ public sealed class PortableModulePackageService
                                 warnings.Add(
                                     $"Executed {pendingResult.ExecutedCount} additional definition script(s) with no successful execution for their current content for module '{definition.ModuleKey}': {string.Join(", ", pendingKeys)}.");
                             }
+                        }
+
+                        // Measure again before claiming it healed: a repair that silently failed
+                        // must not read like one that worked. The pending scripts have run by now,
+                        // so an object one of them creates counts.
+                        if (missingBefore.Count > 0)
+                        {
+                            stillMissing = await GetMissingRequiredObjectsAsync(definition, ct);
                         }
                     }
                     await ModuleDefinitionSqlCompletion.VerifyAsync(repairScope.Connection,
@@ -1426,7 +1489,9 @@ public sealed class PortableModulePackageService
         // (it ran before the SQL). Fill them from the newest hash-bearing artifact per app,
         // the same way the HostAgent folder import does after its SQL phase. The SQL has
         // already committed, so a failure here is reported, never allowed to fail the import.
-        if (definitionSqlError is null && !definitionSqlDeferred)
+        // It also moves rows that point at an older version, so it follows the same option as
+        // the per-artifact auto-apply.
+        if (options.UseArtifactsImmediately && definitionSqlError is null && !definitionSqlDeferred)
         {
             try
             {
@@ -1448,6 +1513,12 @@ public sealed class PortableModulePackageService
                         reapplied.ConfigurationRowsCarried,
                         reapplied.ConfigurationCarryMessage);
                 }
+
+                if (stillMissing is { Count: > 0 })
+                {
+                    // A module's validation script may probe the pointers filled just above.
+                    stillMissing = await GetMissingRequiredObjectsAsync(definition, ct);
+                }
             }
             catch (Exception ex) when (IsExpectedUniversalImportFailure(ex))
             {
@@ -1461,6 +1532,27 @@ public sealed class PortableModulePackageService
             }
         }
 
+        var isSchemaIncomplete = false;
+        if (stillMissing is { Count: 0 })
+        {
+            warnings.Add(
+                $"Schema drift healed: re-executed {healedScriptCount} script(s) for module '{definition.ModuleKey}'. "
+                + $"Objects that were missing and are now present: {string.Join(", ", missingBefore)}.");
+        }
+        else if (stillMissing is not null)
+        {
+            warnings.Add(
+                $"Schema repair INCOMPLETE for module '{definition.ModuleKey}': re-executed {healedScriptCount} script(s), "
+                + $"but {stillMissing.Count} required object(s) are STILL missing: {string.Join(", ", stillMissing)}. "
+                + "The import is recorded, but this module's storage is not in the state its definition declares.");
+
+            // The same rule as the HostAgent folder import: an older package may declare objects
+            // that a newer installed version removed on purpose, and a declaration this platform
+            // version cannot probe is reported without failing the item.
+            isSchemaIncomplete = isAppliedDefinition
+                && stillMissing.Any(static item => !item.StartsWith("unverifiable ", StringComparison.Ordinal));
+        }
+
         return new PortableModulePackageImportResult(
             definition.ModuleKey,
             definition.DefinitionVersion,
@@ -1471,6 +1563,7 @@ public sealed class PortableModulePackageService
         {
             Warnings = warnings,
             DefinitionSqlError = definitionSqlError,
+            IsSchemaIncomplete = isSchemaIncomplete,
             DefinitionSqlOutcome = await BuildDefinitionSqlOutcomeAsync(
                 definition,
                 saveResult.ModuleDefinitionDocumentId,
@@ -1483,6 +1576,14 @@ public sealed class PortableModulePackageService
                 ct)
         };
     }
+
+    private async Task<IReadOnlyList<string>> GetMissingRequiredObjectsAsync(
+        ModuleDefinitionDocumentEditData definition,
+        CancellationToken ct)
+        => (await _repo.GetMissingRequiredObjectsByScriptKeyAsync(definition.DefinitionJson, ct))
+            .SelectMany(static item => item.Value)
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
 
     /// <summary>
     /// Builds the one sentence that tells apart "the definition's SQL scripts ran",
@@ -1658,6 +1759,7 @@ public sealed class PortableModulePackageService
         var movedExistingToBackup = false;
         var movedArtifactToFinal = false;
         var adoptedExistingContent = false;
+        var keepTempRoot = false;
         var finalPath = string.Empty;
 
         try
@@ -1740,7 +1842,7 @@ public sealed class PortableModulePackageService
                     else
                     {
                         Directory.CreateDirectory(Path.GetDirectoryName(finalPath)!);
-                        MoveFileOrDirectory(package.ArtifactContentPath, finalPath);
+                        MoveFromTemporaryFolder(package.ArtifactContentPath, finalPath);
                         movedArtifactToFinal = true;
                         restoredMissingContent = true;
                     }
@@ -1779,6 +1881,10 @@ public sealed class PortableModulePackageService
                                 existingIdentity.ArtifactId);
                         }
                     }
+
+                    // The restored files match the registered hash, so a later failure must
+                    // leave them in place.
+                    movedArtifactToFinal = false;
 
                     var existingWarning = string.Empty;
                     var configurationFileCount = 0;
@@ -1941,13 +2047,15 @@ public sealed class PortableModulePackageService
                     movedExistingToBackup = true;
                 }
 
-                MoveFileOrDirectory(package.ArtifactContentPath, finalPath);
+                MoveFromTemporaryFolder(package.ArtifactContentPath, finalPath);
                 movedArtifactToFinal = true;
             }
 
             int artifactId;
             try
             {
+                // Not cancellable: the store already holds the new files, and the registered
+                // hash has to follow them.
                 artifactId = await _repo.SaveArtifactAsync(
                     new ArtifactEditData
                     {
@@ -1960,25 +2068,20 @@ public sealed class PortableModulePackageService
                         Sha256 = contentHash,
                         IsEnabled = true
                     },
-                    ct);
+                    CancellationToken.None);
             }
             catch (SqlException ex)
             {
-                if (movedExistingToBackup)
-                {
-                    RestoreExistingArtifactBackup(backupPath, finalPath);
-                }
-                else if (movedArtifactToFinal)
-                {
-                    TryDelete(finalPath);
-                }
-
                 return new PortableModulePackageArtifactImportResult(
                     identity.FileName,
                     "Failed",
-                    $"The artifact metadata could not be saved: {ex.Message}",
+                    RollBackStore($"The artifact metadata could not be saved: {ex.Message}"),
                     null);
             }
+
+            // The saved hash describes the new files, so a later failure must leave them in place.
+            movedExistingToBackup = false;
+            movedArtifactToFinal = false;
 
             var warning = adoptedExistingContent
                 ? "Existing artifact files were adopted because the target path already contained identical content."
@@ -2058,12 +2161,6 @@ public sealed class PortableModulePackageService
                 }
             }
 
-            if (movedExistingToBackup)
-            {
-                TryDelete(backupPath);
-                movedExistingToBackup = false;
-            }
-
             return new PortableModulePackageArtifactImportResult(
                 identity.FileName,
                 existingIdentity is null ? "Imported" : "Replaced",
@@ -2072,20 +2169,121 @@ public sealed class PortableModulePackageService
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException or UnauthorizedAccessException)
         {
-            if (movedExistingToBackup && !string.IsNullOrWhiteSpace(finalPath))
+            if (ex is ArtifactBackupRetainedException)
             {
-                RestoreExistingArtifactBackup(backupPath, finalPath);
-            }
-            else if (movedArtifactToFinal && !string.IsNullOrWhiteSpace(finalPath))
-            {
-                TryDelete(finalPath);
+                keepTempRoot = true;
+                _logger.LogError(
+                    ex,
+                    "The previous artifact files could not be restored after a failed replacement. ArtifactPath={ArtifactPath}, BackupPath={BackupPath}",
+                    finalPath,
+                    backupPath);
             }
 
-            return new PortableModulePackageArtifactImportResult(identity.FileName, "Failed", ex.Message, null);
+            return new PortableModulePackageArtifactImportResult(
+                identity.FileName,
+                "Failed",
+                RollBackStore(ex.Message),
+                null);
+        }
+        catch
+        {
+            RollBackStore(string.Empty);
+            throw;
         }
         finally
         {
-            TryDelete(tempRoot);
+            if (!keepTempRoot)
+            {
+                TryDelete(tempRoot);
+            }
+        }
+
+        // Puts the store back to what omp.Artifacts still describes. Returns the failure
+        // message, extended when the previous files could not be put back.
+        string RollBackStore(string failureMessage)
+        {
+            if (movedExistingToBackup)
+            {
+                movedExistingToBackup = false;
+                movedArtifactToFinal = false;
+                if (TryRestoreExistingArtifactBackup(backupPath, finalPath))
+                {
+                    return failureMessage;
+                }
+
+                keepTempRoot = true;
+                _logger.LogError(
+                    "The previous artifact files could not be restored after a failed replacement. ArtifactPath={ArtifactPath}, BackupPath={BackupPath}",
+                    finalPath,
+                    backupPath);
+                return AppendWarning(failureMessage, BuildRetainedBackupMessage(backupPath));
+            }
+
+            if (movedArtifactToFinal)
+            {
+                movedArtifactToFinal = false;
+                TryDelete(finalPath);
+            }
+
+            return failureMessage;
+        }
+    }
+
+    /// <summary>
+    /// Whether the package ships configuration files that the installed artifact of the same
+    /// version has no row for. The artifact row is committed before its configuration rows, so
+    /// an import that was interrupted in between leaves exactly this state.
+    /// </summary>
+    private async Task<bool> IsPackageConfigurationMissingAsync(
+        QuickImportState quickImportState,
+        ArtifactPackageFile identity,
+        string packagePath,
+        CancellationToken ct)
+    {
+        if (quickImportState.FindSameVersionArtifactId(identity) is not { } artifactId)
+        {
+            return false;
+        }
+
+        var packagePaths = ReadPackageConfigurationPaths(packagePath);
+        if (packagePaths.Count == 0)
+        {
+            return false;
+        }
+
+        var registeredPaths = (await _repo.GetArtifactConfigurationFilesAsync(artifactId, ct))
+            .Select(static file => NormalizeRelativePath(file.RelativePath))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return packagePaths.Any(path => !registeredPaths.Contains(path));
+    }
+
+    private static IReadOnlyList<string> ReadPackageConfigurationPaths(string packagePath)
+    {
+        try
+        {
+            using var archive = ZipFile.OpenRead(packagePath);
+            var manifestEntry = archive.Entries.FirstOrDefault(static entry =>
+                entry.FullName.Equals(ArtifactPackageExtractor.ManifestEntryName, StringComparison.OrdinalIgnoreCase));
+            if (manifestEntry is null || manifestEntry.Length > MaxDefinitionBytes)
+            {
+                return [];
+            }
+
+            using var stream = manifestEntry.Open();
+            if (GetJsonObjectProperty(JsonNode.Parse(stream), "configurationFiles") is not JsonArray files)
+            {
+                return [];
+            }
+
+            return files
+                .Select(static file => NormalizeRelativePath(GetJsonStringProperty(file, "relativePath")))
+                .OfType<string>()
+                .ToArray();
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException or UnauthorizedAccessException)
+        {
+            // An unreadable package cannot complete the installed artifact.
+            return [];
         }
     }
 
@@ -2793,49 +2991,73 @@ public sealed class PortableModulePackageService
     private static string SanitizePathSegment(string value)
         => OmpArtifactNaming.SanitizePathSegment(value);
 
+    /// <summary>
+    /// Moves a registered artifact out of the store. When the move fails, the artifact is
+    /// complete in the store again; if that is not possible, the complete copy stays at
+    /// <paramref name="backupPath"/> and <see cref="ArtifactBackupRetainedException"/> is thrown.
+    /// </summary>
     private static void MoveExistingArtifactToBackup(string finalPath, string backupPath)
     {
         TryDelete(backupPath);
-
-        if (Directory.Exists(finalPath))
+        if (TryMoveWithinVolume(finalPath, backupPath))
         {
-            MoveFileOrDirectory(finalPath, backupPath);
+            return;
         }
-        else if (File.Exists(finalPath))
-        {
-            MoveFileOrDirectory(finalPath, backupPath);
-        }
-    }
 
-    private static void RestoreExistingArtifactBackup(string backupPath, string finalPath)
-    {
+        CopyFileOrDirectory(finalPath, backupPath);
         try
         {
-            if (!Directory.Exists(backupPath) && !File.Exists(backupPath))
+            if (File.Exists(finalPath))
             {
-                return;
-            }
-
-            TryDelete(finalPath);
-            Directory.CreateDirectory(Path.GetDirectoryName(finalPath)!);
-            if (Directory.Exists(backupPath))
-            {
-                MoveFileOrDirectory(backupPath, finalPath);
+                File.Delete(finalPath);
             }
             else
             {
-                MoveFileOrDirectory(backupPath, finalPath);
+                Directory.Delete(finalPath, recursive: true);
             }
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Best effort restoration after a failed replacement.
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // Best effort restoration after a failed replacement.
+            // A recursive delete removes everything it can before it reports a locked file, so
+            // the backup is the only complete copy until the removed files are back.
+            try
+            {
+                CopyMissingFiles(backupPath, finalPath);
+            }
+            catch (Exception copyBackError) when (copyBackError is IOException or UnauthorizedAccessException)
+            {
+                throw new ArtifactBackupRetainedException(
+                    $"{ex.Message} {BuildRetainedBackupMessage(backupPath)}",
+                    ex);
+            }
+
+            TryDelete(backupPath);
+            throw;
         }
     }
+
+    private static bool TryRestoreExistingArtifactBackup(string backupPath, string finalPath)
+    {
+        try
+        {
+            TryDelete(finalPath);
+            if (Directory.Exists(finalPath) || File.Exists(finalPath))
+            {
+                // A copy into what is left would mix the new and the previous files.
+                return false;
+            }
+
+            MoveFromTemporaryFolder(backupPath, finalPath);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    private static string BuildRetainedBackupMessage(string backupPath)
+        => $"The previous artifact files could not be restored to the artifact store. A complete copy is kept in '{backupPath}'.";
 
     private static void TryDelete(string path)
     {
@@ -2860,30 +3082,63 @@ public sealed class PortableModulePackageService
         }
     }
 
-    private static void MoveFileOrDirectory(string source, string destination)
+    /// <summary>
+    /// Moves content out of the temporary import folder. Across volumes the move is complete
+    /// when the copy is: a source that cannot be deleted goes with the temporary folder.
+    /// </summary>
+    private static void MoveFromTemporaryFolder(string source, string destination)
     {
-        if (File.Exists(source))
+        if (TryMoveWithinVolume(source, destination))
         {
-            MoveFile(source, destination);
             return;
         }
 
-        if (!Directory.Exists(source))
+        CopyFileOrDirectory(source, destination);
+        TryDelete(source);
+    }
+
+    /// <summary>
+    /// Moves a path without copying. Returns false when source and destination are on
+    /// different volumes.
+    /// </summary>
+    private static bool TryMoveWithinVolume(string source, string destination)
+    {
+        var isFile = File.Exists(source);
+        if (!isFile && !Directory.Exists(source))
         {
             throw new DirectoryNotFoundException($"Source path was not found: {source}");
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-        if (HaveSameRoot(source, destination))
+        if (!HaveSameRoot(source, destination))
         {
-            Directory.Move(source, destination);
-            return;
+            return false;
         }
 
+        if (isFile)
+        {
+            File.Move(source, destination);
+        }
+        else
+        {
+            Directory.Move(source, destination);
+        }
+
+        return true;
+    }
+
+    private static void CopyFileOrDirectory(string source, string destination)
+    {
         try
         {
-            CopyDirectory(source, destination);
-            Directory.Delete(source, recursive: true);
+            if (File.Exists(source))
+            {
+                File.Copy(source, destination, overwrite: false);
+            }
+            else
+            {
+                CopyDirectory(source, destination);
+            }
         }
         catch
         {
@@ -2892,17 +3147,36 @@ public sealed class PortableModulePackageService
         }
     }
 
-    private static void MoveFile(string source, string destination)
+    /// <summary>
+    /// Copies back the files that a partly completed delete removed from
+    /// <paramref name="target"/>.
+    /// </summary>
+    private static void CopyMissingFiles(string completeCopy, string target)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-        if (HaveSameRoot(source, destination))
+        if (File.Exists(completeCopy))
         {
-            File.Move(source, destination);
+            if (!File.Exists(target))
+            {
+                File.Copy(completeCopy, target, overwrite: false);
+            }
+
             return;
         }
 
-        File.Copy(source, destination, overwrite: false);
-        File.Delete(source);
+        Directory.CreateDirectory(target);
+        foreach (var directory in Directory.EnumerateDirectories(completeCopy, "*", SearchOption.AllDirectories))
+        {
+            Directory.CreateDirectory(Path.Join(target, Path.GetRelativePath(completeCopy, directory)));
+        }
+
+        foreach (var file in Directory.EnumerateFiles(completeCopy, "*", SearchOption.AllDirectories))
+        {
+            var targetFile = Path.Join(target, Path.GetRelativePath(completeCopy, file));
+            if (!File.Exists(targetFile))
+            {
+                File.Copy(file, targetFile, overwrite: false);
+            }
+        }
     }
 
     private static void CopyDirectory(string source, string destination)
@@ -3041,6 +3315,9 @@ public sealed class PortableModulePackageService
     private static string AppendWarning(string current, string next)
         => string.IsNullOrWhiteSpace(current) ? next : current + " " + next;
 
+    private sealed class ArtifactBackupRetainedException(string message, Exception innerException)
+        : IOException(message, innerException);
+
     private sealed record AvailableModuleDefinitionFile(
         string Path,
         ModuleDefinitionSummary? Summary);
@@ -3059,17 +3336,20 @@ public sealed class PortableModulePackageService
     {
         private readonly Dictionary<string, string> _moduleDefinitionVersions;
         private readonly Dictionary<string, string> _artifactVersions;
+        private readonly Dictionary<string, int> _artifactIds;
         private readonly Dictionary<string, string> _hostConfigurationVersions;
         private readonly Dictionary<string, string> _configOverlayVersions;
 
         private QuickImportState(
             Dictionary<string, string> moduleDefinitionVersions,
             Dictionary<string, string> artifactVersions,
+            Dictionary<string, int> artifactIds,
             Dictionary<string, string> hostConfigurationVersions,
             Dictionary<string, string> configOverlayVersions)
         {
             _moduleDefinitionVersions = moduleDefinitionVersions;
             _artifactVersions = artifactVersions;
+            _artifactIds = artifactIds;
             _hostConfigurationVersions = hostConfigurationVersions;
             _configOverlayVersions = configOverlayVersions;
         }
@@ -3083,12 +3363,14 @@ public sealed class PortableModulePackageService
             }
 
             var artifactVersions = new Dictionary<string, string>(StringComparer.Ordinal);
+            var artifactIds = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var row in await repo.GetArtifactsAsync(ct))
             {
                 AddLatest(
                     artifactVersions,
                     BuildKey(row.ModuleKey, row.AppKey, row.PackageType, row.TargetName),
                     row.Version);
+                artifactIds[BuildKey(row.ModuleKey, row.AppKey, row.PackageType, row.TargetName, row.Version)] = row.ArtifactId;
             }
 
             var hostConfigurationVersions = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -3106,6 +3388,7 @@ public sealed class PortableModulePackageService
             return new QuickImportState(
                 moduleDefinitionVersions,
                 artifactVersions,
+                artifactIds,
                 hostConfigurationVersions,
                 configOverlayVersions);
         }
@@ -3136,6 +3419,21 @@ public sealed class PortableModulePackageService
                 artifact.Version,
                 $"artifact {artifact.ModuleKey}/{artifact.AppKey}/{artifact.PackageType}/{artifact.TargetName}",
                 out message);
+
+        /// <summary>
+        /// The installed artifact with exactly the package version, when that is also the
+        /// newest installed version of the app slot. Null when a newer version is installed.
+        /// </summary>
+        public int? FindSameVersionArtifactId(ArtifactPackageFile artifact)
+            => _artifactVersions.TryGetValue(
+                    BuildKey(artifact.ModuleKey, artifact.AppKey, artifact.PackageType, artifact.TargetName),
+                    out var installedVersion)
+                && ArtifactVersionComparer.Compare(installedVersion, artifact.Version) == 0
+                && _artifactIds.TryGetValue(
+                    BuildKey(artifact.ModuleKey, artifact.AppKey, artifact.PackageType, artifact.TargetName, artifact.Version),
+                    out var artifactId)
+                    ? artifactId
+                    : null;
 
         public bool TryGetHostConfigurationSkipMessage(PortableHostConfigurationDocument hostConfiguration, out string message)
             => TryGetSkipMessage(
@@ -3239,6 +3537,12 @@ public sealed record PortableModulePackageImportResult(
     public string? DefinitionSqlError { get; init; }
 
     /// <summary>
+    /// True when this definition is the applied one and objects it requires are still missing
+    /// after its scripts ran. The warnings name the objects.
+    /// </summary>
+    public bool IsSchemaIncomplete { get; init; }
+
+    /// <summary>
     /// One sentence that states what happened to the definition's declared SQL scripts:
     /// how many executed, or the reason none did. Null only when the definition declares
     /// no executable scripts or the SQL failure text already carries the outcome.
@@ -3259,7 +3563,14 @@ public sealed record PortableModulePackageArtifactImportResult(
 
 public sealed record PortableModulePackageExportResult(
     string PackagePath,
-    string FileName);
+    string FileName)
+{
+    /// <summary>
+    /// Historical artifacts of the selected modules that are not in the package because their
+    /// payload is missing. An artifact that is in use fails the export instead.
+    /// </summary>
+    public IReadOnlyList<string> OmittedArtifacts { get; init; } = [];
+}
 
 public sealed record PackageLibraryExportResult(
     string ModuleKey,

@@ -75,7 +75,7 @@ public sealed class ShowModel(
             ContextGuardService.GetCorrelation(profile, result.Redeemed.Fields),
             profile.TargetUrl,
             profile.Method.ToUpperInvariant(),
-            profile.Delivery,
+            profile.Delivery.ToLowerInvariant(),
             result.Redeemed.Fields);
         HeartbeatUrl = Url.Content($"~/context/{context.ContextId}/heartbeat");
         AntiforgeryToken = antiforgery.GetAndStoreTokens(HttpContext).RequestToken ?? string.Empty;

@@ -68,8 +68,18 @@ public sealed class WindowsPrincipalReader
             return [];
         }
 
+        return CollectGroupPrincipals(
+            windowsIdentity.Groups,
+            static sid => (sid.Translate(typeof(NTAccount)) as NTAccount)?.Value);
+    }
+
+    [SupportedOSPlatform("windows")]
+    internal IReadOnlyCollection<string> CollectGroupPrincipals(
+        IEnumerable<IdentityReference> sids,
+        Func<IdentityReference, string?> translateToAccountName)
+    {
         var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var sid in windowsIdentity.Groups)
+        foreach (var sid in sids)
         {
             if (!string.IsNullOrWhiteSpace(sid.Value))
             {
@@ -80,19 +90,18 @@ public sealed class WindowsPrincipalReader
 
             try
             {
-                if (sid.Translate(typeof(NTAccount)) is NTAccount account &&
-                    !string.IsNullOrWhiteSpace(account.Value))
+                var accountName = translateToAccountName(sid);
+                if (!string.IsNullOrWhiteSpace(accountName))
                 {
-                    result.Add(account.Value);
+                    result.Add(accountName);
                 }
             }
-            catch (Exception ex) when (
-                ex is IdentityNotMappedException or UnauthorizedAccessException)
+            catch (SystemException ex)
             {
-                // SID translation depends on Windows account lookup infrastructure and can
-                // fail for unmapped SIDs or access limitations. Keep the SID principal and
-                // log expected readable NTAccount translation failures only. Unexpected
-                // translation exceptions are intentionally not swallowed here.
+                // SID translation depends on Windows account lookup infrastructure. Besides
+                // unmapped SIDs and access limitations, it reports a broken domain trust or an
+                // unreachable domain controller as a plain SystemException. The SID principal
+                // is already collected, so one failed lookup must not stop the sign-in.
                 LogSkippedSidTranslation(ex, sid.Value);
             }
         }

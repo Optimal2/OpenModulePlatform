@@ -78,7 +78,8 @@ BEGIN
         ModuleType = N'HostAppModule',
         SchemaName = N'omp_example_workerapp',
         Description = N'Combined web app and manager-driven worker example module for OpenModulePlatform',
-        IsEnabled = 1,
+        -- IsEnabled is seeded on INSERT only, here and in the updates below; a
+        -- re-run must not turn on what an operator has turned off.
         SortOrder = 410,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleKey = N'example_workerapp';
@@ -111,7 +112,6 @@ BEGIN
     SET DisplayName = N'Example WorkerApp',
         AppType = N'WebApp',
         Description = N'Web app definition for the example manager-driven worker module',
-        IsEnabled = 1,
         SortOrder = 410,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleId = @WorkerModuleId AND AppKey = N'example_workerapp_webapp';
@@ -135,7 +135,6 @@ BEGIN
     SET DisplayName = N'Example Managed Worker',
         AppType = N'Worker',
         Description = N'Manager-driven worker app definition for the example worker module',
-        IsEnabled = 1,
         SortOrder = 411,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleId = @WorkerModuleId AND AppKey = N'example_workerapp_worker';
@@ -187,7 +186,6 @@ BEGIN
     SET RuntimeKind = N'windows-worker-plugin',
         WorkerTypeKey = N'omp.example.workerapp_module',
         PluginRelativePath = N'OpenModulePlatform.Worker.ExampleWorkerAppModule.dll',
-        IsEnabled = 1,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE AppId = @WorkerAppId;
 END
@@ -240,7 +238,6 @@ BEGIN
         ModuleInstanceKey = N'example_workerapp',
         DisplayName = N'Example WorkerApp',
         Description = N'Example module instance with a web app and a manager-driven worker app',
-        IsEnabled = 1,
         SortOrder = 410,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleInstanceId = @WorkerModuleInstanceId;
@@ -331,11 +328,10 @@ BEGIN
         AppInstanceKey = N'example_workerapp_webapp',
         DisplayName = N'Example WorkerApp',
         Description = N'Primary web app instance for the example manager-driven worker module',
-        RoutePath = N'ExampleWorkerAppModule',
-        InstallationName = N'webapp',
-        IsEnabled = 1,
-        IsAllowed = 1,
-        DesiredState = 1,
+        RoutePath = COALESCE(NULLIF(RoutePath, N''), N'ExampleWorkerAppModule'),
+        InstallationName = COALESCE(NULLIF(InstallationName, N''), N'webapp'),
+        -- IsEnabled/IsAllowed/DesiredState are seeded on INSERT only; a re-run
+        -- must not start an app instance an operator has stopped.
         SortOrder = 410,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE AppInstanceId = @WorkerWebAppInstanceId;
@@ -428,21 +424,24 @@ BEGIN
         Description = N'Primary manager-driven worker app instance for the example module',
         InstallPath = NULL,
         InstallationName = N'default',
-        ConfigId = @InitialWorkerConfigId,
-        IsEnabled = 1,
-        IsAllowed = 1,
-        DesiredState = 1,
+        -- ConfigId/IsEnabled/IsAllowed/DesiredState are seeded on INSERT only; a
+        -- re-run must not overwrite what an operator has configured. NULL is a
+        -- valid ConfigId choice (default options).
         SortOrder = 411,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE AppInstanceId = @WorkerAppInstanceId;
 END
 
+-- HostId, ConfigurationJson, IsEnabled, IsAllowed and DesiredState are seeded on
+-- INSERT only; a re-run must not move, reconfigure or start a worker an operator
+-- has placed, configured or stopped. A new row follows the placement of its app
+-- instance: WorkerInstances.HostId overrides that placement, and NULL defers to it.
 MERGE omp.WorkerInstances AS target
 USING
 (
     SELECT @WorkerInstanceId AS WorkerInstanceId,
            @WorkerAppInstanceId AS AppInstanceId,
-           @SampleHostId AS HostId,
+           (SELECT HostId FROM omp.AppInstances WHERE AppInstanceId = @WorkerAppInstanceId) AS HostId,
            N'example_workerapp_worker_default' AS WorkerInstanceKey,
            N'Example WorkerApp Worker Default' AS DisplayName,
            N'Default manager-driven worker process for the example WorkerApp module.' AS Description,
@@ -455,14 +454,9 @@ USING
 ON target.WorkerInstanceId = source.WorkerInstanceId
 WHEN MATCHED THEN
     UPDATE SET AppInstanceId = source.AppInstanceId,
-               HostId = source.HostId,
                WorkerInstanceKey = source.WorkerInstanceKey,
                DisplayName = source.DisplayName,
                Description = source.Description,
-               ConfigurationJson = source.ConfigurationJson,
-               IsEnabled = source.IsEnabled,
-               IsAllowed = source.IsAllowed,
-               DesiredState = source.DesiredState,
                SortOrder = source.SortOrder,
                UpdatedUtc = SYSUTCDATETIME()
 WHEN NOT MATCHED THEN

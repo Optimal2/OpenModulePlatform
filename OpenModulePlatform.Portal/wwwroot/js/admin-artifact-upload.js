@@ -10,10 +10,53 @@
     const relativePath = document.getElementById('Input_RelativePath');
     const tokenPattern = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 
-    const fillBlank = (element, value) => {
-        if (element && !element.value && value) {
-            element.value = value;
+    const fieldStateKey = 'omp.portal.artifactUpload.fieldState';
+    const fields = [appSelect, packageType, targetName, version, relativePath].filter(Boolean);
+    const editedFields = new Set();
+    const filledFields = new Set();
+
+    // Values set by this script raise no events, so these listeners see only the user's edits.
+    fields.forEach(element => {
+        const markEdited = () => editedFields.add(element);
+        element.addEventListener('input', markEdited);
+        element.addEventListener('change', markEdited);
+    });
+
+    // A rejected upload shows the posted values again, but the file must be chosen again.
+    // Remember who set each value, so that the second choice treats them as the first one did.
+    const storedState = JSON.parse(window.sessionStorage.getItem(fieldStateKey) || 'null');
+    window.sessionStorage.removeItem(fieldStateKey);
+    if (storedState && [targetName, version, relativePath].some(element => element?.value)) {
+        fields.filter(element => storedState.edited.includes(element.id))
+            .forEach(element => editedFields.add(element));
+        fields.filter(element => storedState.filled.includes(element.id))
+            .forEach(element => filledFields.add(element));
+    }
+
+    fileInput?.form?.addEventListener('submit', () => {
+        window.sessionStorage.setItem(fieldStateKey, JSON.stringify({
+            edited: Array.from(editedFields, element => element.id),
+            filled: Array.from(filledFields, element => element.id)
+        }));
+    });
+
+    const fillUnlessEdited = (element, value) => {
+        if (!element || (element.value && editedFields.has(element))) {
+            return;
         }
+
+        element.value = value;
+        editedFields.delete(element);
+        filledFields.add(element);
+    };
+
+    const clearFilledFields = () => {
+        filledFields.forEach(element => {
+            if (!editedFields.has(element)) {
+                element.value = '';
+            }
+        });
+        filledFields.clear();
     };
 
     const pathSegment = value =>
@@ -74,30 +117,24 @@
         };
     };
 
-    const selectApp = metadata => {
-        if (!appSelect || appSelect.value) {
-            return;
-        }
-
-        for (const option of appSelect.options) {
-            if ((option.dataset.moduleKey || '').toLowerCase() === metadata.moduleKey.toLowerCase()
-                && (option.dataset.appKey || '').toLowerCase() === metadata.appKey.toLowerCase()) {
-                appSelect.value = option.value;
-                return;
-            }
-        }
-    };
+    const findOptionValue = (select, matches) =>
+        Array.from(select?.options || []).find(matches)?.value || '';
 
     fileInput?.addEventListener('change', () => {
         const metadata = parseMetadata(fileInput.files?.[0]?.name || '');
         if (!metadata) {
+            // The previous file's identity must not be submitted with this file.
+            clearFilledFields();
             return;
         }
 
-        selectApp(metadata);
-        fillBlank(packageType, metadata.packageType);
-        fillBlank(targetName, metadata.targetName);
-        fillBlank(version, metadata.version);
-        fillBlank(relativePath, defaultRelativePath(metadata));
+        fillUnlessEdited(appSelect, findOptionValue(appSelect, option =>
+            (option.dataset.moduleKey || '').toLowerCase() === metadata.moduleKey.toLowerCase()
+            && (option.dataset.appKey || '').toLowerCase() === metadata.appKey.toLowerCase()));
+        fillUnlessEdited(packageType, findOptionValue(packageType, option =>
+            option.value.toLowerCase() === metadata.packageType.toLowerCase()));
+        fillUnlessEdited(targetName, metadata.targetName);
+        fillUnlessEdited(version, metadata.version);
+        fillUnlessEdited(relativePath, defaultRelativePath(metadata));
     });
 })();

@@ -43,15 +43,29 @@ WHEN MATCHED THEN
         RecommendedAction = @recommendedAction,
         SafetyNotes = @safetyNotes,
         ActionJson = @actionJson,
+        -- Seen again means the problem is still there, so every earlier outcome is reopened.
+        -- Only a cleanup that can still run keeps the finding queued.
         Status = CASE
-            WHEN target.Status IN (@cleanupQueuedStatus, @cleanedStatus, @skippedStatus) THEN target.Status
+            WHEN target.Status = @cleanupQueuedStatus AND EXISTS
+            (
+                SELECT 1
+                FROM omp.HostAgentJobs cleanupJob
+                WHERE cleanupJob.HostAgentJobId = target.CleanupHostAgentJobId
+                  AND cleanupJob.Status IN (@pendingJobStatus, @runningJobStatus)
+            ) THEN target.Status
             ELSE @openStatus
         END,
         Severity = @severity,
         Confidence = @confidence,
         DetectedByHostAgentJobId = @detectedByHostAgentJobId,
         ResultMessage = CASE
-            WHEN target.Status IN (@cleanupQueuedStatus, @cleanedStatus, @skippedStatus) THEN target.ResultMessage
+            WHEN target.Status = @cleanupQueuedStatus AND EXISTS
+            (
+                SELECT 1
+                FROM omp.HostAgentJobs cleanupJob
+                WHERE cleanupJob.HostAgentJobId = target.CleanupHostAgentJobId
+                  AND cleanupJob.Status IN (@pendingJobStatus, @runningJobStatus)
+            ) THEN target.ResultMessage
             ELSE NULL
         END,
         LastSeenUtc = @nowUtc,
@@ -113,7 +127,7 @@ WHEN NOT MATCHED THEN
                 Add(cmd, "@scope", SqlDbType.NVarChar, 20, Truncate(finding.Scope, 20));
                 Add(cmd, "@hostId", SqlDbType.UniqueIdentifier, finding.HostId);
                 Add(cmd, "@category", SqlDbType.NVarChar, 100, Truncate(finding.Category, 100));
-                Add(cmd, "@targetKind", SqlDbType.NVarChar, 80, Truncate(finding.TargetKind, 80));
+                Add(cmd, "@targetKind", SqlDbType.NVarChar, 80, Truncate(GetStoredTargetKind(finding.TargetKind), 80));
                 Add(cmd, "@targetIdentifier", SqlDbType.NVarChar, 1000, Truncate(finding.TargetIdentifier, 1000));
                 Add(cmd, "@title", SqlDbType.NVarChar, 300, Truncate(finding.Title, 300));
                 Add(cmd, "@detail", SqlDbType.NVarChar, -1, NullIfWhiteSpace(finding.Detail));
@@ -125,8 +139,8 @@ WHEN NOT MATCHED THEN
                 Add(cmd, "@detectedByHostAgentJobId", SqlDbType.BigInt, detectedByHostAgentJobId);
                 Add(cmd, "@openStatus", SqlDbType.TinyInt, MaintenanceFindingStatuses.Open);
                 Add(cmd, "@cleanupQueuedStatus", SqlDbType.TinyInt, MaintenanceFindingStatuses.CleanupQueued);
-                Add(cmd, "@cleanedStatus", SqlDbType.TinyInt, MaintenanceFindingStatuses.Cleaned);
-                Add(cmd, "@skippedStatus", SqlDbType.TinyInt, MaintenanceFindingStatuses.Skipped);
+                Add(cmd, "@pendingJobStatus", SqlDbType.TinyInt, HostAgentJobStatuses.Pending);
+                Add(cmd, "@runningJobStatus", SqlDbType.TinyInt, HostAgentJobStatuses.Running);
                 await cmd.ExecuteNonQueryAsync(ct);
             }
 
@@ -138,6 +152,13 @@ WHEN NOT MATCHED THEN
             throw;
         }
     }
+
+    // CK_omp_MaintenanceFindings_TargetKind has no OrphanHost value. The target is a row in
+    // omp.Hosts, so it is stored as DatabaseRow; ActionJson carries the kind cleanup acts on.
+    private static string GetStoredTargetKind(string targetKind)
+        => string.Equals(targetKind, MaintenanceTargetKinds.OrphanHost, StringComparison.Ordinal)
+            ? MaintenanceTargetKinds.DatabaseRow
+            : targetKind;
 
     public async Task<bool> EnqueueMaintenanceScanJobAsync(
         string hostKey,
@@ -214,8 +235,8 @@ END;
 DECLARE @nowUtc datetime2(3) = SYSUTCDATETIME();
 DECLARE @openStatus tinyint = 0;
 DECLARE @cleanupQueuedStatus tinyint = 2;
-DECLARE @cleanedStatus tinyint = 3;
-DECLARE @skippedStatus tinyint = 5;
+DECLARE @pendingJobStatus tinyint = 0;
+DECLARE @runningJobStatus tinyint = 1;
 DECLARE @Upserted TABLE(FindingKey nvarchar(450) NOT NULL);
 
 WITH StaleRuntime AS
@@ -297,14 +318,26 @@ WHEN MATCHED THEN
         SafetyNotes = N'The row is inactive, has no active lease, and does not match the currently desired HostAgent service name for the host.',
         ActionJson = source.ActionJson,
         Status = CASE
-                     WHEN target.Status IN (@cleanupQueuedStatus, @cleanedStatus, @skippedStatus) THEN target.Status
+                     WHEN target.Status = @cleanupQueuedStatus AND EXISTS
+                     (
+                         SELECT 1
+                         FROM omp.HostAgentJobs cleanupJob
+                         WHERE cleanupJob.HostAgentJobId = target.CleanupHostAgentJobId
+                           AND cleanupJob.Status IN (@pendingJobStatus, @runningJobStatus)
+                     ) THEN target.Status
                      ELSE @openStatus
                  END,
         Severity = 1,
         Confidence = 90,
         DetectedByHostAgentJobId = @detectedByHostAgentJobId,
         ResultMessage = CASE
-                            WHEN target.Status IN (@cleanupQueuedStatus, @cleanedStatus, @skippedStatus) THEN target.ResultMessage
+                            WHEN target.Status = @cleanupQueuedStatus AND EXISTS
+                            (
+                                SELECT 1
+                                FROM omp.HostAgentJobs cleanupJob
+                                WHERE cleanupJob.HostAgentJobId = target.CleanupHostAgentJobId
+                                  AND cleanupJob.Status IN (@pendingJobStatus, @runningJobStatus)
+                            ) THEN target.ResultMessage
                             ELSE NULL
                         END,
         LastSeenUtc = @nowUtc,
@@ -522,6 +555,50 @@ WHERE MaintenanceFindingId = @maintenanceFindingId;";
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    /// <summary>
+    /// Marks the findings still queued for a cleanup job that has ended as failed. A finding
+    /// that is queued for another job by now is left to that job; the payload's ids only
+    /// match findings without a job reference.
+    /// </summary>
+    public async Task ReleaseQueuedCleanupFindingsAsync(
+        long cleanupHostAgentJobId,
+        IReadOnlyCollection<long> findingIds,
+        string? message,
+        CancellationToken ct)
+    {
+        const string sql = @"
+IF OBJECT_ID(N'omp.MaintenanceFindings', N'U') IS NOT NULL
+    UPDATE omp.MaintenanceFindings
+    SET Status = @failedStatus,
+        CleanupHostAgentJobId = @cleanupHostAgentJobId,
+        ResultMessage = @message,
+        UpdatedUtc = SYSUTCDATETIME()
+    WHERE Status = @cleanupQueuedStatus
+      AND
+      (
+          CleanupHostAgentJobId = @cleanupHostAgentJobId
+          OR
+          (
+              CleanupHostAgentJobId IS NULL
+              AND MaintenanceFindingId IN
+              (
+                  SELECT TRY_CONVERT(bigint, value)
+                  FROM OPENJSON(@findingIdsJson)
+              )
+          )
+      );";
+
+        await using var conn = _db.Create();
+        await conn.OpenAsync(ct);
+        await using var cmd = new SqlCommand(sql, conn);
+        Add(cmd, "@cleanupHostAgentJobId", SqlDbType.BigInt, cleanupHostAgentJobId);
+        Add(cmd, "@findingIdsJson", SqlDbType.NVarChar, -1, JsonSerializer.Serialize(findingIds));
+        Add(cmd, "@message", SqlDbType.NVarChar, -1, NullIfWhiteSpace(message));
+        Add(cmd, "@failedStatus", SqlDbType.TinyInt, MaintenanceFindingStatuses.Failed);
+        Add(cmd, "@cleanupQueuedStatus", SqlDbType.TinyInt, MaintenanceFindingStatuses.CleanupQueued);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
     public async Task<IReadOnlyList<OrphanHostCandidate>> GetOrphanHostCandidatesAsync(
         Guid currentHostId,
         int maxCandidates,
@@ -655,6 +732,18 @@ IF OBJECT_ID(N'omp.HostResourceSamplesDaily', N'U') IS NOT NULL DELETE FROM omp.
 IF OBJECT_ID(N'omp.HostResourceLatest', N'U') IS NOT NULL DELETE FROM omp.HostResourceLatest WHERE HostId = @hostId;
 IF OBJECT_ID(N'omp.HostDeploymentAssignments', N'U') IS NOT NULL DELETE FROM omp.HostDeploymentAssignments WHERE HostId = @hostId;
 IF OBJECT_ID(N'omp.HostDeployments', N'U') IS NOT NULL DELETE FROM omp.HostDeployments WHERE HostId = @hostId;
+-- Findings outlive the jobs that detected or cleaned them, also findings of other hosts and
+-- global ones, so release those references before the host's jobs go.
+IF OBJECT_ID(N'omp.MaintenanceFindings', N'U') IS NOT NULL AND OBJECT_ID(N'omp.HostAgentJobs', N'U') IS NOT NULL
+BEGIN
+    UPDATE omp.MaintenanceFindings
+    SET DetectedByHostAgentJobId = NULL
+    WHERE DetectedByHostAgentJobId IN (SELECT HostAgentJobId FROM omp.HostAgentJobs WHERE HostId = @hostId);
+
+    UPDATE omp.MaintenanceFindings
+    SET CleanupHostAgentJobId = NULL
+    WHERE CleanupHostAgentJobId IN (SELECT HostAgentJobId FROM omp.HostAgentJobs WHERE HostId = @hostId);
+END;
 IF OBJECT_ID(N'omp.HostAgentJobs', N'U') IS NOT NULL DELETE FROM omp.HostAgentJobs WHERE HostId = @hostId;
 
 -- R8-P3-8: omp.WorkerInstances and omp.AppInstances are themselves parents, and this method is

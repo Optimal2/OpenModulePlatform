@@ -26,12 +26,22 @@ public sealed partial class ServerReportQueryRunner
         _logger = logger;
     }
 
-    public async Task<ServerReportResult> ExecuteAsync(ServerReportDefinition definition, CancellationToken ct)
+    public Task<ServerReportResult> ExecuteAsync(ServerReportDefinition definition, CancellationToken ct)
+        => ExecuteAsync(definition, CultureInfo.CurrentCulture, ct);
+
+    /// <summary>
+    /// Runs the report and formats values with <paramref name="formatProvider"/>. Data that is
+    /// parsed by scripts needs the invariant culture; the viewer's culture is for display only.
+    /// </summary>
+    public async Task<ServerReportResult> ExecuteAsync(
+        ServerReportDefinition definition,
+        IFormatProvider formatProvider,
+        CancellationToken ct)
     {
         var results = new List<ServerReportQueryResult>();
         foreach (var query in definition.Queries)
         {
-            results.Add(await ExecuteQueryAsync(query, query.Database ?? definition.Database, ct));
+            results.Add(await ExecuteQueryAsync(query, query.Database ?? definition.Database, formatProvider, ct));
         }
 
         return new ServerReportResult
@@ -44,6 +54,7 @@ public sealed partial class ServerReportQueryRunner
     private async Task<ServerReportQueryResult> ExecuteQueryAsync(
         ServerReportQueryDefinition query,
         string? requestedDatabase,
+        IFormatProvider formatProvider,
         CancellationToken ct)
     {
         var maxRows = GetMaxRows(query.MaxRows);
@@ -100,7 +111,7 @@ public sealed partial class ServerReportQueryRunner
                 {
                     values[i] = rdr.IsDBNull(i)
                         ? null
-                        : FormatValue(rdr.GetValue(i));
+                        : FormatValue(rdr.GetValue(i), formatProvider);
                 }
 
                 rows.Add(values);
@@ -179,13 +190,13 @@ public sealed partial class ServerReportQueryRunner
         return null;
     }
 
-    private static string FormatValue(object value)
+    internal static string FormatValue(object value, IFormatProvider formatProvider)
         => value switch
         {
             DateTime dateTime => dateTime.ToString("u", CultureInfo.InvariantCulture),
             DateTimeOffset dateTimeOffset => dateTimeOffset.ToString("u", CultureInfo.InvariantCulture),
             byte[] bytes => $"[binary {bytes.Length} bytes]",
-            IFormattable formattable => formattable.ToString(null, CultureInfo.CurrentCulture),
+            IFormattable formattable => formattable.ToString(null, formatProvider),
             _ => value.ToString() ?? string.Empty
         };
 

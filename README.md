@@ -84,7 +84,7 @@ flowchart LR
     end
 
     sql[("SQL Server<br/>database OpenModulePlatform<br/>schema omp")]
-    store[("Central artifact store<br/>HostAgent:CentralArtifactRoot<br/>Portal: ArtifactStoreRoot")]
+    store[("Central artifact store<br/>HostAgent:CentralArtifactRoot<br/>Portal: ArtifactUpload:ArtifactStoreRoot")]
     importdir[/"Import folder<br/>HostAgent:ArtifactZipImport:ImportPath"/]
 
     user --> portal
@@ -108,7 +108,7 @@ flowchart LR
 ```
 
 Derived from: `OpenModulePlatform.Portal/Program.cs` and `appsettings.json`
-(`ConnectionStrings:OmpDb`, `ArtifactStoreRoot`);
+(`ConnectionStrings:OmpDb`, `ArtifactUpload:ArtifactStoreRoot`);
 `OpenModulePlatform.HostAgent.WindowsService/Program.cs` and `appsettings.json`
 (`HostAgent:RefreshSeconds`, `CentralArtifactRoot`, `LocalArtifactCacheRoot`,
 `ArtifactZipImport`); `OpenModulePlatform.HostAgent.Runtime/Services/WebAppDeploymentService.cs`
@@ -179,8 +179,9 @@ Derived from: `scripts/omp/build-universal-package.ps1`,
 [docs/UNIVERSAL_MODULE_PACKAGES.md](docs/UNIVERSAL_MODULE_PACKAGES.md).
 
 Two rules follow from the version gate. A module-definition change that alters
-SQL must bump `definitionVersion` in the same commit; otherwise an import skips
-the new SQL. And a package with an older definition than the one installed does
+SQL must bump `definitionVersion` in the same commit; otherwise an unattended
+HostAgent import fails, because the same version already exists with different
+content. And a package with an older definition than the one installed does
 not downgrade it — it only fills in missing compatible objects (see
 [AGENTS.md](AGENTS.md) and [docs/MODULE_DEFINITIONS.md](docs/MODULE_DEFINITIONS.md)).
 
@@ -270,6 +271,8 @@ The supported path is the HostAgent-first installer:
    bootstrap Portal administrator principal, and the paths under `hostAgent`
    (defaults: service `OMP.HostAgent`, IIS site `OpenModulePlatform` on port
    `8088`, artifact store `ArtifactStore` and cache `ArtifactCache` under the OMP root on drive C).
+   The sample does not create the database: create an empty one first, or set
+   `sql.createDatabase` to `true`.
 2. Build the installer runner:
    ```powershell
    .\scripts\deployment\update-installer-runner-only.ps1 -PackageRoot .\installer
@@ -314,10 +317,10 @@ metadata is imported from `context_guard.module-definition.json`. See
 | Setting | Where | Meaning |
 | --- | --- | --- |
 | `ConnectionStrings:OmpDb` | Portal, Auth, HostAgent, WorkerManager `appsettings.json` | The OMP database. |
-| `ArtifactStoreRoot` | Portal | Central artifact store used by Portal import/export. |
+| `ArtifactUpload:ArtifactStoreRoot` | Portal | Central artifact store used by Portal import/export. |
 | `HostAgent:HostKey` | HostAgent | Row in `omp.Hosts` this agent acts for. |
 | `HostAgent:RefreshSeconds` | HostAgent | Poll interval, default `30`. |
-| `HostAgent:CentralArtifactRoot` / `LocalArtifactCacheRoot` | HostAgent | Artifact source and per-host cache; both required. |
+| `HostAgent:CentralArtifactRoot` / `LocalArtifactCacheRoot` | HostAgent | Artifact source and per-host cache; both required. When the installer profile leaves the cache path blank, the installer writes an `ArtifactCache` folder below the HostAgent service folder, unless `hostAgent.appSettings` in the profile sets a value. |
 | `HostAgent:ArtifactZipImport` | HostAgent | Import folder (`IsEnabled`, `ImportPath`, `ProcessedPath`, `FailedPath`). Off by default. |
 | `HostAgent:SystemLogRetentionDays` | HostAgent | Pruning of `omp.SystemLog`, default 90. |
 
@@ -359,10 +362,11 @@ Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## Versions
 
-`omp-components.json` is the version source: `repositoryVersion` is bumped on
-every push by `scripts/omp/push-with-rebump.ps1`, and each deployable component
-(Portal, Auth, HostAgent, Sentinel, WorkerManager, WorkerProcessHost, the
-modules) has its own version. Bump with `scripts/omp/bump-version.ps1`. The
+`omp-components.json` is the version source: it holds `repositoryVersion`, and
+each deployable component (Portal, Auth, HostAgent, Sentinel, WorkerManager,
+WorkerProcessHost, the modules) has its own version. Bump both with
+`scripts/omp/bump-version.ps1` before pushing; `scripts/omp/push-with-rebump.ps1`
+only redoes an existing component bump when origin has moved. The
 assembly version in `Directory.Build.props` is intentionally static. Release
 history: [CHANGELOG.md](CHANGELOG.md); versioning policy:
 [docs/VERSIONING_AND_IDENTITIES.md](docs/VERSIONING_AND_IDENTITIES.md) and

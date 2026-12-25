@@ -18,32 +18,47 @@ public static class AlreadyInstalledDetector
         => hostAgentServiceExists || installRootContainsHostAgent;
 
     /// <summary>
-    /// Gathers the facts for the matched profile: does the profile's HostAgent
-    /// service exist (configured name or the versioned name the install chain
-    /// would use), and does the install root already contain a HostAgent.
+    /// Gathers the facts for the matched profile: does a HostAgent service of any
+    /// version exist, and does the install path or a versioned HostAgent folder
+    /// under the services root already contain a HostAgent.
     /// </summary>
     public static bool IsAlreadyInstalled(BootstrapConfig config)
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            return false;
-        }
+        => OperatingSystem.IsWindows()
+            && IsAlreadyInstalled(config, InstallationEngine.EnumerateWindowsServiceNames);
 
+    internal static bool IsAlreadyInstalled(BootstrapConfig config, Func<IEnumerable<string>> enumerateServiceNames)
+    {
         var hostAgent = config.HostAgent;
         var serviceName = hostAgent.ServiceName?.Trim() ?? string.Empty;
         var installPath = hostAgent.InstallPath?.Trim() ?? string.Empty;
+        IReadOnlySet<string> serviceNamePrefixes = new HashSet<string>();
+        var candidatePaths = new List<string> { installPath };
         if (hostAgent.Enabled && !string.IsNullOrWhiteSpace(serviceName) && !string.IsNullOrWhiteSpace(installPath))
         {
             var identity = InstallationEngine.ResolveBootstrapHostAgentServiceIdentity(config);
-            serviceName = string.IsNullOrWhiteSpace(identity.ServiceName) ? serviceName : identity.ServiceName;
-            installPath = string.IsNullOrWhiteSpace(identity.InstallPath) ? installPath : identity.InstallPath;
+            serviceNamePrefixes = InstallationEngine.GetKnownHostAgentServiceNamePrefixes(identity.ServiceNamePrefix);
+            candidatePaths.Add(identity.InstallPath);
+            candidatePaths.AddRange(EnumerateVersionedInstallPaths(hostAgent.ServicesRoot, installPath));
         }
 
+        var installRootContainsHostAgent = candidatePaths.Any(static path =>
+            !string.IsNullOrWhiteSpace(path)
+            && File.Exists(Path.Join(path, InstallationEngine.HostAgentWindowsServiceExecutableName)));
         var serviceExists = !string.IsNullOrWhiteSpace(serviceName)
-            && InstallationEngine.ServiceExists(serviceName);
-        var installRootContainsHostAgent = !string.IsNullOrWhiteSpace(installPath)
-            && File.Exists(Path.Join(installPath, "OpenModulePlatform.HostAgent.WindowsService.exe"));
+            && enumerateServiceNames().Any(name =>
+                name.Equals(serviceName, StringComparison.OrdinalIgnoreCase)
+                || InstallationEngine.IsKnownHostAgentServiceName(name, serviceNamePrefixes));
 
         return IsAlreadyInstalled(serviceExists, installRootContainsHostAgent);
+    }
+
+    private static IEnumerable<string> EnumerateVersionedInstallPaths(string? servicesRoot, string installPath)
+    {
+        var root = string.IsNullOrWhiteSpace(servicesRoot)
+            ? Path.GetDirectoryName(Path.GetFullPath(installPath))
+            : Path.GetFullPath(servicesRoot.Trim());
+        return Directory.Exists(root)
+            ? Directory.EnumerateDirectories(root, "HostAgent-*")
+            : [];
     }
 }

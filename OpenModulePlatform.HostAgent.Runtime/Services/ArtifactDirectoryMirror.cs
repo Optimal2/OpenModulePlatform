@@ -144,6 +144,9 @@ internal static class ArtifactDirectoryMirror
             IgnoreInaccessible = true,
         };
 
+        // Decide first, delete second: the source can be a network share, and nothing is
+        // stale until the whole comparison has completed against a reachable source.
+        var staleFiles = new List<string>();
         foreach (var file in Directory.EnumerateFiles(targetDirectory, "*", enumerationOptions))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -157,10 +160,20 @@ internal static class ArtifactDirectoryMirror
                 sourceDirectory,
                 relative,
                 "Artifact source file path");
-            if (!File.Exists(source))
+            if (!SourceEntryExists(source, isDirectory: false))
             {
-                DeleteFileWithRetry(file, cancellationToken);
+                staleFiles.Add(file);
             }
+        }
+
+        if (staleFiles.Count > 0)
+        {
+            EnsureSourceRootReachable(sourceDirectory);
+        }
+
+        foreach (var file in staleFiles)
+        {
+            DeleteFileWithRetry(file, cancellationToken);
         }
 
         var directories = Directory.EnumerateDirectories(targetDirectory, "*", enumerationOptions)
@@ -180,10 +193,45 @@ internal static class ArtifactDirectoryMirror
                 sourceDirectory,
                 relative,
                 "Artifact source directory");
-            if (!Directory.Exists(source) && !Directory.EnumerateFileSystemEntries(directory).Any())
+            if (!SourceEntryExists(source, isDirectory: true)
+                && !Directory.EnumerateFileSystemEntries(directory).Any())
             {
+                EnsureSourceRootReachable(sourceDirectory);
                 DeleteDirectoryWithRetry(directory, cancellationToken);
             }
+        }
+    }
+
+    /// <summary>
+    /// False only when the file system answers that the entry does not exist.
+    /// <see cref="File.Exists"/> and <see cref="Directory.Exists"/> also return false for
+    /// network and access errors, which prove nothing about the entry; here those errors
+    /// propagate so the mirror fails without deleting the target copy.
+    /// </summary>
+    private static bool SourceEntryExists(string path, bool isDirectory)
+    {
+        try
+        {
+            return File.GetAttributes(path).HasFlag(FileAttributes.Directory) == isDirectory;
+        }
+        catch (FileNotFoundException)
+        {
+            return false;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    // An unreachable root can also be reported as "path not found" for its entries, so a
+    // missing entry counts as removed only while the root itself still answers.
+    private static void EnsureSourceRootReachable(string sourceDirectory)
+    {
+        if (!Directory.Exists(sourceDirectory))
+        {
+            throw new DirectoryNotFoundException(
+                $"The mirror source became unavailable, so no stale target entries were deleted: '{sourceDirectory}'.");
         }
     }
 

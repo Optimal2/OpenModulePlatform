@@ -14,8 +14,8 @@ eight OMP+ODV .NET repositories (source code only; `bin/`, `obj/`,
 `artifacts/`, `node_modules/`, `dist/` and other build output were excluded
 from the audit). It is the DI counterpart to `configuration.md`,
 `logging.md` and `unit-testing.md`; options-binding details cross-reference
-`configuration.md`, which this audit supersedes where the two disagree
-(options validation has been added to several repos since that audit).
+`configuration.md`, whose options-validation rows were re-measured on
+2026-08-27; where the two disagree, current source is authoritative.
 
 Audited repositories (all under the local workspace root, all .NET 10):
 
@@ -446,24 +446,23 @@ registrations.
 
 | Repo | Registration location | Lifetimes | Extension methods | Hosted services | Options pattern | HTTP clients |
 |---|---|---|---|---|---|---|
-| OpenModulePlatform | Hub extension (`OmpWebHostingExtensions`) + inline per host | Scoped web services + singleton infra; services all-singleton; 1 transient (`IClaimsTransformation`) | `AddOmp*`/`UseOmp*` on `WebApplicationBuilder`/`IServiceCollection` in `Extensions/` | 5 `BackgroundService` (push dispatcher, WorkerManager, WorkerProcess, HostAgent ×2, MaintenanceScan) | `ValidateOnStart` for web options and all three service settings (validators adapt the retained `Validate()` rules); `IOptionsMonitor` in long-lived services | Named clients in HostAgent only (`"PortalHealth"` ×2) |
+| OpenModulePlatform | Hub extension (`OmpWebHostingExtensions`) + inline per host | Scoped web services + singleton infra; services all-singleton; 1 transient (`IClaimsTransformation`) | `AddOmp*`/`UseOmp*` on `WebApplicationBuilder`/`IServiceCollection` in `Extensions/` | 9 `BackgroundService` (push dispatcher, performance telemetry, WorkerManager, WorkerProcess, HostAgent ×2, RuntimeDirectoryMonitor, MaintenanceScan, SystemLogRetention) | `ValidateOnStart` for web options and all three service settings (validators adapt the retained `Validate()` rules); `IOptionsMonitor` in long-lived services | Named clients in HostAgent only (`"PortalHealth"` ×2) |
 | Contoso | Module extension (`AddContosoServices`) + thin `Program.cs` | All singleton (3) | `AddContosoServices` (`DependencyInjection/`) | None | OMP-validated `WebAppOptions`; `OpenDocViewerOptions` validated; worker manual binding + startup `Validate()` | None |
-| Fabrikam | Inline per host + shared options extension | All singleton; concrete+interface forwarding in Service only | `AddFabrikamOptions` (`*OptionsServiceCollectionExtensions.cs`) | 1 (`FabrikamWorker`) | `AddOptions+Bind+ValidateOnStart` + `IValidateOptions<T>` — exemplary | None |
-| Northwind | Inline, **duplicated block** across 2 hosts | All singleton; concrete+interface forwarding in Service only | `AddNorthwindOptions` (same convention as Fabrikam) | 1 (`NorthwindWorker`) | `AddOptions+Bind+ValidateOnStart` + `IValidateOptions<T>`; eager `.Value` snapshots defeat `reloadOnChange` | None |
+| Fabrikam | Inline per host + shared options extension | All singleton; concrete+interface forwarding in both hosts | `AddFabrikamOptions` (`*OptionsServiceCollectionExtensions.cs`) | 1 (`FabrikamWorker`) | `AddOptions+Bind+ValidateOnStart` + `IValidateOptions<T>` — exemplary | None |
+| Northwind | Shared runtime extension (`AddNorthwindRuntime`) called from both hosts + inline per host | All singleton; concrete+interface forwarding in both hosts | `AddNorthwindRuntime`; `AddNorthwindOptions` (same convention as Fabrikam) | 1 (`NorthwindWorker`) | `AddOptions+Bind+ValidateOnStart` + `IValidateOptions<T>` | None |
 | AdventureWorks | Inline `Program.cs` | Scoped data services + singleton infra (OMP-web mix) | None (endpoint-mapping ext only) | None (imperative startup migration) | `AddOptions+Bind+ValidateOnStart` + `IValidateOptions<T>`; deliberate `IOptions`/`IOptionsMonitor` split | None |
 | Tailwind | Inline `Program.cs` | Interface-based; scoped data layer + singleton stores | None in repo | None | `AddOptions+Bind+Validate(...)+ValidateOnStart` (delegates) for both module options | None |
-| Globex | **Module extension** `AddGlobexApplication` + small inline per host | 12 singletons (extension) + 2 scoped (Web) | `AddGlobexApplication` (`DependencyInjection/{X}ServiceCollectionExtensions.cs`) | 1 (`WorkOrderBackgroundService`) | `ValidateOnStart` for 4 types; `BackendOptions` unvalidated **and dead** | None |
-| ODVGateway | Inline `Program.cs` only | All singleton (9) | None | None | `Configure<T>` + manual pre-build validation; no `ValidateOnStart`; mixed `IOptions`/`IOptionsMonitor` | 1 named client, unconfigured |
+| Globex | **Module extension** `AddGlobexApplication` + small inline per host | 12 singletons (extension) + 2 scoped (Web) | `AddGlobexApplication` (`DependencyInjection/{X}ServiceCollectionExtensions.cs`) | 1 (`WorkOrderBackgroundService`) | `ValidateOnStart` for all 6 types (4 in the extension, 2 in Web) | None |
+| ODVGateway | Inline `Program.cs` only | All singleton (9) | None | None | `Configure<T>` + manual pre-build validation; no `ValidateOnStart`; mixed `IOptions`/`IOptionsMonitor` | 1 named client with a configured primary handler, no client timeout |
 
 Key divergences:
 
-1. **Three registration styles coexist.** (a) Centralized extension:
+1. **Two registration styles coexist.** (a) Centralized extension:
    OMP Web.Shared (`AddOmpWebDefaults`), Globex (`AddGlobexApplication`),
-   Contoso (`AddContosoServices`), Fabrikam/Northwind
-   (options-only extensions). (b) Fully inline
+   Contoso (`AddContosoServices`), Northwind (`AddNorthwindRuntime`),
+   Fabrikam (options-only extension). (b) Fully inline
    `Program.cs`: AdventureWorks, Tailwind, ODVGateway,
-   and all OMP service hosts. (c) Duplicated inline blocks across sibling
-   hosts: Northwind (Web/Service share an identical block).
+   and all OMP service hosts.
 2. **Lifetime philosophy splits the fleet.** Scoped per-request data
    access (OMP web, AdventureWorks, Tailwind) vs all-singleton with
    stateless services and per-call connections (Contoso, Fabrikam,
@@ -471,43 +470,42 @@ Key divergences:
    internally consistent and free of captive dependencies, but a module
    copying patterns across repos can pick the wrong one for its shape.
 3. **Concrete vs interface registration is inconsistent even within one
-   repo.** Fabrikam and Northwind register interfaces (with
-   forwarding) only in their Service hosts while their Web hosts inject
-   concretes; Contoso/Globex inject concretes everywhere;
+   repo.** Fabrikam and Northwind register the concrete type and forward
+   the interface in both hosts, but Fabrikam's Web pages and services mix
+   interface and concrete injection; Contoso/Globex inject concretes everywhere;
    Tailwind/AdventureWorks are interface-based throughout.
 4. **Options validation coverage is the widest gap.** `ValidateOnStart` is
    present for: OMP `WebAppOptions`, `OmpAuthOptions`,
-   `ArtifactUploadOptions`, `ContentWebAppModuleOptions`, all OMP service
+   `ContentWebAppModuleOptions`, all OMP service
    settings (`HostAgentSettings`, `WorkerManagerSettings`,
    `WorkerProcessSettings` — singleton `IValidateOptions<T>` adapters over
    the retained `Validate()` methods the no-DI Bootstrapper still calls
    directly), Fabrikam, Northwind, AdventureWorks, Tailwind,
-   Globex (4 of 5 types), Contoso (`OpenDocViewerOptions`; its
+   Globex, Contoso (`OpenDocViewerOptions`; its
    `HostAgentRpcOptions` keeps manual binding with `Validate()` at worker
    startup).
    Missing for: OMP push-event options (deliberate — out-of-range values
-   are clamped via `Effective*` properties) and ODVGateway (manual
+   are clamped via `Effective*` properties), Portal's
+   `ArtifactUploadOptions` (deliberate — no validation rules) and ODVGateway (manual
    pre-build check for trusted roots only; silent clamps elsewhere).
 5. **`IOptions<T>` vs `IOptionsMonitor<T>` drift.** Lone `IOptions<T>`
    consumers in monitor-based services (`ContentTypeMapper.cs:10` in
    ODVGateway); `WorkerProcessHostedService.cs:31` keeps `IOptions<T>`
-   deliberately (settings are static for the child-process lifetime);
-   Northwind snapshots `.Value` everywhere despite
-   `reloadOnChange: true` on its JSON overlays.
+   deliberately (settings are static for the child-process lifetime).
 6. **HTTP clients barely exist.** Only OMP HostAgent (two named clients,
-   one with a custom TLS handler) and ODVGateway (one named client with no
-   configuration). Every other repo has no outbound HTTP.
+   one with a custom TLS handler) and ODVGateway (one named client with
+   a configured primary handler but no client timeout). Every other repo has no outbound HTTP.
 7. **Extension naming has three local conventions** — `AddOmp*`
    (platform), `Add<Feature>Options` in
    `<Feature>OptionsServiceCollectionExtensions.cs` (Fabrikam,
    Northwind), `Add{Product}Application` in
    `DependencyInjection/{X}ServiceCollectionExtensions.cs` (Globex) —
    plus repos with no extensions at all.
-8. **Notable single-instance smells:** Globex's dead `BackendOptions`
-   registration; AdventureWorks's duplicated `AddMemoryCache()`;
-   ODVGateway's unconfigured named HttpClient. (Resolved: Contoso's
-   `SqlConnectionFactory` name collision — renamed to
-   `ContosoConnectionFactory`.)
+8. **Notable single-instance smells:** AdventureWorks's duplicated
+   `AddMemoryCache()`; ODVGateway's named HttpClient without a client
+   timeout. (Resolved: Contoso's `SqlConnectionFactory` name collision —
+   renamed to `ContosoConnectionFactory`; Globex's dead `BackendOptions`
+   registration — removed.)
 
 ## 3. Recommended standard pattern
 
@@ -536,7 +534,7 @@ host shape.
   extension from the shared Runtime/Application library, plus
   `AddHostedService<{Module}Worker>()`. Both hosts of a module must share
   the extension so registration blocks are never duplicated
-  (Northwind is the counter-example today).
+  (Northwind's `AddNorthwindRuntime` is the reference).
 - **Extension placement and naming:** put extensions in the module's
   Runtime/Application library (so every host can call them), in a file
   named `{Module}ServiceCollectionExtensions.cs` (optionally under a
@@ -626,11 +624,13 @@ SPI, HostAgent) already teaches.
 ### OpenModulePlatform (Low)
 
 - Current: `ValidateOnStart` for `WebAppOptions`, `OmpAuthOptions`,
-  `ArtifactUploadOptions`, `ContentWebAppModuleOptions` and all three
+  `ContentWebAppModuleOptions` and all three
   service settings (`HostAgentSettings`, `WorkerManagerSettings`,
   `WorkerProcessSettings` — singleton `IValidateOptions<T>` adapters over
   the retained `Validate()` methods, which the no-DI Bootstrapper still
-  calls directly); `WorkerProcessHostedService` keeps a deliberate
+  calls directly); `ArtifactUploadOptions` is bound without
+  `ValidateOnStart` because it has no validation rules;
+  `WorkerProcessHostedService` keeps a deliberate
   `IOptions<T>` snapshot (settings are static for the child-process
   lifetime); Portal keeps ~20 inline registrations.
 - Migration (high-level): optionally extract Portal's inline block into
@@ -658,23 +658,23 @@ SPI, HostAgent) already teaches.
 
 ### Fabrikam (Low)
 
-- Current: exemplary options pattern; only inconsistency is
-  interface-forwarding in Service vs concrete-only injection in Web.
-- Migration: pick one style (concrete-only is fine given fakes exist) and
-  apply to both hosts; optionally fold the two singleton registrations
-  into `AddFabrikamServices`.
+- Current: exemplary options pattern; both hosts register the concrete
+  type and forward the interface; Web pages and services still mix
+  interface and concrete injection.
+- Migration: extend `IFabrikamRepository` with the report-job and delivery
+  members the remaining pages and services use and inject it there, or
+  document that these deliberately take the concrete type; optionally fold
+  the registrations shared by both hosts into `AddFabrikamServices`.
 - Priority: Low.
 
 ### Northwind (Low)
 
-- Current: identical registration block duplicated across Web and Service;
-  eager `.Value` snapshots make `reloadOnChange` inert; same
-  concrete/interface split as Fabrikam.
-- Migration: extract `AddNorthwindRuntime` in `Northwind.Runtime`
-  and call it from both hosts; either switch long-lived consumers to
-  `IOptionsMonitor<T>` or drop `reloadOnChange: true`; unify
-  concrete/interface style.
-- Priority: Low.
+- Current: `AddNorthwindRuntime` in `Northwind.Runtime` registers options,
+  connection factory and repository (concrete plus forwarded interface)
+  and is called from both hosts; the JSON overlay does not set
+  `reloadOnChange: true`.
+- Migration: none remaining.
+- Priority: Low (complete).
 
 ### AdventureWorks (Low)
 
@@ -695,27 +695,27 @@ SPI, HostAgent) already teaches.
   read through the bound options.
 - Priority: Low.
 
-### Globex (Medium)
+### Globex (Low)
 
 - Current: the model repo for module extensions (`AddGlobexApplication`);
-  validation on 4 of 5 options types; `BackendOptions` is unvalidated and
-  dead; scoped web services depend only on singletons (deliberate but
-  unremarked).
-- Migration: delete the dead `BackendOptions` registration (or wire and
-  validate it); add `ValidateOnStart` if it is revived; document why
+  all options types are validated with `ValidateOnStart` in the
+  application extension and the web host; scoped web services depend only
+  on singletons (deliberate but unremarked).
+- Migration: document why
   `GlobexDataService`/`GlobexUserNameResolver` are scoped.
-- Priority: Medium (dead config misleads operators; otherwise low).
+- Priority: Low.
 
 ### ODVGateway (Low)
 
 - Current: manual pre-build validation covers only trusted roots; numeric
   limits silently clamp; one `IOptions<T>` island among
-  `IOptionsMonitor<T>` consumers; named HttpClient registered without any
-  configuration.
+  `IOptionsMonitor<T>` consumers; named HttpClient registered with a
+  primary handler (no cookies, no automatic redirects) but no client
+  timeout.
 - Migration: move the manual validation into
   `IValidateOptions<ODVGatewayOptions>` + `ValidateOnStart`, and replace
   silent clamps with validation failures where a clamp could hide
   misconfiguration; align `ContentTypeMapper` on `IOptionsMonitor<T>`;
-  configure the `"ODVGateway.RemoteInline"` client (timeout, handler
-  limits) at registration.
+  set the `"ODVGateway.RemoteInline"` client timeout at registration, and
+  keep the handler's `UseCookies = false` and `AllowAutoRedirect = false`.
 - Priority: Low.

@@ -57,7 +57,7 @@ public static class AppLinkBuilder
         {
             if (Uri.TryCreate(routePath, UriKind.Absolute, out var absoluteRoute))
             {
-                return IsAllowedAbsoluteHref(absoluteRoute) ? absoluteRoute.ToString() : null;
+                return IsAllowedAbsoluteHref(absoluteRoute) ? absoluteRoute.AbsoluteUri : null;
             }
 
             var hostRoot = ResolveHostRoot(request, app);
@@ -73,7 +73,7 @@ public static class AppLinkBuilder
             // not smuggle in a scheme or a protocol-relative //host (R7-S1).
             if (Uri.TryCreate(publicUrl, UriKind.Absolute, out var absolutePublicUrl))
             {
-                return IsAllowedAbsoluteHref(absolutePublicUrl) ? absolutePublicUrl.ToString() : null;
+                return IsAllowedAbsoluteHref(absolutePublicUrl) ? absolutePublicUrl.AbsoluteUri : null;
             }
 
             if (publicUrl.StartsWith("//", StringComparison.Ordinal)

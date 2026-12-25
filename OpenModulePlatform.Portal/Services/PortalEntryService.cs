@@ -1072,7 +1072,7 @@ ORDER BY pe.default_sort_order,
         var trimmed = targetUrl.Trim();
         if (Uri.TryCreate(trimmed, UriKind.Absolute, out var absoluteUri))
         {
-            return OmpUrlSafety.IsAllowedAbsoluteScheme(absoluteUri) ? absoluteUri.ToString() : null;
+            return OmpUrlSafety.IsAllowedAbsoluteScheme(absoluteUri) ? absoluteUri.AbsoluteUri : null;
         }
 
         if (!OmpUrlSafety.IsSafeRelativeHref(trimmed))

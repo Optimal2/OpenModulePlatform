@@ -53,7 +53,7 @@ for the project names alone will not find them:
 
 The worker component is also the repository's only live example of the host-contract floor:
 it declares `minWorkerHostVersion` in `omp-components.json`, which Check 4b of
-`scripts/omp/validate-component-versions.ps1:579` validates and
+`scripts/omp/validate-component-versions.ps1` validates and
 `OpenModulePlatform.WorkerProcessHost` enforces at load time.
 
 This example shows how a neutral OMP module can expose a web administration surface while running its background processing through the worker manager and child host.
@@ -195,7 +195,8 @@ one of: `Unauthorized`, `InvalidRequest`, `AppNotFound`, `NotAWorkerApp`,
 `ModuleInstanceUnresolved`, `TemplateMismatch`, `InstallationNameUnresolved`,
 `NoCompatibleArtifact`, `IncompatibleArtifact`, `HostNotFound`, `HostDisabled`,
 `HostOutsideInstallation` (the host belongs to another `omp.Instances` row),
-`HostAgentRpcUnavailable`, `KeyCollision` (the key is used by a host-bound
+`HostAgentRpcUnavailable`, `HostConfigurationInvalid` (the host's active host
+configuration cannot be read), `KeyCollision` (the key is used by a host-bound
 instance or another app), `Busy` (the lock timed out behind another call), and
 `LockFailed` (SQL Server refused the lock as a deadlock victim, a cancellation or
 an error; retrying is safe).

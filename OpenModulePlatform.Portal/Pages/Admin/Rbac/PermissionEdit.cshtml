@@ -52,7 +52,7 @@
         method="post"
         asp-page-handler="Delete"
         class="card danger-zone"
-        data-omp-confirm="@L["Delete this permission? Role links will also be removed."]"
+        data-omp-confirm="@L["Delete this permission? Role links will also be removed. Widgets and apps left without a rule become visible to Portal administrators only."]"
         data-omp-confirm-ok="@L["Delete"]"
         data-omp-confirm-cancel="@L["Cancel"]">
         <input type="hidden" asp-for="Input.PermissionId" />

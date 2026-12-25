@@ -126,14 +126,18 @@ path, and warnings also go to `omp.SystemLog` when that target is configured:
 The restart message template in `ServiceAppDeploymentService.cs` is exactly:
 
 ```text
-Service app reconcile detected a missing .NET runtime directory and will restart the managed service. AppInstanceId={AppInstanceId}, ServiceName={ServiceName}, ProcessId={ProcessId}, RuntimeDirectory={RuntimeDirectory}, Attempt={Attempt}
+Service app reconcile detected a {RuntimeFault} and will restart the managed service. AppInstanceId={AppInstanceId}, ServiceName={ServiceName}, ProcessId={ProcessId}, RuntimeDirectory={RuntimeDirectory}, Reason={Reason}, Attempt={Attempt}
 ```
+
+`{RuntimeFault}` is `missing .NET runtime directory` in this line. An incomplete
+directory does not trigger a restart; it logs a separate warning that begins
+`Service app reconcile detected an incomplete .NET runtime directory and will not restart the managed service.`
 
 When the shared attempt ledger reaches its limit, the exact warning template
 is:
 
 ```text
-Service app reconcile will not restart a service because the crash-loop threshold has been reached. AppInstanceId={AppInstanceId}, ServiceName={ServiceName}, ProcessId={ProcessId}, Attempts={Attempts}, MissingRuntimeDirectory={MissingRuntimeDirectory}
+Service app reconcile will not restart a service because the crash-loop threshold has been reached. AppInstanceId={AppInstanceId}, ServiceName={ServiceName}, ProcessId={ProcessId}, Attempts={Attempts}, MissingRuntimeDirectory={MissingRuntimeDirectory}, Reason={Reason}
 ```
 
 The accompanying persistent deployment diagnostic for the runtime fault is:

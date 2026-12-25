@@ -90,14 +90,12 @@ Excluded directories: `bin/`, `obj/`, `artifacts/`, `node_modules/`, `dist/`.
 - **`Directory.Build.props`** — present. Sets `Nullable` `enable` (`:3`), `ImplicitUsings` `enable` (`:4`), `AnalysisLevel` `latest` (`:5`), `TreatWarningsAsErrors` `false` (`:6`), `LangVersion` `latest` (`:7`). Does **not** set `EnforceCodeStyleInBuild`.
 - **`Directory.Packages.props`** — present, CPM enabled. (Read "missing" in the original audit;
   corrected 2026-09-04.)
-- **`global.json`** — missing. tailwind-web is the only .NET repository in the family without an SDK
-  pin, so its build floats to whatever SDK the host has installed.
+- **`global.json`** — pins SDK `10.0.404` with `rollForward: latestFeature`.
 - **`.csproj`** — `src/Tailwind.Web/Tailwind.Web.csproj` targets `net10.0`;
   its `PackageReference` entries are **versionless** and resolved through CPM. The test projects
   `tests/Tailwind.Web.Tests` and `tests/Tailwind.Web.UiTests` are likewise versionless;
-  the central versions are `Microsoft.NET.Test.Sdk` `18.9.0`, `xunit` `2.9.3`,
-  `xunit.runner.visualstudio` `4.0.0` and `Microsoft.Playwright` `1.62.0` — in line with the rest of
-  the family. (The original audit reported pinned `17.14.0`/`2.8.2` versions here; that predates CPM
+  the central versions of `Microsoft.NET.Test.Sdk`, `xunit`, `xunit.runner.visualstudio` and
+  `Microsoft.Playwright` are held in that repository's `Directory.Packages.props`; read them there. (The original audit reported pinned `17.14.0`/`2.8.2` versions here; that predates CPM
   adoption. Corrected 2026-09-04.)
 
 ### ExampleModule (globex-web)
@@ -122,7 +120,7 @@ Excluded directories: `bin/`, `obj/`, `artifacts/`, `node_modules/`, `dist/`.
 - **ESLint** — `eslint.config.js` present, flat-config ESM (`:10`). Lints `src/**/*.{js,jsx}` (`:13`), ignores `dist`/`docs` (`:11`). Uses `@eslint/js` recommended rules, `react-hooks`, `react-refresh`. Test files have a separate override (`:45`).
 - **Prettier** — no `.prettierrc*` file found. Prettier is a devDependency (`package.json:89`) and a `format` script exists (`package.json:34`), but configuration is implicit.
 - **TypeScript** — no `tsconfig.json` found; project is plain JS/JSX.
-- **`package.json`** — `type: "module"` (`:7`), Node engines `^22.18.0 || >=24.11.0` (`:26`), scripts `lint`/`lint:fix`/`format` (`:32-34`).
+- **`package.json`** — `type: "module"` (`:7`), Node engines `^22.22.2 || >=24.15.0` (`:26`), scripts `lint`/`lint:fix`/`format` (`:32-34`).
 
 ### AgentDocMap
 
@@ -130,7 +128,7 @@ Excluded directories: `bin/`, `obj/`, `artifacts/`, `node_modules/`, `dist/`.
 - **ESLint** — no `eslint.config.*` or `.eslintrc.*` found.
 - **Prettier** — no `.prettierrc*` found.
 - **TypeScript** — no `tsconfig.json` found; project is plain JS (uses `@babel/parser` for parsing other code).
-- **`package.json`** — `type: "module"` (`:7`), Node engine `>=22.18.0` (`:12`), scripts `test` and `validate` (`:16-17`). No lint/format scripts.
+- **`package.json`** — `type: "module"` (`:7`), Node engines `^22.18.0 || >=24.11.0` (`:12`), scripts `test` and `validate` (`:16-17`). No lint/format scripts.
 
 ## Comparison table
 
@@ -141,7 +139,7 @@ Excluded directories: `bin/`, `obj/`, `artifacts/`, `node_modules/`, `dist/`.
 | fabrikam-web | no | yes | enable | enable | false | default | — | — | none | 10.0.404 | — | — | — |
 | northwind-web | no | yes | enable | enable | false | default | — | — | none | 10.0.404 | — | — | — |
 | adventureworks-web | yes (CRLF) | yes | enable | enable | false | latest | latest | — | none | 10.0.404 | — | — | — |
-| tailwind-web | yes (CRLF) | yes | enable | enable | false | latest | latest | — | none | none | — | — | — |
+| tailwind-web | yes (CRLF) | yes | enable | enable | false | latest | latest | — | none | 10.0.404 | — | — | — |
 | globex-web | no | yes | enable | enable | — | default | — | — | none | 10.0.404 | — | — | — |
 | ODVGateway | yes (CRLF) | no | enable | enable | false | default | latest | true | none | 10.0.404 | — | — | — |
 | OpenDocViewer | no | — | — | — | — | — | — | — | — | — | ESLint flat | implicit Prettier | none |
@@ -154,11 +152,11 @@ The `global.json` column was re-measured on 2026-11-25 after the SDK floor was r
 ## Key divergences
 
 1. **`.editorconfig` coverage** — OpenModulePlatform, tailwind-web, ODVGateway and adventureworks-web have one. contoso-web, fabrikam-web, northwind-web, globex-web and both JS repos lack it.
-2. **Line endings** — OpenModulePlatform enforces LF; tailwind-web and ODVGateway enforce CRLF. The rest have no rule.
+2. **Line endings** — OpenModulePlatform enforces LF (CRLF for `*.ps1`, `*.bat` and `*.cmd`); tailwind-web, adventureworks-web and ODVGateway enforce CRLF. The rest have no rule.
 3. **Central Package Management** — Enabled in seven of the eight .NET repositories: OpenModulePlatform, contoso-web, fabrikam-web, northwind-web, globex-web, adventureworks-web and tailwind-web. **ODVGateway is the only one without it**, which is also the mechanism behind its package-pin drift: with no `Directory.Packages.props` there is no single place to lift a version.
 4. **Warning/error handling** — fabrikam-web, northwind-web, tailwind-web, ODVGateway and adventureworks-web explicitly set `TreatWarningsAsErrors` to `false`. OpenModulePlatform, contoso-web and globex-web do not set it at all. None treat warnings as errors.
 5. **Static analysis** — `AnalysisLevel` is set in tailwind-web, adventureworks-web and ODVGateway (all `latest`). `EnforceCodeStyleInBuild` is set only in ODVGateway (`true`).
-6. **SDK pinning** — Since 2026-11-11 every .NET repository with a `global.json` pins the same SDK floor, `10.0.404` (the first SDK that ships the patched 10.0.15 runtime), all with `rollForward: latestFeature` except one product repository that pins exactly (`rollForward: disable`). Raising the floor is how a security runtime release reaches every build: a lower floor lets a machine or CI image with an older SDK keep producing self-contained output with a vulnerable runtime. **tailwind-web is the only repository with no pin** and therefore floats to the host SDK.
+6. **SDK pinning** — Every audited .NET repository pins the SDK floor `10.0.404` (the first SDK that ships the patched 10.0.15 runtime) with `rollForward: latestFeature`. Outside the audited set, one product repository pins exactly (`10.0.405`, `rollForward: disable`), and one module repository is still on the lower floor `10.0.400`. Raising the floor is how a security runtime release reaches every build: a lower floor lets a machine or CI image with an older SDK keep producing self-contained output with a vulnerable runtime.
 7. **JS/TS tooling** — Only OpenDocViewer has ESLint. Neither JS repo has an `.editorconfig`, a Prettier configuration file, or a `tsconfig.json`. AgentDocMap has no lint or format scripts.
 
 ## Recommended standard
@@ -213,7 +211,6 @@ The `global.json` column was re-measured on 2026-11-25 after the SDK floor was r
 
 ### tailwind-web
 - Keep CPM (adopted since the original audit; corrected 2026-09-04). Align test package versions with the ecosystem through the central pins.
-- Add `global.json`.
 - Consider switching `.editorconfig` line endings from CRLF to LF to match OpenModulePlatform, or document a deliberate Windows-only exception.
 - Change `TreatWarningsAsErrors` from unconditional `false` to a CI-only `true` condition.
 

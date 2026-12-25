@@ -12,6 +12,24 @@ public sealed partial class OmpAdminRepository
     // Large installations can legitimately need a long-running query while the result is still bounded in C#.
     private const int ArtifactRetentionCommandTimeoutSeconds = 3600;
 
+    // Findings an administrator can queue for cleanup or ignore: open (0), failed (4) and
+    // skipped (5), plus queued ones (2) whose cleanup job is no longer pending or running. A job
+    // that ends before it reaches a finding leaves that finding queued, and no other job picks it up.
+    private const string ActionableMaintenanceFindingPredicate = @"(
+      finding.Status IN (0, 4, 5)
+      OR
+      (
+          finding.Status = 2
+          AND NOT EXISTS
+          (
+              SELECT 1
+              FROM omp.HostAgentJobs cleanupJob
+              WHERE cleanupJob.HostAgentJobId = finding.CleanupHostAgentJobId
+                AND cleanupJob.Status IN (0, 1)
+          )
+      )
+  )";
+
     // The marker is replaced with protection clauses for module-owned foreign keys that reference
     // omp.Artifacts, so the preview counts the same pinned artifacts as protected that the HostAgent
     // cleanup job excludes. Twin logic lives in
@@ -538,16 +556,33 @@ SELECT TOP (@Limit)
        finding.Detail,
        finding.RecommendedAction,
        finding.SafetyNotes,
-       finding.Status,
+       CAST(CASE WHEN cleanup.HasEnded = 1 THEN 4 ELSE finding.Status END AS tinyint) AS Status,
        finding.Severity,
        finding.Confidence,
        finding.DetectedUtc,
        finding.LastSeenUtc,
-       finding.ResultMessage
+       CASE
+           WHEN cleanup.HasEnded = 1
+           THEN COALESCE(NULLIF(job.LastError, N''), N'The cleanup job ended before this finding was processed.')
+           ELSE finding.ResultMessage
+       END AS ResultMessage
 FROM omp.MaintenanceFindings finding
 LEFT JOIN omp.Hosts host ON host.HostId = finding.HostId
-WHERE finding.Status IN (0, 2, 4)
-ORDER BY CASE finding.Status WHEN 4 THEN 0 WHEN 0 THEN 1 ELSE 2 END,
+LEFT JOIN omp.HostAgentJobs job ON job.HostAgentJobId = finding.CleanupHostAgentJobId
+CROSS APPLY
+(
+    SELECT CASE
+               WHEN finding.Status = 2 AND (job.HostAgentJobId IS NULL OR job.Status NOT IN (0, 1)) THEN 1
+               ELSE 0
+           END AS HasEnded
+) cleanup
+WHERE finding.Status IN (0, 2, 4, 5)
+ORDER BY CASE
+             WHEN finding.Status = 4 OR cleanup.HasEnded = 1 THEN 0
+             WHEN finding.Status = 0 THEN 1
+             WHEN finding.Status = 2 THEN 2
+             ELSE 3
+         END,
          finding.Severity DESC,
          finding.LastSeenUtc DESC,
          finding.MaintenanceFindingId DESC;";
@@ -619,7 +654,7 @@ SET Status = 1,
     UpdatedUtc = SYSUTCDATETIME()
 FROM omp.MaintenanceFindings finding
 INNER JOIN @Ids ids ON ids.MaintenanceFindingId = finding.MaintenanceFindingId
-WHERE finding.Status IN (0, 4);
+WHERE " + ActionableMaintenanceFindingPredicate + @";
 
 SELECT @@ROWCOUNT;";
 
@@ -802,18 +837,36 @@ SELECT DISTINCT TRY_CONVERT(bigint, value)
 FROM OPENJSON(@FindingIdsJson)
 WHERE TRY_CONVERT(bigint, value) IS NOT NULL;
 
+-- The findings are locked in a statement of their own. The job check must start after a concurrent
+-- request for the same findings has committed; with row versioning, a statement that waited for
+-- the lock would still not see that request's job and would treat the findings as abandoned.
+DECLARE @LockedFindings TABLE
+(
+    MaintenanceFindingId bigint NOT NULL PRIMARY KEY,
+    Status tinyint NOT NULL,
+    CleanupHostAgentJobId bigint NULL,
+    JobHostId uniqueidentifier NULL
+);
+
+INSERT INTO @LockedFindings(MaintenanceFindingId, Status, CleanupHostAgentJobId, JobHostId)
 SELECT finding.MaintenanceFindingId,
-       CASE WHEN finding.Scope = N'Host' THEN finding.HostId ELSE CAST(NULL AS uniqueidentifier) END AS JobHostId
+       finding.Status,
+       finding.CleanupHostAgentJobId,
+       CASE WHEN finding.Scope = N'Host' THEN finding.HostId ELSE CAST(NULL AS uniqueidentifier) END
 FROM omp.MaintenanceFindings finding WITH (UPDLOCK, ROWLOCK)
 INNER JOIN @Ids ids ON ids.MaintenanceFindingId = finding.MaintenanceFindingId
-WHERE finding.Status IN (0, 4)
-  AND finding.ActionJson IS NOT NULL
+WHERE finding.ActionJson IS NOT NULL
   AND
   (
       finding.Scope = N'Global'
       OR finding.HostId IS NOT NULL
-  )
-ORDER BY JobHostId,
+  );
+
+SELECT finding.MaintenanceFindingId,
+       finding.JobHostId
+FROM @LockedFindings finding
+WHERE " + ActionableMaintenanceFindingPredicate + @"
+ORDER BY finding.JobHostId,
          finding.MaintenanceFindingId;";
 
         var rows = new List<MaintenanceCleanupCandidate>();
@@ -892,7 +945,7 @@ SET Status = 2,
     UpdatedUtc = SYSUTCDATETIME()
 FROM omp.MaintenanceFindings finding
 INNER JOIN @Ids ids ON ids.MaintenanceFindingId = finding.MaintenanceFindingId
-WHERE finding.Status IN (0, 4);
+WHERE " + ActionableMaintenanceFindingPredicate + @";
 
 SELECT @@ROWCOUNT;";
 

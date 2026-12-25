@@ -139,11 +139,7 @@ SELECT CASE WHEN DATABASE_PRINCIPAL_ID(@UserName) IS NULL THEN 0 ELSE 1 END;";
         }
 
         var hostAgent = config.HostAgent;
-        var webAccounts = ResolveWebRuntimeAccountNames(hostAgent)
-            .SelectMany(ResolveWindowsAccountNameCandidates)
-            .Where(static accountName => !IsBuiltInServiceIdentity(accountName))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
+        var webAccounts = GroupAccountNameSpellings(ResolveWebRuntimeAccountNames(hostAgent));
 
         if (webAccounts.Count == 0)
         {
@@ -221,14 +217,42 @@ SELECT CASE WHEN DATABASE_PRINCIPAL_ID(@UserName) IS NULL THEN 0 ELSE 1 END;";
         }
 
         var trimmed = configuredAccountName.Trim();
-        var normalized = TryNormalizeDomainAccountName(trimmed);
-        if (!string.IsNullOrWhiteSpace(normalized))
+        if (IsMachineLocalAccountName(trimmed))
         {
-            yield return normalized;
+            // SQL Server and icacls know a local account only by its machine-qualified name.
+            yield return NormalizeWindowsAccount(trimmed);
+        }
+        else
+        {
+            var normalized = TryNormalizeDomainAccountName(trimmed);
+            if (!string.IsNullOrWhiteSpace(normalized))
+            {
+                yield return normalized;
+            }
         }
 
         yield return trimmed;
     }
+
+    private static bool IsMachineLocalAccountName(string accountName)
+        => accountName.StartsWith(".\\", StringComparison.Ordinal)
+            || (!accountName.Contains('\\', StringComparison.Ordinal)
+                && !accountName.Contains('@', StringComparison.Ordinal)
+                && !IsBuiltInServiceIdentity(accountName));
+
+    /// <summary>
+    /// Returns one entry per configured account, each holding the spellings to try for that
+    /// account. Built-in identities are left out.
+    /// </summary>
+    internal static IReadOnlyList<IReadOnlyList<string>> GroupAccountNameSpellings(IEnumerable<string> configuredAccountNames)
+        => configuredAccountNames
+            .Select(static accountName => (IReadOnlyList<string>)ResolveWindowsAccountNameCandidates(accountName)
+                .Where(static candidate => !IsBuiltInServiceIdentity(candidate))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList())
+            .Where(static spellings => spellings.Count > 0)
+            .DistinctBy(static spellings => spellings[0], StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
     internal static string TryNormalizeDomainAccountName(string accountName)
     {
@@ -308,10 +332,12 @@ SELECT CASE WHEN DATABASE_PRINCIPAL_ID(@UserName) IS NULL THEN 0 ELSE 1 END;";
 
     internal static void EnsureDirectoryAccess(
         string path,
-        IReadOnlyCollection<string> accountNames,
+        IReadOnlyCollection<IReadOnlyList<string>> accounts,
         string permission,
-        bool required)
+        bool required,
+        Func<string, IReadOnlyList<string>, ProcessResult>? runProcess = null)
     {
+        runProcess ??= static (fileName, arguments) => RunProcess(fileName, arguments, throwOnFailure: false);
         Directory.CreateDirectory(path);
 
         // R8-P2-16..23. CreateDirectory succeeds silently on an existing junction, so
@@ -321,33 +347,29 @@ SELECT CASE WHEN DATABASE_PRINCIPAL_ID(@UserName) IS NULL THEN 0 ELSE 1 END;";
         // finding a link here means someone put it there.
         OmpReparsePointGuard.EnsureNotReparsePoint(path, "Access-grant target directory");
 
-        var granted = false;
-        foreach (var accountName in accountNames)
+        var accountsWithoutAccess = new List<string>();
+        foreach (var spellings in accounts)
         {
             // /L makes icacls act on a link rather than its target. Harmless on an
             // ordinary directory, and the difference between hardening this path and
             // handing out Modify somewhere else entirely if one appears later.
-            var result = RunProcess(
+            var grantedName = spellings.FirstOrDefault(accountName => runProcess(
                 "icacls.exe",
-                [path, "/grant", $"{accountName}:(OI)(CI)({permission})", "/L"],
-                throwOnFailure: false);
-            if (result.ExitCode == 0)
+                [path, "/grant", $"{accountName}:(OI)(CI)({permission})", "/L"]).ExitCode == 0);
+            if (grantedName is null)
             {
-                granted = true;
-                InstallOutput.Info($"  {path}: granted {permission} to {accountName}.");
-                break;
+                accountsWithoutAccess.Add(spellings[0]);
+                InstallOutput.Info($"  {path}: skipped; could not grant {permission} to {spellings[0]}.");
+                continue;
             }
+
+            InstallOutput.Info($"  {path}: granted {permission} to {grantedName}.");
         }
 
-        if (!granted && required)
+        if (required && accountsWithoutAccess.Count > 0)
         {
             throw new InvalidOperationException(
-                $"Could not grant {permission} access to '{path}' for any configured web runtime account.");
-        }
-
-        if (!granted)
-        {
-            InstallOutput.Info($"  {path}: skipped; could not grant {permission} to any configured web runtime account.");
+                $"Could not grant {permission} access to '{path}' for web runtime account(s): {string.Join(", ", accountsWithoutAccess)}.");
         }
     }
 
@@ -403,6 +425,7 @@ SELECT CASE WHEN DATABASE_PRINCIPAL_ID(@UserName) IS NULL THEN 0 ELSE 1 END;";
 
         await using var connection = new SqlConnection(BuildConnectionString(sql, sql.Database));
         await connection.OpenAsync();
+        connection.InfoMessage += WriteSqlMessages;
 
         if (requireExistingCore)
             await AcquireModuleDefinitionSqlExecutionLockAsync(connection, sql.CommandTimeoutSeconds);
@@ -451,6 +474,13 @@ SELECT CASE WHEN DATABASE_PRINCIPAL_ID(@UserName) IS NULL THEN 0 ELSE 1 END;";
                             definition.CompatibleArtifacts,
                             sql.CommandTimeoutSeconds);
 
+                        await ReplaceModuleDefinitionConsistentArtifactSetsAsync(
+                            connection,
+                            transaction,
+                            documentId,
+                            ReadConsistentArtifactSets(definition.DefinitionJson),
+                            sql.CommandTimeoutSeconds);
+
                         await MarkOnlyModuleDefinitionAppliedAsync(
                             connection,
                             transaction,
@@ -474,8 +504,22 @@ SELECT CASE WHEN DATABASE_PRINCIPAL_ID(@UserName) IS NULL THEN 0 ELSE 1 END;";
 
                     return documentId;
                 },
-                id => ApplyModuleDefinitionCatalogMetadataAsync(connection, null, id, sql.CommandTimeoutSeconds),
-                id => ExecuteModuleDefinitionSqlRepairsAsync(connection, sql, payloadRoot, id, definition, ensureCoreMigration: requireExistingCore));
+                async id =>
+                {
+                    await ApplyModuleDefinitionCatalogMetadataAsync(connection, null, id, sql.CommandTimeoutSeconds);
+
+                    // Documents stored by an earlier importer may lack their consistent artifact sets.
+                    await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
+                    await ReplaceModuleDefinitionConsistentArtifactSetsAsync(
+                        connection,
+                        transaction,
+                        id,
+                        ReadConsistentArtifactSets(definition.DefinitionJson),
+                        sql.CommandTimeoutSeconds);
+                    await transaction.CommitAsync();
+                },
+                id => ExecuteModuleDefinitionSqlRepairsAsync(connection, sql, payloadRoot, id, definition, ensureCoreMigration: requireExistingCore),
+                id => HasPendingStoredModuleDefinitionSqlAsync(connection, id, sql.CommandTimeoutSeconds));
 
             if (requireExistingCore)
                 await VerifyCoreMaintenanceAsync(connection, definition, sql, payloadRoot);
@@ -485,12 +529,18 @@ SELECT CASE WHEN DATABASE_PRINCIPAL_ID(@UserName) IS NULL THEN 0 ELSE 1 END;";
     // The orchestration is shared with the normal importer; only database operations are substituted in offline tests.
     internal static async Task ImportDefinitionWithOperationsAsync(
         ModuleDefinitionDocument definition, AppliedModuleDefinition? current, bool onlyNewerOrChanged, bool trustSameVersion,
-        Func<Task<int>> store, Func<int, Task> metadata, Func<int, Task<int>> repair)
+        Func<Task<int>> store, Func<int, Task> metadata, Func<int, Task<int>> repair,
+        Func<int, Task<bool>>? hasPendingSql = null)
     {
         var comparison = current is null ? 1 : CompareVersionText(definition.DefinitionVersion, current.DefinitionVersion);
         if (onlyNewerOrChanged && current is not null)
         {
-            if (comparison < 0 || (comparison == 0 && trustSameVersion))
+            // A document is marked applied before its SQL runs, so an equal version is only
+            // trusted once every stored script has succeeded.
+            var trusted = comparison == 0
+                && trustSameVersion
+                && (hasPendingSql is null || !await hasPendingSql(current.ModuleDefinitionDocumentId));
+            if (comparison < 0 || trusted)
             {
                 InstallOutput.Info($"  {definition.ModuleKey} {definition.DefinitionVersion} skipped; installed version {current.DefinitionVersion}.");
                 return;
@@ -625,6 +675,63 @@ ORDER BY AppliedUtc DESC, UpdatedUtc DESC, ModuleDefinitionDocumentId DESC;";
                     NullIfWhiteSpace(GetJsonStringProperty(item, "relativePathTemplate")),
                     NullIfWhiteSpace(GetJsonStringProperty(item, "minVersion")),
                     NullIfWhiteSpace(GetJsonStringProperty(item, "maxVersion"))));
+        }
+
+        return entries;
+    }
+
+    /// <summary>
+    /// Reads the optional <c>consistentArtifactSets</c> section with the same rules as the
+    /// HostAgent package import.
+    /// </summary>
+    internal static IReadOnlyList<ModuleDefinitionConsistentArtifactSetEntry> ReadConsistentArtifactSets(string definitionJson)
+    {
+        if (GetJsonObjectProperty(JsonNode.Parse(definitionJson), "consistentArtifactSets") is not JsonArray sets)
+        {
+            return [];
+        }
+
+        var entries = new List<ModuleDefinitionConsistentArtifactSetEntry>();
+        foreach (var set in sets.OfType<JsonObject>())
+        {
+            var setKey = GetJsonStringProperty(set, "setKey");
+            if (string.IsNullOrWhiteSpace(setKey))
+            {
+                throw new InvalidOperationException("Each consistentArtifactSets item must contain setKey.");
+            }
+
+            var versionMatchRule = NullIfWhiteSpace(GetJsonStringProperty(set, "versionMatchRule")) ?? "exact";
+            if (!string.Equals(versionMatchRule, "exact", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    $"consistentArtifactSets set '{setKey}' uses unsupported versionMatchRule '{versionMatchRule}'. Only 'exact' is supported.");
+            }
+
+            var members = new List<ModuleDefinitionConsistentArtifactSetMemberEntry>();
+            if (GetJsonObjectProperty(set, "expectedArtifacts") is JsonArray expectedArtifacts)
+            {
+                foreach (var item in expectedArtifacts.OfType<JsonObject>())
+                {
+                    var appKey = GetJsonStringProperty(item, "appKey");
+                    var packageType = GetJsonStringProperty(item, "packageType");
+                    if (string.IsNullOrWhiteSpace(appKey) || string.IsNullOrWhiteSpace(packageType))
+                    {
+                        throw new InvalidOperationException(
+                            "Each consistentArtifactSets expectedArtifacts item must contain appKey and packageType.");
+                    }
+
+                    members.Add(new ModuleDefinitionConsistentArtifactSetMemberEntry(
+                        appKey,
+                        packageType,
+                        NullIfWhiteSpace(GetJsonStringProperty(item, "targetName"))));
+                }
+            }
+
+            entries.Add(new ModuleDefinitionConsistentArtifactSetEntry(
+                setKey,
+                NullIfWhiteSpace(GetJsonStringProperty(set, "description")),
+                versionMatchRule,
+                members));
         }
 
         return entries;
@@ -862,6 +969,114 @@ VALUES
         }
     }
 
+    internal static async Task ReplaceModuleDefinitionConsistentArtifactSetsAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        int documentId,
+        IReadOnlyList<ModuleDefinitionConsistentArtifactSetEntry> sets,
+        int commandTimeoutSeconds)
+    {
+        // The importer also upgrades databases whose core schema predates these tables.
+        const string tablesExistSql = @"
+SELECT CASE
+    WHEN OBJECT_ID(N'omp.ModuleDefinitionConsistentArtifactSets', N'U') IS NOT NULL
+     AND OBJECT_ID(N'omp.ModuleDefinitionConsistentArtifactSetMembers', N'U') IS NOT NULL
+    THEN 1 ELSE 0 END;";
+
+        await using (var tablesExist = new SqlCommand(tablesExistSql, connection, transaction))
+        {
+            tablesExist.CommandTimeout = commandTimeoutSeconds;
+            if (Convert.ToInt32(await tablesExist.ExecuteScalarAsync()) == 0)
+            {
+                if (sets.Count > 0)
+                {
+                    InstallOutput.Info(
+                        "  consistent artifact sets were not stored; the core schema does not have their tables yet. Import the definition again after omp_core has been updated.");
+                }
+
+                return;
+            }
+        }
+
+        const string deleteSql = @"
+DELETE FROM omp.ModuleDefinitionConsistentArtifactSetMembers
+WHERE ModuleDefinitionConsistentArtifactSetId IN
+(
+    SELECT ModuleDefinitionConsistentArtifactSetId
+    FROM omp.ModuleDefinitionConsistentArtifactSets
+    WHERE ModuleDefinitionDocumentId = @documentId
+);
+
+DELETE FROM omp.ModuleDefinitionConsistentArtifactSets
+WHERE ModuleDefinitionDocumentId = @documentId;";
+
+        await using (var delete = new SqlCommand(deleteSql, connection, transaction))
+        {
+            delete.CommandTimeout = commandTimeoutSeconds;
+            delete.Parameters.AddWithValue("@documentId", documentId);
+            await delete.ExecuteNonQueryAsync();
+        }
+
+        const string insertSetSql = @"
+INSERT INTO omp.ModuleDefinitionConsistentArtifactSets
+(
+    ModuleDefinitionDocumentId,
+    SetKey,
+    Description,
+    VersionMatchRule
+)
+VALUES
+(
+    @documentId,
+    @setKey,
+    @description,
+    @versionMatchRule
+);
+
+SELECT CAST(SCOPE_IDENTITY() AS int);";
+
+        const string insertMemberSql = @"
+INSERT INTO omp.ModuleDefinitionConsistentArtifactSetMembers
+(
+    ModuleDefinitionConsistentArtifactSetId,
+    AppKey,
+    PackageType,
+    TargetName
+)
+VALUES
+(
+    @setId,
+    @appKey,
+    @packageType,
+    @targetName
+);";
+
+        foreach (var set in sets)
+        {
+            int setId;
+            await using (var insertSet = new SqlCommand(insertSetSql, connection, transaction))
+            {
+                insertSet.CommandTimeout = commandTimeoutSeconds;
+                insertSet.Parameters.AddWithValue("@documentId", documentId);
+                insertSet.Parameters.AddWithValue("@setKey", set.SetKey);
+                insertSet.Parameters.AddWithValue("@description", set.Description is null ? DBNull.Value : set.Description);
+                insertSet.Parameters.AddWithValue("@versionMatchRule", set.VersionMatchRule);
+                setId = Convert.ToInt32(await insertSet.ExecuteScalarAsync());
+            }
+
+            foreach (var member in set.Members)
+            {
+                await using var insertMember = new SqlCommand(insertMemberSql, connection, transaction);
+                insertMember.CommandTimeout = commandTimeoutSeconds;
+                insertMember.Parameters.AddWithValue("@setId", setId);
+                insertMember.Parameters.AddWithValue("@appKey", member.AppKey);
+                insertMember.Parameters.AddWithValue("@packageType", member.PackageType);
+                insertMember.Parameters.AddWithValue("@targetName", member.TargetName is null ? DBNull.Value : member.TargetName);
+                await insertMember.ExecuteNonQueryAsync();
+            }
+        }
+    }
+
     internal static async Task ApplyModuleDefinitionCatalogMetadataAsync(
         SqlConnection connection,
         SqlTransaction? transaction,
@@ -914,7 +1129,7 @@ WHEN MATCHED THEN
                SchemaName = source.SchemaName,
                Description = source.Description,
                SortOrder = source.SortOrder,
-               IsEnabled = source.IsEnabled,
+               -- IsEnabled is only seeded on insert: the operator owns it afterwards.
                UpdatedUtc = SYSUTCDATETIME()
 WHEN NOT MATCHED THEN
     INSERT(ModuleKey, DisplayName, ModuleType, SchemaName, Description, SortOrder, IsEnabled)
@@ -952,13 +1167,14 @@ BEGIN
     USING AppRows AS source
     ON target.ModuleId = @ModuleId
     AND target.AppKey = source.AppKey
+    -- This merge and those below set IsEnabled only when they create the row. An app or
+    -- instance that an operator has disabled stays disabled when a definition is imported again.
     WHEN MATCHED THEN
         UPDATE SET DisplayName = source.DisplayName,
                    AppType = source.AppType,
                    AllowMultipleActiveInstances = source.AllowMultipleActiveInstances,
                    Description = source.Description,
                    SortOrder = source.SortOrder,
-                   IsEnabled = source.IsEnabled,
                    UpdatedUtc = SYSUTCDATETIME()
     WHEN NOT MATCHED THEN
         INSERT(ModuleId, AppKey, DisplayName, AppType, AllowMultipleActiveInstances, Description, SortOrder, IsEnabled)
@@ -1008,7 +1224,6 @@ BEGIN
                    DisplayName = source.DisplayName,
                    Description = source.Description,
                    SortOrder = source.SortOrder,
-                   IsEnabled = source.IsEnabled,
                    UpdatedUtc = SYSUTCDATETIME()
     WHEN NOT MATCHED THEN
         INSERT(ModuleInstanceId, InstanceId, ModuleId, ModuleInstanceKey, DisplayName, Description, IsEnabled, SortOrder)
@@ -1055,7 +1270,6 @@ BEGIN
                    DisplayName = source.DisplayName,
                    Description = source.Description,
                    SortOrder = source.SortOrder,
-                   IsEnabled = source.IsEnabled,
                    UpdatedUtc = SYSUTCDATETIME()
     WHEN NOT MATCHED THEN
         INSERT(InstanceTemplateId, ModuleId, ModuleInstanceKey, DisplayName, Description, SortOrder, IsEnabled)
@@ -1179,20 +1393,21 @@ BEGIN
     ON target.ModuleInstanceId = source.ModuleInstanceId
     AND target.AppInstanceKey = source.AppInstanceKey
     WHEN MATCHED THEN
-        UPDATE SET HostId = source.HostId,
-                   TargetHostTemplateId = source.TargetHostTemplateId,
-                   AppId = source.AppId,
+        -- State and placement belong to the operator. Deployment values are filled in only
+        -- when the row has none, and an existing artifact pointer is moved by the artifact
+        -- registration, not by the definition. A pointer never survives a change of app.
+        UPDATE SET AppId = source.AppId,
                    DisplayName = source.DisplayName,
                    Description = source.Description,
-                   RoutePath = source.RoutePath,
-                   PublicUrl = source.PublicUrl,
-                   InstallPath = source.InstallPath,
-                   InstallationName = source.InstallationName,
-                   ArtifactId = COALESCE(source.ArtifactId, target.ArtifactId),
-                   DesiredState = source.DesiredState,
+                   RoutePath = COALESCE(NULLIF(target.RoutePath, N''), source.RoutePath, target.RoutePath),
+                   PublicUrl = COALESCE(NULLIF(target.PublicUrl, N''), source.PublicUrl, target.PublicUrl),
+                   InstallPath = COALESCE(NULLIF(target.InstallPath, N''), source.InstallPath, target.InstallPath),
+                   InstallationName = COALESCE(NULLIF(target.InstallationName, N''), source.InstallationName, target.InstallationName),
+                   ArtifactId = CASE
+                       WHEN target.ArtifactId IS NULL OR target.AppId <> source.AppId THEN source.ArtifactId
+                       ELSE target.ArtifactId
+                   END,
                    SortOrder = source.SortOrder,
-                   IsEnabled = source.IsEnabled,
-                   IsAllowed = source.IsAllowed,
                    UpdatedUtc = SYSUTCDATETIME()
     WHEN NOT MATCHED THEN
         INSERT(AppInstanceId, ModuleInstanceId, HostId, TargetHostTemplateId, AppId, AppInstanceKey, DisplayName, Description, RoutePath, PublicUrl, InstallPath, InstallationName, ArtifactId, IsEnabled, IsAllowed, DesiredState, SortOrder)
@@ -1316,20 +1531,19 @@ BEGIN
     ON target.InstanceTemplateModuleInstanceId = source.InstanceTemplateModuleInstanceId
     AND target.AppInstanceKey = source.AppInstanceKey
     WHEN MATCHED THEN
-        UPDATE SET InstanceTemplateHostId = source.InstanceTemplateHostId,
-                   TargetHostTemplateId = source.TargetHostTemplateId,
-                   AppId = source.AppId,
+        -- Same rules as for the app instances above.
+        UPDATE SET AppId = source.AppId,
                    DisplayName = source.DisplayName,
                    Description = source.Description,
-                   RoutePath = source.RoutePath,
-                   PublicUrl = source.PublicUrl,
-                   InstallPath = source.InstallPath,
-                   InstallationName = source.InstallationName,
-                   DesiredArtifactId = COALESCE(source.ArtifactId, target.DesiredArtifactId),
-                   DesiredState = source.DesiredState,
+                   RoutePath = COALESCE(NULLIF(target.RoutePath, N''), source.RoutePath, target.RoutePath),
+                   PublicUrl = COALESCE(NULLIF(target.PublicUrl, N''), source.PublicUrl, target.PublicUrl),
+                   InstallPath = COALESCE(NULLIF(target.InstallPath, N''), source.InstallPath, target.InstallPath),
+                   InstallationName = COALESCE(NULLIF(target.InstallationName, N''), source.InstallationName, target.InstallationName),
+                   DesiredArtifactId = CASE
+                       WHEN target.DesiredArtifactId IS NULL OR target.AppId <> source.AppId THEN source.ArtifactId
+                       ELSE target.DesiredArtifactId
+                   END,
                    SortOrder = source.SortOrder,
-                   IsEnabled = source.IsEnabled,
-                   IsAllowed = source.IsAllowed,
                    UpdatedUtc = SYSUTCDATETIME()
     WHEN NOT MATCHED THEN
         INSERT(InstanceTemplateModuleInstanceId, InstanceTemplateHostId, TargetHostTemplateId, AppId, AppInstanceKey, DisplayName, Description, RoutePath, PublicUrl, InstallPath, InstallationName, DesiredArtifactId, DesiredState, SortOrder, IsEnabled, IsAllowed)
@@ -1492,6 +1706,57 @@ END;";
         }
 
         return executed;
+    }
+
+    /// <summary>
+    /// Whether the stored document still has scripts without a successful execution. The stored
+    /// content decides, so a package that carries the same version with other content does not
+    /// make a completed installation look unfinished.
+    /// </summary>
+    internal static async Task<bool> HasPendingStoredModuleDefinitionSqlAsync(
+        SqlConnection connection,
+        int documentId,
+        int commandTimeoutSeconds)
+    {
+        const string sql = @"
+SELECT DefinitionJson
+FROM omp.ModuleDefinitionDocuments
+WHERE ModuleDefinitionDocumentId = @documentId;";
+
+        string? definitionJson;
+        await using (var command = new SqlCommand(sql, connection))
+        {
+            command.CommandTimeout = commandTimeoutSeconds;
+            command.Parameters.AddWithValue("@documentId", documentId);
+            definitionJson = await command.ExecuteScalarAsync() as string;
+        }
+
+        if (string.IsNullOrWhiteSpace(definitionJson))
+        {
+            return false;
+        }
+
+        IReadOnlyList<PortableModuleDefinitionSqlScript> scripts;
+        try
+        {
+            scripts = ReadPortableSqlScripts(definitionJson);
+        }
+        catch (InvalidOperationException ex)
+        {
+            // An older importer may have accepted content that today's rules reject. It can
+            // never be executed again, so it must not block an otherwise trusted version.
+            InstallOutput.Info($"  the stored SQL scripts could not be checked for completion: {ex.Message}");
+            return false;
+        }
+
+        // Only idempotent scripts are ever executed. A script with another execution mode
+        // stays without a successful execution, so it must not count as pending.
+        return await HasUnexecutedModuleDefinitionSqlAsync(
+            connection,
+            documentId,
+            scripts.Where(static script => !IsValidationScript(script)
+                && string.Equals(script.Execution, "idempotent", StringComparison.OrdinalIgnoreCase)),
+            commandTimeoutSeconds);
     }
 
     internal static async Task<bool> HasUnexecutedModuleDefinitionSqlAsync(
@@ -2534,12 +2799,32 @@ END
     {
         await using var connection = new SqlConnection(BuildConnectionString(sql, database));
         await connection.OpenAsync();
+        connection.InfoMessage += WriteSqlMessages;
 
         var batchNumber = 0;
         foreach (var batch in SplitSqlBatches(sqlText))
         {
             batchNumber++;
             await ExecuteSqlBatchWithRetryAsync(connection, batch, sql.CommandTimeoutSeconds, sourceName, database, batchNumber);
+        }
+    }
+
+    /// <summary>
+    /// Writes what a script reports with PRINT or a low-severity RAISERROR. Scripts use it to
+    /// tell the operator about something they skipped.
+    /// </summary>
+    private static void WriteSqlMessages(object sender, SqlInfoMessageEventArgs args)
+    {
+        // The server reports every USE and SET LANGUAGE with these numbers.
+        const int databaseContextChanged = 5701;
+        const int languageChanged = 5703;
+
+        foreach (SqlError error in args.Errors)
+        {
+            if (error.Number is not (databaseContextChanged or languageChanged))
+            {
+                InstallOutput.Info($"  {error.Message}");
+            }
         }
     }
 

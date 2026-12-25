@@ -8,10 +8,14 @@ Permissions-Policy, and HSTS.
 
 ## Rollout model
 
-Every app ships in **report-only** mode first: the middleware emits
-`Content-Security-Policy-Report-Only`, so nothing breaks — violations are
-reported, not blocked. Enforcement is a configuration flip per app once its
-report log is clean:
+Every app except Context Guard ships in **report-only** mode first: the
+middleware emits `Content-Security-Policy-Report-Only`, so nothing breaks —
+violations are reported, not blocked. Context Guard always enforces its own
+policy (`UseContextGuardCsp`): the `Enabled`, `ReportOnly` and `Policy` settings
+do not change that header, and it has no `report-uri`, so its violations appear
+only in the browser console. With default settings Context Guard also sends the
+shared baseline as a separate report-only header. For the other apps,
+enforcement is a configuration flip per app once its report log is clean:
 
 ```json
 "Portal": {
@@ -146,8 +150,8 @@ packaged Portal policy to the checked-in one. Keep both copies identical when a
 policy changes. Context Guard instead sets its own stricter policy in
 `UseContextGuardCsp` before the shared defaults run: `script-src 'self'` (no
 `unsafe-inline` for scripts), with configured target origins added to
-`frame-src` and `form-action`. The shared baseline only fills a missing header
-and does not replace this policy.
+`frame-src` and `form-action`. This policy is always enforced. The shared
+baseline only fills a missing header and does not replace this policy.
 
 > **The hardening lives in configuration, and losing the key selects the weaker baseline.**
 > `OmpContentSecurityPolicy.Build` falls back to `Baseline` whenever

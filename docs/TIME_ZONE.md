@@ -165,11 +165,12 @@ or input over OMP's own UTC data.
   bound. Do not add 24 hours to a UTC instant: DST days can contain 23 or 25 hours.
 - `ToUtc(wallTime)` accepts unspecified calendar input. Nonexistent clock
   times are rejected; ambiguous filter lower bounds use the first occurrence,
-  upper bounds use the last. Banner input uses the first occurrence; an
-  edited banner whose start or expiry field still shows the stored value keeps
-  the stored UTC instant, so a repeated autumn minute is not moved.
-  Missing banner times produce field validation errors; both start and expiry
-  choose the earliest occurrence of a repeated minute.
+  upper bounds use the last. The banner editor offers a First/Second choice
+  when a start or expiry time is a repeated minute, and uses the chosen
+  occurrence. Without a choice, an edited banner whose field still shows the
+  stored value keeps the stored UTC instant, so a repeated autumn minute is not
+  moved, and a new value uses the first occurrence.
+  Missing banner times produce field validation errors.
 - Central European zones use CET/CEST according to the instant's offset.
   Other server-rendered zones use explicit UTC offsets; no abbreviation is
   guessed. Browser text uses Intl's short zone label with an explicit IANA zone.
@@ -272,7 +273,7 @@ dotnet test OpenModulePlatform.Portal.Tests --filter FullyQualifiedName~SystemLo
 node --test tests/time-presentation.test.cjs
 ```
 
-The focused .NET suite contains 16 cases, including a skipped-midnight boundary.
+The focused .NET suite covers these cases and a skipped-midnight boundary.
 The system-log query-binding suite adds 19 cases using MVC binder providers and
 real query-string decoding, with a recording log reader. Its initial 14-case
 regression run failed six cases (exit 1); after the fix all 14 passed (exit 0).
@@ -281,9 +282,9 @@ fractional seconds, 23/25-hour calendar days, missing minutes, presets, empty
 bounds, invalid formats, localized errors and process-list availability without
 a log search. This Windows validation does not change the machine time zone;
 it does not claim a two-machine-zone execution.
-The three Node tests use a Los Angeles browser zone with a Stockholm platform
-zone, covering both timestamp rendering and the calendar picker. Three more
-cover `omp-calendar-time-zone`: without it the picker and `formatUtc` share
+The Node tests use a Los Angeles browser zone with a Stockholm platform zone,
+covering timestamp rendering, the calendar picker, and missing or invalid zone
+metadata. They also cover `omp-calendar-time-zone`: without it the picker and `formatUtc` share
 `omp-time-zone`; with it the picker follows the business zone while
 `formatUtc` on the same page stays in the presentation zone. An actual
 Portal process launched with `--OmpTime:TimeZoneId=Invalid/Zone` also exits with

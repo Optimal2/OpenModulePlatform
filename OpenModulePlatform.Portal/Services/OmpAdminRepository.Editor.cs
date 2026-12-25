@@ -663,7 +663,11 @@ WHERE tai.InstanceTemplateAppInstanceId = @InstanceTemplateAppInstanceId;";
         };
     }
 
-    public async Task<int> SaveInstanceTemplateAppInstanceAsync(
+    /// <summary>
+    /// Saves a desired app row and returns its id with the outcome of the configuration carry.
+    /// The outcome is empty when the save does not move the row to a newer artifact.
+    /// </summary>
+    public async Task<(int InstanceTemplateAppInstanceId, ArtifactConfigurationCarryForwardResult CarryForward, string? ConfigurationCarryMessage)> SaveInstanceTemplateAppInstanceAsync(
         InstanceTemplateAppInstanceEditData input,
         CancellationToken ct)
     {
@@ -724,7 +728,7 @@ SELECT CAST(SCOPE_IDENTITY() AS int);";
             await using var insert = new SqlCommand(insertSql, conn);
             BindInstanceTemplateAppInstance(insert, input, includePrimaryKey: false);
             input.InstanceTemplateAppInstanceId = Convert.ToInt32(await insert.ExecuteScalarAsync(ct));
-            return input.InstanceTemplateAppInstanceId;
+            return (input.InstanceTemplateAppInstanceId, ArtifactConfigurationCarryForwardResult.Empty, null);
         }
 
         const string updateSql = @"
@@ -752,10 +756,82 @@ SET InstanceTemplateModuleInstanceId = @InstanceTemplateModuleInstanceId,
     UpdatedUtc = SYSUTCDATETIME()
 WHERE InstanceTemplateAppInstanceId = @InstanceTemplateAppInstanceId;";
 
-        await using var update = new SqlCommand(updateSql, conn);
-        BindInstanceTemplateAppInstance(update, input, includePrimaryKey: true);
-        await update.ExecuteNonQueryAsync(ct);
-        return input.InstanceTemplateAppInstanceId;
+        await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
+
+        // Same configuration continuity as UpgradeInstanceTemplateAppArtifactAsync: the rows
+        // are carried before the pointer moves, the operator edits after it.
+        var artifactMove = await GetInstanceTemplateAppArtifactMoveAsync(conn, tx, input, ct);
+        var carryForward = ArtifactConfigurationCarryForwardResult.Empty;
+        string? configurationCarryMessage = null;
+        if (artifactMove is not null)
+        {
+            var carry = await CarryConfigurationRowsOnPointerMoveAsync(
+                conn,
+                artifactMove.Value.ToArtifactId,
+                [artifactMove.Value.FromArtifactId],
+                ct,
+                tx);
+            configurationCarryMessage = carry.Message;
+        }
+
+        await using (var update = new SqlCommand(updateSql, conn, tx))
+        {
+            BindInstanceTemplateAppInstance(update, input, includePrimaryKey: true);
+            await update.ExecuteNonQueryAsync(ct);
+        }
+
+        if (artifactMove is not null)
+        {
+            carryForward = await CarryForwardArtifactConfigurationFilesCoreAsync(conn, tx, artifactMove.Value.ToArtifactId, ct);
+        }
+
+        await tx.CommitAsync(ct);
+        return (input.InstanceTemplateAppInstanceId, carryForward, configurationCarryMessage);
+    }
+
+    /// <summary>
+    /// Returns the artifact change a save makes to an existing desired app row, or null when the
+    /// save does not move the pointer to a newer artifact of the same app, package type and
+    /// target. Configuration files only have a meaning within one such slot, and an older
+    /// artifact keeps the configuration it was last used with.
+    /// </summary>
+    private static async Task<(int FromArtifactId, int ToArtifactId)?> GetInstanceTemplateAppArtifactMoveAsync(
+        SqlConnection conn,
+        SqlTransaction tx,
+        InstanceTemplateAppInstanceEditData input,
+        CancellationToken ct)
+    {
+        if (input.DesiredArtifactId is not int desiredArtifactId)
+        {
+            return null;
+        }
+
+        const string sql = @"
+SELECT currentArtifact.ArtifactId,
+       currentArtifact.Version,
+       desiredArtifact.Version
+FROM omp.InstanceTemplateAppInstances tai WITH (UPDLOCK)
+INNER JOIN omp.Artifacts currentArtifact
+    ON currentArtifact.ArtifactId = tai.DesiredArtifactId
+INNER JOIN omp.Artifacts desiredArtifact
+    ON desiredArtifact.ArtifactId = @DesiredArtifactId
+   AND desiredArtifact.AppId = currentArtifact.AppId
+   AND desiredArtifact.PackageType = currentArtifact.PackageType
+   AND ISNULL(desiredArtifact.TargetName, N'') = ISNULL(currentArtifact.TargetName, N'')
+WHERE tai.InstanceTemplateAppInstanceId = @InstanceTemplateAppInstanceId
+  AND currentArtifact.ArtifactId <> desiredArtifact.ArtifactId;";
+
+        await using var cmd = new SqlCommand(sql, conn, tx);
+        cmd.Parameters.Add("@InstanceTemplateAppInstanceId", SqlDbType.Int).Value = input.InstanceTemplateAppInstanceId;
+        cmd.Parameters.Add("@DesiredArtifactId", SqlDbType.Int).Value = desiredArtifactId;
+        await using var rdr = await cmd.ExecuteReaderAsync(ct);
+        if (!await rdr.ReadAsync(ct)
+            || ArtifactVersionComparer.Compare(rdr.GetString(2), rdr.GetString(1)) <= 0)
+        {
+            return null;
+        }
+
+        return (rdr.GetInt32(0), desiredArtifactId);
     }
 
     public Task DeleteInstanceTemplateAppInstanceAsync(int instanceTemplateAppInstanceId, CancellationToken ct)
@@ -824,12 +900,32 @@ WHERE tai.InstanceTemplateAppInstanceId = @InstanceTemplateAppInstanceId;";
         // Carry configuration continuity onto the new artifact BEFORE the
         // pointer moves: rows the target lacks entirely, and operator edits on
         // the current artifact where the target row is still a pristine package
-        // baseline. Same rule as the import-time auto-apply paths.
+        // baseline. Same rule as the import-time auto-apply paths, which also move
+        // enabled worker overrides that point at the replaced artifact; otherwise
+        // those workers would stay on the old version.
         const string updateSql = @"
 UPDATE omp.InstanceTemplateAppInstances
 SET DesiredArtifactId = @ArtifactId,
     UpdatedUtc = SYSUTCDATETIME()
-WHERE InstanceTemplateAppInstanceId = @InstanceTemplateAppInstanceId;";
+WHERE InstanceTemplateAppInstanceId = @InstanceTemplateAppInstanceId;
+
+UPDATE wi
+SET ArtifactId = @ArtifactId,
+    UpdatedUtc = SYSUTCDATETIME()
+FROM omp.WorkerInstances wi
+INNER JOIN omp.AppInstances ai ON ai.AppInstanceId = wi.AppInstanceId
+INNER JOIN omp.ModuleInstances mi ON mi.ModuleInstanceId = ai.ModuleInstanceId
+INNER JOIN omp.Instances i ON i.InstanceId = mi.InstanceId
+INNER JOIN omp.InstanceTemplateModuleInstances tmi
+    ON tmi.InstanceTemplateId = i.InstanceTemplateId
+   AND tmi.ModuleInstanceKey = mi.ModuleInstanceKey
+INNER JOIN omp.InstanceTemplateAppInstances tai
+    ON tai.InstanceTemplateModuleInstanceId = tmi.InstanceTemplateModuleInstanceId
+   AND tai.AppInstanceKey = ai.AppInstanceKey
+   AND tai.AppId = ai.AppId
+WHERE tai.InstanceTemplateAppInstanceId = @InstanceTemplateAppInstanceId
+  AND wi.IsEnabled = 1
+  AND wi.ArtifactId = @CurrentArtifactId;";
 
         string? configurationCarryMessage;
         ArtifactConfigurationCarryForwardResult carryForward;
@@ -845,6 +941,7 @@ WHERE InstanceTemplateAppInstanceId = @InstanceTemplateAppInstanceId;";
                 await using var update = new SqlCommand(updateSql, conn, tx);
                 Add(update, "@InstanceTemplateAppInstanceId", instanceTemplateAppInstanceId);
                 Add(update, "@ArtifactId", artifactId);
+                Add(update, "@CurrentArtifactId", currentArtifactId);
                 await update.ExecuteNonQueryAsync(ct);
 
                 // Carry operator edits from the superseded version forward to the new
@@ -1390,6 +1487,17 @@ UPDATE omp.MaintenanceFindings
 SET HostId = NULL
 WHERE HostId = @HostId;
 
+-- A finding outlives the jobs that detected it or were queued to clean it, also when it belongs
+-- to another host or to none. Both columns are foreign keys to the jobs removed below. A queued
+-- finding without a job can be queued or ignored again.
+UPDATE omp.MaintenanceFindings
+SET DetectedByHostAgentJobId = NULL
+WHERE DetectedByHostAgentJobId IN (SELECT HostAgentJobId FROM omp.HostAgentJobs WHERE HostId = @HostId);
+
+UPDATE omp.MaintenanceFindings
+SET CleanupHostAgentJobId = NULL
+WHERE CleanupHostAgentJobId IN (SELECT HostAgentJobId FROM omp.HostAgentJobs WHERE HostId = @HostId);
+
 DELETE FROM omp.HostAgentJobs
 WHERE HostId = @HostId;
 
@@ -1434,13 +1542,21 @@ WHERE HostId = @HostId;
 DELETE FROM omp.HostDeployments
 WHERE HostId = @HostId;
 
-UPDATE omp.WorkerInstances
+-- An app row without a host and host role is host-neutral, and a worker row without a host
+-- follows its app. Releasing an enabled pinned row would therefore move it to other hosts, so
+-- the rows are disabled and kept until an operator places them again. A worker whose app is
+-- released here needs no change of its own: it is already stopped by the disabled app.
+UPDATE wi
 SET HostId = NULL,
+    IsEnabled = CASE WHEN ai.HostId = @HostId THEN wi.IsEnabled ELSE CONVERT(bit, 0) END,
     UpdatedUtc = SYSUTCDATETIME()
-WHERE HostId = @HostId;
+FROM omp.WorkerInstances wi
+INNER JOIN omp.AppInstances ai ON ai.AppInstanceId = wi.AppInstanceId
+WHERE wi.HostId = @HostId;
 
 UPDATE omp.AppInstances
 SET HostId = NULL,
+    IsEnabled = 0,
     UpdatedUtc = SYSUTCDATETIME()
 WHERE HostId = @HostId;
 
@@ -1553,12 +1669,15 @@ WHERE ModuleId = @ModuleId;";
 
     public async Task<int> SaveModuleAsync(ModuleEditData input, CancellationToken ct)
     {
+        var requiredSchemaName = await GetRequiredModuleSchemaAsync(input.ModuleKey, ct);
+
         await using var conn = _db.Create();
         await conn.OpenAsync(ct);
 
         if (input.ModuleId == 0)
         {
-            var insertSql = OpenModulePlatform.ModuleDefinitions.ModuleRuntimeMaintenance.ModuleKeyCaseGuardSql("@ModuleKey") + @"
+            var insertSql = OpenModulePlatform.ModuleDefinitions.ModuleRuntimeMaintenance.ModuleKeyCaseGuardSql("@ModuleKey")
+                + RequiredModuleSchemaGuardSql + @"
 INSERT INTO omp.Modules
 (
     ModuleKey,
@@ -1583,11 +1702,13 @@ SELECT CAST(SCOPE_IDENTITY() AS int);";
 
             await using var insert = new SqlCommand(insertSql, conn);
             BindModule(insert, input, includePrimaryKey: false);
+            Add(insert, "@RequiredSchemaName", requiredSchemaName);
             input.ModuleId = Convert.ToInt32(await insert.ExecuteScalarAsync(ct));
             return input.ModuleId;
         }
 
-        var updateSql = OpenModulePlatform.ModuleDefinitions.ModuleRuntimeMaintenance.ModuleKeyCaseGuardSql("@ModuleKey", "@ModuleId") + @"
+        var updateSql = OpenModulePlatform.ModuleDefinitions.ModuleRuntimeMaintenance.ModuleKeyCaseGuardSql("@ModuleKey", "@ModuleId")
+            + RequiredModuleSchemaGuardSql + @"
 UPDATE omp.Modules
 SET ModuleKey = @ModuleKey,
     DisplayName = @DisplayName,
@@ -1601,12 +1722,73 @@ WHERE ModuleId = @ModuleId;";
 
         await using var update = new SqlCommand(updateSql, conn);
         BindModule(update, input, includePrimaryKey: true);
+        Add(update, "@RequiredSchemaName", requiredSchemaName);
         await update.ExecuteNonQueryAsync(ct);
         return input.ModuleId;
     }
 
-    public Task DeleteModuleAsync(int moduleId, CancellationToken ct)
-        => DeleteAsync("DELETE FROM omp.Modules WHERE ModuleId = @Id;", moduleId, ct);
+    public async Task DeleteModuleAsync(int moduleId, CancellationToken ct)
+    {
+        // A definition cannot be in force without its module row, so it is released with the
+        // module. Left applied, its steps and artifact rules would return with a new row that
+        // uses the same key.
+        const string sql = @"
+UPDATE omp.ModuleDefinitionDocuments
+SET IsApplied = 0,
+    UpdatedUtc = SYSUTCDATETIME()
+WHERE IsApplied = 1
+  AND ModuleKey = (SELECT ModuleKey FROM omp.Modules WHERE ModuleId = @Id);
+
+DELETE FROM omp.Modules
+WHERE ModuleId = @Id;";
+
+        await using var conn = _db.Create();
+        await conn.OpenAsync(ct);
+        await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
+        await using (var cmd = new SqlCommand(sql, conn, tx))
+        {
+            Add(cmd, "@Id", moduleId);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+
+        await tx.CommitAsync(ct);
+    }
+
+    /// <summary>
+    /// T-SQL that throws when the module's applied definition declares runtime maintenance steps
+    /// and the row would register another schema. The steps may only write the schema derived from
+    /// the module key, so another value would block every host and artifact delete.
+    /// </summary>
+    private const string RequiredModuleSchemaGuardSql = @"
+IF @RequiredSchemaName IS NOT NULL
+   AND UPPER(@SchemaName) <> UPPER(@RequiredSchemaName)
+BEGIN
+    DECLARE @RequiredSchemaMessage nvarchar(2048) = CONCAT(
+        N'Module ''', @ModuleKey,
+        N''' declares runtime maintenance steps, so its schema must be ''', @RequiredSchemaName, N'''.');
+    THROW 53241, @RequiredSchemaMessage, 1;
+END;
+";
+
+    private async Task<string?> GetRequiredModuleSchemaAsync(string moduleKey, CancellationToken ct)
+    {
+        var applied = await GetAppliedModuleDefinitionDocumentAsync(moduleKey, ct);
+        if (applied?.DefinitionJson is not { Length: > 0 } definitionJson)
+        {
+            return null;
+        }
+
+        try
+        {
+            var steps = OpenModulePlatform.ModuleDefinitions.ModuleRuntimeMaintenance.ReadSteps(definitionJson);
+            return steps.Count == 0 ? null : steps[0].SchemaName;
+        }
+        catch (InvalidOperationException)
+        {
+            // An invalid section is reported where the steps run; it must not block editing the row.
+            return null;
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Module-instance editing
@@ -2012,6 +2194,33 @@ SELECT @affected;";
         bool replaceExisting,
         CancellationToken ct)
     {
+        await using var conn = _db.Create();
+        await conn.OpenAsync(ct);
+        await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
+
+        try
+        {
+            var result = await SaveModuleDefinitionDocumentAsync(input, replaceExisting, conn, tx, ct);
+            await tx.CommitAsync(ct);
+            return result;
+        }
+        catch
+        {
+            await tx.RollbackAsync(ct);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Saves a module definition in the caller's transaction. The caller commits or rolls back.
+    /// </summary>
+    internal static async Task<ModuleDefinitionSaveResult> SaveModuleDefinitionDocumentAsync(
+        ModuleDefinitionDocumentEditData input,
+        bool replaceExisting,
+        SqlConnection conn,
+        SqlTransaction tx,
+        CancellationToken ct)
+    {
         var findSql = OpenModulePlatform.ModuleDefinitions.ModuleRuntimeMaintenance.ModuleKeyCaseGuardSql("@ModuleKey") + @"
 SELECT ModuleDefinitionDocumentId,
        DefinitionSha256
@@ -2019,57 +2228,44 @@ FROM omp.ModuleDefinitionDocuments
 WHERE ModuleKey = @ModuleKey
   AND DefinitionVersion = @DefinitionVersion;";
 
-        await using var conn = _db.Create();
-        await conn.OpenAsync(ct);
-        await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
-
-        try
+        int? existingId = null;
+        string? existingSha256 = null;
+        await using (var find = new SqlCommand(findSql, conn, tx))
         {
-            int? existingId = null;
-            string? existingSha256 = null;
-            await using (var find = new SqlCommand(findSql, conn, tx))
+            Add(find, "@ModuleKey", input.ModuleKey);
+            Add(find, "@DefinitionVersion", input.DefinitionVersion);
+            await using var rdr = await find.ExecuteReaderAsync(ct);
+            if (await rdr.ReadAsync(ct))
             {
-                Add(find, "@ModuleKey", input.ModuleKey);
-                Add(find, "@DefinitionVersion", input.DefinitionVersion);
-                await using var rdr = await find.ExecuteReaderAsync(ct);
-                if (await rdr.ReadAsync(ct))
-                {
-                    existingId = rdr.GetInt32(0);
-                    existingSha256 = rdr.GetString(1);
-                }
+                existingId = rdr.GetInt32(0);
+                existingSha256 = rdr.GetString(1);
             }
-
-            var isIdentical = existingId.HasValue
-                && string.Equals(existingSha256, input.DefinitionSha256, StringComparison.OrdinalIgnoreCase);
-
-            if (existingId.HasValue && !replaceExisting && !isIdentical)
-            {
-                throw new InvalidOperationException(
-                    "A module definition with the same module key and version already exists, but the uploaded JSON is different. Confirm replacement or use a new definition version.");
-            }
-
-            var documentId = existingId ?? await InsertModuleDefinitionDocumentAsync(conn, tx, input, ct);
-            if (existingId.HasValue && (replaceExisting || !isIdentical))
-            {
-                await UpdateModuleDefinitionDocumentAsync(conn, tx, documentId, input, ct);
-            }
-
-            await ReplaceModuleDefinitionCompatibilityAsync(conn, tx, documentId, input.CompatibleArtifacts, ct);
-            await tx.CommitAsync(ct);
-
-            return new ModuleDefinitionSaveResult
-            {
-                ModuleDefinitionDocumentId = documentId,
-                Created = !existingId.HasValue,
-                Replaced = existingId.HasValue && replaceExisting && !isIdentical,
-                WasIdentical = existingId.HasValue && isIdentical
-            };
         }
-        catch
+
+        var isIdentical = existingId.HasValue
+            && string.Equals(existingSha256, input.DefinitionSha256, StringComparison.OrdinalIgnoreCase);
+
+        if (existingId.HasValue && !replaceExisting && !isIdentical)
         {
-            await tx.RollbackAsync(ct);
-            throw;
+            throw new InvalidOperationException(
+                "A module definition with the same module key and version already exists, but the uploaded JSON is different. Confirm replacement or use a new definition version.");
         }
+
+        var documentId = existingId ?? await InsertModuleDefinitionDocumentAsync(conn, tx, input, ct);
+        if (existingId.HasValue && (replaceExisting || !isIdentical))
+        {
+            await UpdateModuleDefinitionDocumentAsync(conn, tx, documentId, input, ct);
+        }
+
+        await ReplaceModuleDefinitionCompatibilityAsync(conn, tx, documentId, input.CompatibleArtifacts, ct);
+
+        return new ModuleDefinitionSaveResult
+        {
+            ModuleDefinitionDocumentId = documentId,
+            Created = !existingId.HasValue,
+            Replaced = existingId.HasValue && replaceExisting && !isIdentical,
+            WasIdentical = existingId.HasValue && isIdentical
+        };
     }
 
     public async Task<ModuleDefinitionApplyResult> ApplyModuleDefinitionDocumentAsync(
@@ -2090,7 +2286,143 @@ WHERE ModuleKey = @ModuleKey
             };
         }
 
+        var definition = await GetModuleDefinitionDocumentAsync(moduleDefinitionDocumentId, ct)
+            ?? throw new InvalidOperationException("Module definition document was not found.");
+        var slots = await GetModuleDefinitionCompatibilityAsync(moduleDefinitionDocumentId, ct);
+        var eligibleArtifactsJson = await GetEligibleArtifactsJsonForModuleDefinitionAsync(
+            definition.ModuleKey,
+            slots,
+            ct);
+
+        await using var conn = _db.Create();
+        await conn.OpenAsync(ct);
+        await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
+
+        try
+        {
+            await ApplyModuleDefinitionDocumentAsync(moduleDefinitionDocumentId, eligibleArtifactsJson, conn, tx, ct);
+            await tx.CommitAsync(ct);
+        }
+        catch
+        {
+            await tx.RollbackAsync(ct);
+            throw;
+        }
+
+        return new ModuleDefinitionApplyResult
+        {
+            Applied = true,
+            IncompatibleReferences = incompatibleReferences
+        };
+    }
+
+    /// <summary>
+    /// Saves and applies a module definition in one transaction, so a failed apply leaves the
+    /// stored definition unchanged.
+    /// </summary>
+    /// <remarks>
+    /// When current artifact references do not fit the definition and that is not allowed, the
+    /// definition is stored for review without being applied, as in separate calls. The one
+    /// exception is a replacement of the applied definition: storing it would change the rules in
+    /// force without applying them, so nothing is stored and <c>Save</c> is null.
+    /// </remarks>
+    internal async Task<(ModuleDefinitionSaveResult? Save, ModuleDefinitionApplyResult Apply)> SaveAndApplyModuleDefinitionDocumentAsync(
+        ModuleDefinitionDocumentEditData input,
+        bool replaceExisting,
+        bool allowTemporaryIncompatibleArtifacts,
+        CancellationToken ct)
+    {
+        // These reads open their own connections, so they run before the transaction takes locks.
+        var slots = input.CompatibleArtifacts
+            .Select(static entry => new ModuleDefinitionCompatibilityRow
+            {
+                AppKey = entry.AppKey,
+                PackageType = entry.PackageType,
+                TargetName = entry.TargetName,
+                RelativePathTemplate = entry.RelativePathTemplate,
+                MinArtifactVersion = entry.MinArtifactVersion,
+                MaxArtifactVersion = entry.MaxArtifactVersion
+            })
+            .ToList();
+        var references = await GetCurrentArtifactReferencesForModuleAsync(input.ModuleKey, ct);
+        var incompatibleReferences = references
+            .Where(reference => !slots.Any(slot => IsCompatibleArtifactReference(reference, slot)))
+            .ToList();
+        var canApply = incompatibleReferences.Count == 0 || allowTemporaryIncompatibleArtifacts;
+        var eligibleArtifactsJson = await GetEligibleArtifactsJsonForModuleDefinitionAsync(input.ModuleKey, slots, ct);
+        var applyResult = new ModuleDefinitionApplyResult
+        {
+            Applied = canApply,
+            IncompatibleReferences = incompatibleReferences
+        };
+
+        await using var conn = _db.Create();
+        await conn.OpenAsync(ct);
+        await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
+
+        try
+        {
+            var saveResult = await SaveModuleDefinitionDocumentAsync(input, replaceExisting, conn, tx, ct);
+            if (canApply)
+            {
+                await ApplyModuleDefinitionDocumentAsync(
+                    saveResult.ModuleDefinitionDocumentId,
+                    eligibleArtifactsJson,
+                    conn,
+                    tx,
+                    ct);
+            }
+            else if (saveResult.Replaced)
+            {
+                await using var isApplied = new SqlCommand(
+                    "SELECT IsApplied FROM omp.ModuleDefinitionDocuments WHERE ModuleDefinitionDocumentId = @ModuleDefinitionDocumentId;",
+                    conn,
+                    tx);
+                Add(isApplied, "@ModuleDefinitionDocumentId", saveResult.ModuleDefinitionDocumentId);
+                if (await isApplied.ExecuteScalarAsync(ct) is true)
+                {
+                    await tx.RollbackAsync(ct);
+                    return (null, applyResult);
+                }
+            }
+
+            await tx.CommitAsync(ct);
+            return (saveResult, applyResult);
+        }
+        catch
+        {
+            await tx.RollbackAsync(ct);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Applies a stored module definition in the caller's transaction. The caller has checked the
+    /// current artifact references and commits or rolls back.
+    /// </summary>
+    internal static async Task ApplyModuleDefinitionDocumentAsync(
+        int moduleDefinitionDocumentId,
+        string eligibleArtifactsJson,
+        SqlConnection conn,
+        SqlTransaction tx,
+        CancellationToken ct)
+    {
         var sql = @"
+DECLARE @EligibleArtifacts TABLE
+(
+    ArtifactId int NOT NULL PRIMARY KEY,
+    VersionRank int NOT NULL
+);
+
+INSERT INTO @EligibleArtifacts (ArtifactId, VersionRank)
+SELECT ArtifactId, VersionRank
+FROM OPENJSON(@EligibleArtifactsJson)
+WITH
+(
+    ArtifactId int N'$.artifactId',
+    VersionRank int N'$.versionRank'
+);
+
 DECLARE @DefinitionJson nvarchar(max);
 DECLARE @ModuleKey nvarchar(100);
 DECLARE @ModuleDisplayName nvarchar(200);
@@ -2138,7 +2470,7 @@ BEGIN
                    SchemaName = source.SchemaName,
                    Description = source.Description,
                    SortOrder = source.SortOrder,
-                   IsEnabled = source.IsEnabled,
+                   -- IsEnabled is only seeded on insert: the operator owns it afterwards.
                    UpdatedUtc = SYSUTCDATETIME()
     WHEN NOT MATCHED THEN
         INSERT(ModuleKey, DisplayName, ModuleType, SchemaName, Description, SortOrder, IsEnabled)
@@ -2183,7 +2515,7 @@ BEGIN
                    AllowMultipleActiveInstances = source.AllowMultipleActiveInstances,
                    Description = source.Description,
                    SortOrder = source.SortOrder,
-                   IsEnabled = source.IsEnabled,
+                   -- IsEnabled is only seeded on insert: the operator owns it afterwards.
                    UpdatedUtc = SYSUTCDATETIME()
     WHEN NOT MATCHED THEN
         INSERT(ModuleId, AppKey, DisplayName, AppType, AllowMultipleActiveInstances, Description, SortOrder, IsEnabled)
@@ -2233,7 +2565,7 @@ BEGIN
                    DisplayName = source.DisplayName,
                    Description = source.Description,
                    SortOrder = source.SortOrder,
-                   IsEnabled = source.IsEnabled,
+                   -- IsEnabled is only seeded on insert: the operator owns it afterwards.
                    UpdatedUtc = SYSUTCDATETIME()
     WHEN NOT MATCHED THEN
         INSERT(ModuleInstanceId, InstanceId, ModuleId, ModuleInstanceKey, DisplayName, Description, IsEnabled, SortOrder)
@@ -2280,7 +2612,7 @@ BEGIN
                    DisplayName = source.DisplayName,
                    Description = source.Description,
                    SortOrder = source.SortOrder,
-                   IsEnabled = source.IsEnabled,
+                   -- IsEnabled is only seeded on insert: the operator owns it afterwards.
                    UpdatedUtc = SYSUTCDATETIME()
     WHEN NOT MATCHED THEN
         INSERT(InstanceTemplateId, ModuleId, ModuleInstanceKey, DisplayName, Description, SortOrder, IsEnabled)
@@ -2386,17 +2718,12 @@ BEGIN
         (
             SELECT TOP (1) item.ArtifactId
             FROM omp.Artifacts item
+            INNER JOIN @EligibleArtifacts eligible ON eligible.ArtifactId = item.ArtifactId
             WHERE item.AppId = source.AppId
               AND item.IsEnabled = 1
               AND item.PackageType = COALESCE(source.PackageType, source.DefaultPackageType)
               AND (source.TargetName IS NULL OR item.TargetName = source.TargetName)
-            ORDER BY
-                COALESCE(TRY_CONVERT(int, PARSENAME(item.Version, 4)), 0) DESC,
-                COALESCE(TRY_CONVERT(int, PARSENAME(item.Version, 3)), 0) DESC,
-                COALESCE(TRY_CONVERT(int, PARSENAME(item.Version, 2)), 0) DESC,
-                COALESCE(TRY_CONVERT(int, PARSENAME(item.Version, 1)), 0) DESC,
-                item.Version DESC,
-                item.ArtifactId DESC
+            ORDER BY eligible.VersionRank
         ) artifact
     )
     MERGE omp.AppInstances AS target
@@ -2404,20 +2731,36 @@ BEGIN
     ON target.ModuleInstanceId = source.ModuleInstanceId
     AND target.AppInstanceKey = source.AppInstanceKey
     WHEN MATCHED THEN
-        UPDATE SET HostId = source.HostId,
-                   TargetHostTemplateId = source.TargetHostTemplateId,
+        -- Same ownership rules as the template rows below: DesiredState, IsEnabled
+        -- and IsAllowed belong to the operator, placement and deployment values are
+        -- only filled when the row has none, and an existing artifact pointer is
+        -- moved by the artifact apply, which also carries configuration files. That
+        -- apply skips disabled rows, so a disabled row whose artifact the definition
+        -- does not allow is moved here.
+        UPDATE SET HostId = CASE
+                       WHEN target.HostId IS NOT NULL OR target.TargetHostTemplateId IS NOT NULL THEN target.HostId
+                       ELSE source.HostId
+                   END,
+                   TargetHostTemplateId = CASE
+                       WHEN target.HostId IS NOT NULL OR target.TargetHostTemplateId IS NOT NULL THEN target.TargetHostTemplateId
+                       ELSE source.TargetHostTemplateId
+                   END,
                    AppId = source.AppId,
                    DisplayName = source.DisplayName,
                    Description = source.Description,
-                   RoutePath = source.RoutePath,
-                   PublicUrl = source.PublicUrl,
-                   InstallPath = source.InstallPath,
-                   InstallationName = source.InstallationName,
-                   ArtifactId = COALESCE(source.ArtifactId, target.ArtifactId),
-                   DesiredState = source.DesiredState,
+                   RoutePath = COALESCE(target.RoutePath, source.RoutePath),
+                   PublicUrl = COALESCE(target.PublicUrl, source.PublicUrl),
+                   InstallPath = COALESCE(target.InstallPath, source.InstallPath),
+                   InstallationName = COALESCE(target.InstallationName, source.InstallationName),
+                   ArtifactId = CASE
+                       WHEN target.ArtifactId IS NULL OR target.AppId <> source.AppId THEN source.ArtifactId
+                       WHEN target.IsEnabled = 0
+                            AND source.ArtifactId IS NOT NULL
+                            AND NOT EXISTS (SELECT 1 FROM @EligibleArtifacts eligible WHERE eligible.ArtifactId = target.ArtifactId)
+                           THEN source.ArtifactId
+                       ELSE target.ArtifactId
+                   END,
                    SortOrder = source.SortOrder,
-                   IsEnabled = source.IsEnabled,
-                   IsAllowed = source.IsAllowed,
                    UpdatedUtc = SYSUTCDATETIME()
     WHEN NOT MATCHED THEN
         INSERT(AppInstanceId, ModuleInstanceId, HostId, TargetHostTemplateId, AppId, AppInstanceKey, DisplayName, Description, RoutePath, PublicUrl, InstallPath, InstallationName, ArtifactId, IsEnabled, IsAllowed, DesiredState, SortOrder)
@@ -2523,17 +2866,12 @@ BEGIN
         (
             SELECT TOP (1) item.ArtifactId
             FROM omp.Artifacts item
+            INNER JOIN @EligibleArtifacts eligible ON eligible.ArtifactId = item.ArtifactId
             WHERE item.AppId = source.AppId
               AND item.IsEnabled = 1
               AND item.PackageType = COALESCE(source.PackageType, source.DefaultPackageType)
               AND (source.TargetName IS NULL OR item.TargetName = source.TargetName)
-            ORDER BY
-                COALESCE(TRY_CONVERT(int, PARSENAME(item.Version, 4)), 0) DESC,
-                COALESCE(TRY_CONVERT(int, PARSENAME(item.Version, 3)), 0) DESC,
-                COALESCE(TRY_CONVERT(int, PARSENAME(item.Version, 2)), 0) DESC,
-                COALESCE(TRY_CONVERT(int, PARSENAME(item.Version, 1)), 0) DESC,
-                item.Version DESC,
-                item.ArtifactId DESC
+            ORDER BY eligible.VersionRank
         ) artifact
     )
     MERGE omp.InstanceTemplateAppInstances AS target
@@ -2542,20 +2880,38 @@ BEGIN
     AND target.AppInstanceKey = source.AppInstanceKey
     WHEN MATCHED THEN
         -- Operator-owned columns (DesiredState, IsEnabled, IsAllowed) are never
-        -- overwritten by a re-import; RoutePath/InstallPath/InstallationName are
-        -- only filled when the existing row has no value yet (operators may set
-        -- environment-specific deployment values). Descriptive columns still
-        -- follow the module definition seed.
-        UPDATE SET InstanceTemplateHostId = source.InstanceTemplateHostId,
-                   TargetHostTemplateId = source.TargetHostTemplateId,
+        -- overwritten by a re-import; RoutePath/PublicUrl/InstallPath/
+        -- InstallationName are only filled when the existing row has no value yet
+        -- (operators may set environment-specific deployment values). Placement is
+        -- one value in two columns: it is only filled when the row has neither a
+        -- host nor a host role, because clearing it would deploy the app on every
+        -- host. An existing artifact pointer is moved by the artifact apply, which
+        -- also carries configuration files. That apply skips disabled rows, so a
+        -- disabled row whose artifact the definition does not allow is moved here.
+        -- Descriptive columns still follow the module definition seed.
+        UPDATE SET InstanceTemplateHostId = CASE
+                       WHEN target.InstanceTemplateHostId IS NOT NULL OR target.TargetHostTemplateId IS NOT NULL THEN target.InstanceTemplateHostId
+                       ELSE source.InstanceTemplateHostId
+                   END,
+                   TargetHostTemplateId = CASE
+                       WHEN target.InstanceTemplateHostId IS NOT NULL OR target.TargetHostTemplateId IS NOT NULL THEN target.TargetHostTemplateId
+                       ELSE source.TargetHostTemplateId
+                   END,
                    AppId = source.AppId,
                    DisplayName = source.DisplayName,
                    Description = source.Description,
                    RoutePath = COALESCE(target.RoutePath, source.RoutePath),
-                   PublicUrl = source.PublicUrl,
+                   PublicUrl = COALESCE(target.PublicUrl, source.PublicUrl),
                    InstallPath = COALESCE(target.InstallPath, source.InstallPath),
                    InstallationName = COALESCE(target.InstallationName, source.InstallationName),
-                   DesiredArtifactId = COALESCE(source.ArtifactId, target.DesiredArtifactId),
+                   DesiredArtifactId = CASE
+                       WHEN target.DesiredArtifactId IS NULL OR target.AppId <> source.AppId THEN source.ArtifactId
+                       WHEN target.IsEnabled = 0
+                            AND source.ArtifactId IS NOT NULL
+                            AND NOT EXISTS (SELECT 1 FROM @EligibleArtifacts eligible WHERE eligible.ArtifactId = target.DesiredArtifactId)
+                           THEN source.ArtifactId
+                       ELSE target.DesiredArtifactId
+                   END,
                    SortOrder = source.SortOrder,
                    UpdatedUtc = SYSUTCDATETIME()
     WHEN NOT MATCHED THEN
@@ -2569,28 +2925,64 @@ SET IsApplied = CASE WHEN ModuleDefinitionDocumentId = @ModuleDefinitionDocument
     UpdatedUtc = SYSUTCDATETIME()
 WHERE ModuleKey = @ModuleKey;";
 
-        await using var conn = _db.Create();
-        await conn.OpenAsync(ct);
-        await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
+        await using var cmd = new SqlCommand(sql, conn, tx);
+        Add(cmd, "@ModuleDefinitionDocumentId", moduleDefinitionDocumentId);
+        cmd.Parameters.Add("@EligibleArtifactsJson", SqlDbType.NVarChar, -1).Value = eligibleArtifactsJson;
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
 
-        try
+    /// <summary>
+    /// Lists the module's enabled artifacts that match a compatibility slot of the definition,
+    /// newest first, as a JSON array of <c>artifactId</c> and <c>versionRank</c>. A definition
+    /// without slots states no restriction, so every enabled artifact is listed. The version
+    /// range and order are evaluated here because T-SQL cannot compare versions the way
+    /// <see cref="ArtifactVersionComparer"/> does.
+    /// </summary>
+    private async Task<string> GetEligibleArtifactsJsonForModuleDefinitionAsync(
+        string moduleKey,
+        IReadOnlyList<ModuleDefinitionCompatibilityRow> slots,
+        CancellationToken ct)
+    {
+        const string sql = @"
+SELECT ar.ArtifactId,
+       a.AppKey,
+       ar.Version,
+       ar.PackageType,
+       ar.TargetName
+FROM omp.Modules m
+INNER JOIN omp.Apps a ON a.ModuleId = m.ModuleId
+INNER JOIN omp.Artifacts ar ON ar.AppId = a.AppId
+WHERE m.ModuleKey = @ModuleKey
+  AND ar.IsEnabled = 1;";
+
+        var candidates = new List<ModuleDefinitionArtifactReferenceRow>();
+        await using (var conn = _db.Create())
         {
-            await using var cmd = new SqlCommand(sql, conn, tx);
-            Add(cmd, "@ModuleDefinitionDocumentId", moduleDefinitionDocumentId);
-            await cmd.ExecuteNonQueryAsync(ct);
-            await tx.CommitAsync(ct);
-        }
-        catch
-        {
-            await tx.RollbackAsync(ct);
-            throw;
+            await conn.OpenAsync(ct);
+            await using var cmd = new SqlCommand(sql, conn);
+            Add(cmd, "@ModuleKey", moduleKey);
+            await using var rdr = await cmd.ExecuteReaderAsync(ct);
+            while (await rdr.ReadAsync(ct))
+            {
+                candidates.Add(new ModuleDefinitionArtifactReferenceRow
+                {
+                    ArtifactId = rdr.GetInt32(0),
+                    AppKey = rdr.GetString(1),
+                    Version = rdr.GetString(2),
+                    PackageType = rdr.GetString(3),
+                    TargetName = rdr.IsDBNull(4) ? null : rdr.GetString(4)
+                });
+            }
         }
 
-        return new ModuleDefinitionApplyResult
-        {
-            Applied = true,
-            IncompatibleReferences = incompatibleReferences
-        };
+        var eligible = candidates
+            .Where(candidate => slots.Count == 0
+                || slots.Any(slot => IsCompatibleArtifactReference(candidate, slot)))
+            .OrderByDescending(static candidate => candidate.Version, ArtifactVersionComparer.Instance)
+            .ThenByDescending(static candidate => candidate.ArtifactId)
+            .Select(static (candidate, index) => new { artifactId = candidate.ArtifactId, versionRank = index });
+
+        return JsonSerializer.Serialize(eligible);
     }
 
     public async Task<IReadOnlyList<ModuleDefinitionIntegritySummaryRow>> GetModuleDefinitionIntegritySummariesAsync(
@@ -3321,7 +3713,9 @@ SELECT CASE WHEN EXISTS
     /// retry lands on this existing-identity path. When the artifact has no
     /// configuration rows yet, the interrupted carry-forward is resumed in the
     /// same transaction; otherwise this is a plain replace, so a deliberate
-    /// operator revert on the existing rows is never overwritten again.
+    /// operator revert on the existing rows is never overwritten again. A plain
+    /// replace reports the operator-owned rows it kept without a baseline or
+    /// overwrote, with no source version.
     /// </summary>
     public async Task<(int ReplacedCount, ArtifactConfigurationCarryForwardResult CarryForward)> ReplaceArtifactConfigurationFilesResumingCarryForwardAsync(
         int artifactId,
@@ -3350,11 +3744,21 @@ SELECT CASE WHEN EXISTS
             resumeCarryForward = Convert.ToInt32(await probe.ExecuteScalarAsync(ct)) == 1;
         }
 
-        await ReplaceArtifactConfigurationFilesCoreAsync(conn, tx, artifactId, configurationFiles, ct);
+        var reimportItems = await ReplaceArtifactConfigurationFilesCoreAsync(conn, tx, artifactId, configurationFiles, ct);
 
-        var carryForwardResult = resumeCarryForward && configurationFiles.Count > 0
-            ? await CarryForwardArtifactConfigurationFilesCoreAsync(conn, tx, artifactId, ct)
-            : ArtifactConfigurationCarryForwardResult.Empty;
+        // Without a resumed carry-forward the result reports what the re-import itself did to
+        // operator-owned rows. There is no source version then: both texts belong to this artifact.
+        ArtifactConfigurationCarryForwardResult carryForwardResult;
+        if (resumeCarryForward && configurationFiles.Count > 0)
+        {
+            carryForwardResult = await CarryForwardArtifactConfigurationFilesCoreAsync(conn, tx, artifactId, ct);
+        }
+        else
+        {
+            carryForwardResult = reimportItems.Count == 0
+                ? ArtifactConfigurationCarryForwardResult.Empty
+                : new ArtifactConfigurationCarryForwardResult(null, reimportItems);
+        }
 
         await tx.CommitAsync(ct);
         return (configurationFiles.Count, carryForwardResult);
@@ -3410,7 +3814,11 @@ SELECT CASE WHEN EXISTS
             : new ArtifactConfigurationCarryForwardResult(sourceVersion, items);
     }
 
-    private async Task ReplaceArtifactConfigurationFilesCoreAsync(
+    /// <summary>
+    /// Replaces the package-delivered rows and returns the files where a row the operator
+    /// owned was kept or was overwritten by a changed package file.
+    /// </summary>
+    private async Task<IReadOnlyList<ArtifactConfigurationCarryForwardItem>> ReplaceArtifactConfigurationFilesCoreAsync(
         SqlConnection conn,
         SqlTransaction tx,
         int artifactId,
@@ -3438,6 +3846,7 @@ SELECT CASE WHEN EXISTS
         var incomingPaths = configurationFiles
             .Select(static file => file.RelativePath)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var items = new List<ArtifactConfigurationCarryForwardItem>();
         foreach (var stalePath in existingPaths.Where(path => !incomingPaths.Contains(path)))
         {
             await using var delete = new SqlCommand(
@@ -3446,7 +3855,12 @@ SELECT CASE WHEN EXISTS
                 tx);
             Add(delete, "@ArtifactId", artifactId);
             Add(delete, "@RelativePath", stalePath);
-            await delete.ExecuteNonQueryAsync(ct);
+            if (await delete.ExecuteScalarAsync(ct) is string outcome)
+            {
+                items.Add(new ArtifactConfigurationCarryForwardItem(
+                    stalePath,
+                    Enum.Parse<ArtifactConfigurationCarryForwardOutcome>(outcome)));
+            }
         }
 
         foreach (var configurationFile in configurationFiles)
@@ -3458,8 +3872,15 @@ SELECT CASE WHEN EXISTS
             Add(upsert, "@ArtifactId", artifactId);
             Add(upsert, "@RelativePath", configurationFile.RelativePath);
             Add(upsert, "@FileContent", configurationFile.FileContent);
-            await upsert.ExecuteNonQueryAsync(ct);
+            if (await upsert.ExecuteScalarAsync(ct) is string outcome)
+            {
+                items.Add(new ArtifactConfigurationCarryForwardItem(
+                    configurationFile.RelativePath,
+                    Enum.Parse<ArtifactConfigurationCarryForwardOutcome>(outcome)));
+            }
         }
+
+        return items;
     }
 
     public async Task<ArtifactConfigurationCarryForwardResult> CarryForwardArtifactConfigurationFilesAsync(
@@ -3605,7 +4026,7 @@ ORDER BY ar.ArtifactId;";
             await conn.OpenAsync(ct);
             await using var command = conn.CreateCommand();
             command.CommandText = @"
-SELECT ar.AppId, ar.ArtifactId, ar.Version
+SELECT ar.AppId, ar.ArtifactId, ar.Version, ar.PackageType, a.AppType
 FROM omp.Artifacts ar
 INNER JOIN omp.Apps a ON a.AppId = ar.AppId
 INNER JOIN omp.Modules m ON m.ModuleId = a.ModuleId
@@ -3617,6 +4038,13 @@ WHERE m.ModuleKey = @moduleKey
             await using var reader = await command.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
+                // Metadata packages such as channel-type share the app with its runtime
+                // package. They can never be applied, so they must not win the newest pick.
+                if (!IsArtifactPackageCompatibleWithAppType(reader.GetString(3), reader.GetString(4)))
+                {
+                    continue;
+                }
+
                 candidates.Add((
                     reader.GetInt32(0),
                     reader.GetInt32(1),
@@ -6052,8 +6480,20 @@ WHERE AppInstanceId = @Id
             ?? throw new InvalidOperationException(
                 "The module definition SQL contains a bootstrap PortalAdmin placeholder, but no existing PortalAdmins principal was found to reuse.");
 
-        var principalLiteral = ToSqlUnicodeLiteral(principal.Principal);
-        var principalTypeLiteral = ToSqlUnicodeLiteral(principal.PrincipalType);
+        return PatchBootstrapPortalAdminPrincipal(sqlText, principal.PrincipalType, principal.Principal);
+    }
+
+    /// <summary>
+    /// Replaces the bootstrap principal, and its type where the script states one, in module
+    /// definition SQL.
+    /// </summary>
+    internal static string PatchBootstrapPortalAdminPrincipal(
+        string sqlText,
+        string principalType,
+        string principal)
+    {
+        var principalLiteral = ToSqlUnicodeLiteral(principal);
+        var principalTypeLiteral = ToSqlUnicodeLiteral(principalType);
 
         // MatchEvaluator, not the string overload: ToSqlUnicodeLiteral appends a closing
         // quote, so any principal ending in $ produces the Regex substitution token $'
@@ -6067,12 +6507,20 @@ WHERE AppInstanceId = @Id
             _ => $"DECLARE @BootstrapPortalAdminPrincipal nvarchar(256) = {principalLiteral};",
             RegexOptions.IgnoreCase);
 
+        patched = Regex.Replace(
+            patched,
+            @"DECLARE\s+@BootstrapPortalAdminPrincipalType\s+nvarchar\(\d+\)\s*=\s*N'(?:''|[^'])*';",
+            _ => $"DECLARE @BootstrapPortalAdminPrincipalType nvarchar(50) = {principalTypeLiteral};",
+            RegexOptions.IgnoreCase);
+
         // The historical Portal initialization script hardcodes ADUser because the
         // installer normally patches the script before execution. Portal repair runs
         // after bootstrap and must preserve whichever principal type is already active.
+        // Only the check for the bootstrap principal itself is rewritten: stored core
+        // scripts also migrate legacy User rows to ADUser, and that must stay ADUser.
         patched = Regex.Replace(
             patched,
-            @"PrincipalType\s*=\s*N'ADUser'",
+            @"PrincipalType\s*=\s*N'ADUser'(?=\s+AND\s+(?:\w+\.)?Principal\s*=\s*@BootstrapPortalAdminPrincipal\b)",
             _ => $"PrincipalType = {principalTypeLiteral}",
             RegexOptions.IgnoreCase);
         patched = Regex.Replace(

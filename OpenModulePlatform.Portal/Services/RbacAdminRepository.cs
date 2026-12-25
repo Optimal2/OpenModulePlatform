@@ -1,4 +1,5 @@
 // File: OpenModulePlatform.Portal/Services/RbacAdminRepository.cs
+using OpenModulePlatform.Portal.Security;
 using OpenModulePlatform.Web.Shared.Services;
 using Microsoft.Data.SqlClient;
 using System.Data;
@@ -36,6 +37,11 @@ public sealed class RbacAdminRepository
         => string.Equals(name, "PortalAdmins", StringComparison.OrdinalIgnoreCase)
             || string.Equals(name, "Everyone", StringComparison.OrdinalIgnoreCase)
             || string.Equals(name, "AuthenticatedUsers", StringComparison.OrdinalIgnoreCase);
+
+    // The Portal checks these permissions by name, so renaming or deleting one locks users out.
+    private static bool IsBuiltInPermissionName(string? name)
+        => string.Equals(name, OmpPortalPermissions.Admin, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, OmpPortalPermissions.View, StringComparison.OrdinalIgnoreCase);
 
     private readonly SqlConnectionFactory _db;
 
@@ -655,14 +661,29 @@ UPDATE omp.Permissions
 SET Name = @Name,
     Description = @Description,
     UpdatedUtc = SYSUTCDATETIME()
-WHERE PermissionId = @PermissionId;";
+WHERE PermissionId = @PermissionId
+  AND (Name NOT IN (N'OMP.Portal.Admin', N'OMP.Portal.View') OR Name = @Name);";
 
+        int affected;
         await using (var update = new SqlCommand(updateSql, conn))
         {
             update.Parameters.Add("@PermissionId", SqlDbType.Int).Value = input.PermissionId;
             AddNVarChar(update, "@Name", input.Name, NameColumnLength);
             AddNVarChar(update, "@Description", input.Description, DescriptionColumnLength);
-            await update.ExecuteNonQueryAsync(ct);
+            affected = await update.ExecuteNonQueryAsync(ct);
+        }
+
+        if (affected == 0)
+        {
+            const string currentNameSql = "SELECT Name FROM omp.Permissions WHERE PermissionId = @PermissionId;";
+            await using var currentName = new SqlCommand(currentNameSql, conn);
+            currentName.Parameters.Add("@PermissionId", SqlDbType.Int).Value = input.PermissionId;
+            var permissionName = await currentName.ExecuteScalarAsync(ct) as string;
+            if (IsBuiltInPermissionName(permissionName)
+                && !string.Equals(permissionName, input.Name, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"The built-in permission '{permissionName}' cannot be renamed.");
+            }
         }
 
         return input.PermissionId;
@@ -721,6 +742,31 @@ WHERE PermissionId = @PermissionId;";
                 roleId,
                 ct);
 
+            // A widget without rules is visible to everyone. Where this role is the only rule,
+            // an administrator rule takes its place before the role's rows are deleted. The rows
+            // stay locked so a concurrent role or permission delete cannot remove the other rules.
+            await DeleteByRoleAsync(
+                conn,
+                (SqlTransaction)tx,
+                @"IF OBJECT_ID(N'omp_portal.widget_permissions', N'U') IS NOT NULL
+    EXEC sp_executesql N'
+INSERT INTO omp_portal.widget_permissions(widget_id, permission_id, role_id)
+SELECT DISTINCT removed.widget_id,
+       (SELECT PermissionId FROM omp.Permissions WHERE Name = N''OMP.Portal.Admin''),
+       NULL
+FROM omp_portal.widget_permissions removed WITH (UPDLOCK, HOLDLOCK)
+WHERE removed.role_id = @RoleId
+  AND NOT EXISTS
+  (
+      SELECT 1
+      FROM omp_portal.widget_permissions remaining WITH (UPDLOCK, HOLDLOCK)
+      WHERE remaining.widget_id = removed.widget_id
+        AND (remaining.role_id IS NULL OR remaining.role_id <> @RoleId)
+  );',
+        N'@RoleId int', @RoleId = @RoleId;",
+                roleId,
+                ct);
+
             // Two module-owned children were missed, so a role granted read access to a
             // content page could not be deleted (R8-P3-6).
             await DeleteByRoleAsync(
@@ -771,6 +817,18 @@ WHERE PermissionId = @PermissionId;";
         await using var tx = await conn.BeginTransactionAsync(ct);
         try
         {
+            var permissionName = await GetPermissionNameForUpdateAsync(conn, (SqlTransaction)tx, permissionId, ct);
+            if (permissionName is null)
+            {
+                await tx.RollbackAsync(ct);
+                return false;
+            }
+
+            if (IsBuiltInPermissionName(permissionName))
+            {
+                throw new InvalidOperationException($"The built-in permission '{permissionName}' cannot be deleted.");
+            }
+
             // omp.Permissions has five FK children and there is no ON DELETE CASCADE, so a
             // missing one is a hard error rather than an orphan. Only RolePermissions was
             // cleared here, while the DeleteRoleAsync sibling above already clears
@@ -783,6 +841,28 @@ WHERE PermissionId = @PermissionId;";
                 conn,
                 (SqlTransaction)tx,
                 "DELETE FROM omp.RolePermissions WHERE PermissionId = @PermissionId;",
+                permissionId,
+                ct);
+
+            // An app or widget without rules is visible to everyone. Where this permission is
+            // the only rule, an administrator rule takes its place before the rows are deleted.
+            // The rows stay locked so a concurrent delete cannot remove the other rules.
+            await DeleteByPermissionAsync(
+                conn,
+                (SqlTransaction)tx,
+                @"INSERT INTO omp.AppPermissions(AppId, PermissionId, RequireAll)
+SELECT removed.AppId,
+       (SELECT PermissionId FROM omp.Permissions WHERE Name = N'OMP.Portal.Admin'),
+       0
+FROM omp.AppPermissions removed WITH (UPDLOCK, HOLDLOCK)
+WHERE removed.PermissionId = @PermissionId
+  AND NOT EXISTS
+  (
+      SELECT 1
+      FROM omp.AppPermissions remaining WITH (UPDLOCK, HOLDLOCK)
+      WHERE remaining.AppId = removed.AppId
+        AND remaining.PermissionId <> @PermissionId
+  );",
                 permissionId,
                 ct);
 
@@ -800,7 +880,29 @@ WHERE PermissionId = @PermissionId;";
                 permissionId,
                 ct);
 
-            // Module-owned; guarded so the statement is a no-op where the module is absent.
+            // Module-owned; guarded so the statements are no-ops where the module is absent.
+            await DeleteByPermissionAsync(
+                conn,
+                (SqlTransaction)tx,
+                @"IF OBJECT_ID(N'omp_portal.widget_permissions', N'U') IS NOT NULL
+    EXEC sp_executesql N'
+INSERT INTO omp_portal.widget_permissions(widget_id, permission_id, role_id)
+SELECT DISTINCT removed.widget_id,
+       (SELECT PermissionId FROM omp.Permissions WHERE Name = N''OMP.Portal.Admin''),
+       NULL
+FROM omp_portal.widget_permissions removed WITH (UPDLOCK, HOLDLOCK)
+WHERE removed.permission_id = @PermissionId
+  AND NOT EXISTS
+  (
+      SELECT 1
+      FROM omp_portal.widget_permissions remaining WITH (UPDLOCK, HOLDLOCK)
+      WHERE remaining.widget_id = removed.widget_id
+        AND (remaining.permission_id IS NULL OR remaining.permission_id <> @PermissionId)
+  );',
+        N'@PermissionId int', @PermissionId = @PermissionId;",
+                permissionId,
+                ct);
+
             await DeleteByPermissionAsync(
                 conn,
                 (SqlTransaction)tx,
@@ -871,11 +973,31 @@ END";
 
         await using var conn = _db.Create();
         await conn.OpenAsync(ct);
+        await using var tx = (SqlTransaction)await conn.BeginTransactionAsync(ct);
+        try
+        {
+            var roleName = await GetRoleNameForUpdateAsync(conn, tx, roleId, ct);
+            if (string.Equals(roleName, "PortalAdmins", StringComparison.OrdinalIgnoreCase))
+            {
+                var permissionName = await GetPermissionNameForUpdateAsync(conn, tx, permissionId, ct);
+                if (string.Equals(permissionName, OmpPortalPermissions.Admin, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"The permission '{permissionName}' cannot be removed from the built-in role '{roleName}'.");
+                }
+            }
 
-        await using var cmd = new SqlCommand(sql, conn);
-        cmd.Parameters.Add("@RoleId", SqlDbType.Int).Value = roleId;
-        cmd.Parameters.Add("@PermissionId", SqlDbType.Int).Value = permissionId;
-        await cmd.ExecuteNonQueryAsync(ct);
+            await using var cmd = new SqlCommand(sql, conn, tx);
+            cmd.Parameters.Add("@RoleId", SqlDbType.Int).Value = roleId;
+            cmd.Parameters.Add("@PermissionId", SqlDbType.Int).Value = permissionId;
+            await cmd.ExecuteNonQueryAsync(ct);
+            await tx.CommitAsync(ct);
+        }
+        catch
+        {
+            await tx.RollbackAsync(ct);
+            throw;
+        }
     }
 
     public async Task<bool> AddPrincipalToRoleAsync(
@@ -996,6 +1118,18 @@ WHERE RoleId = @RoleId
         const string sql = "SELECT Name FROM omp.Roles WITH (UPDLOCK, HOLDLOCK) WHERE RoleId = @RoleId;";
         await using var cmd = new SqlCommand(sql, conn, tx);
         cmd.Parameters.Add("@RoleId", SqlDbType.Int).Value = roleId;
+        return await cmd.ExecuteScalarAsync(ct) as string;
+    }
+
+    private static async Task<string?> GetPermissionNameForUpdateAsync(
+        SqlConnection conn,
+        SqlTransaction tx,
+        int permissionId,
+        CancellationToken ct)
+    {
+        const string sql = "SELECT Name FROM omp.Permissions WITH (UPDLOCK, HOLDLOCK) WHERE PermissionId = @PermissionId;";
+        await using var cmd = new SqlCommand(sql, conn, tx);
+        cmd.Parameters.Add("@PermissionId", SqlDbType.Int).Value = permissionId;
         return await cmd.ExecuteScalarAsync(ct) as string;
     }
 

@@ -218,6 +218,12 @@ public sealed record PushTarget(PushTargetKind Kind, IReadOnlyList<string> Value
             _ => throw new ArgumentOutOfRangeException(nameof(Kind), "Unsupported push target kind.")
         };
 
+        // A user event is stored with a single target user id, so further ids would be lost.
+        if (Kind == PushTargetKind.User && normalizedValues.Length != 1)
+        {
+            throw new ArgumentException("Push target kind 'user' requires exactly one id.", nameof(Values));
+        }
+
         return new PushTarget(Kind, normalizedValues);
     }
 

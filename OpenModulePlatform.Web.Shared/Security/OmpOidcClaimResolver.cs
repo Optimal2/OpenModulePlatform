@@ -11,6 +11,13 @@ public sealed class OmpOidcResolvedClaims
     public string ProviderUserKey { get; init; } = "";
     public IReadOnlyList<string> ProviderUserKeyCandidates { get; init; } = [];
     public string UserName { get; init; } = "";
+
+    /// <summary>
+    /// True when <see cref="UserName"/> was read from the "name" claim. That claim is a display
+    /// name, so the value may be shown and stored but must not be matched against role rows.
+    /// </summary>
+    public bool UserNameIsDisplayName { get; init; }
+
     public string DisplayName { get; init; } = "";
     public IReadOnlyList<string> UserPrincipalCandidates { get; init; } = [];
     public IReadOnlyList<string> Groups { get; init; } = [];
@@ -119,18 +126,21 @@ public static class OmpOidcClaimResolver
             ? providerUserKeyClaimValue.Trim()
             : string.Concat(issuer.Trim(), "|", providerUserKeyClaimValue.Trim());
 
-        var userName = FindFirstValue(
-            principal,
-            options.ClaimTypes.NameClaimType,
-            NameFallbackClaimTypes) ?? subject;
+        var userNameClaimType = EnumerateClaimTypes(options.ClaimTypes.NameClaimType, NameFallbackClaimTypes)
+            .FirstOrDefault(claimType => FindFirstValue(principal, claimType) is not null);
+        var userName = FindFirstValue(principal, userNameClaimType) ?? subject;
 
         var displayName = FindFirstValue(
             principal,
             options.ClaimTypes.DisplayNameClaimType,
             ["name", ClaimTypes.Name]) ?? userName;
 
+        var samAccountName = FindFirstValue(
+            principal,
+            options.ClaimTypes.SamAccountNameClaimType,
+            SamAccountNameFallbackClaimTypes);
         var userPrincipalCandidates = BuildUserPrincipalCandidates(
-            principal, options, userName, sidTranslator);
+            principal, options, samAccountName, sidTranslator);
 
         return new OmpOidcResolvedClaims
         {
@@ -141,9 +151,10 @@ public static class OmpOidcClaimResolver
             ProviderUserKeyCandidates = BuildProviderUserKeyCandidates(
                 providerUserKey,
                 subject,
-                userName,
+                samAccountName,
                 userPrincipalCandidates),
             UserName = userName.Trim(),
+            UserNameIsDisplayName = string.Equals(userNameClaimType, "name", StringComparison.OrdinalIgnoreCase),
             DisplayName = displayName.Trim(),
             UserPrincipalCandidates = userPrincipalCandidates,
             Groups = ResolveGroups(principal, options, sidTranslator)
@@ -155,21 +166,29 @@ public static class OmpOidcClaimResolver
             ? OmpAuthDefaults.OidcProviderDisplayName
             : providerName.Trim();
 
+    /// <summary>
+    /// Every key returned here selects the OMP account to sign in, and provisioning stores all
+    /// of them, so a display name that two people can share must never be included.
+    /// </summary>
     private static IReadOnlyList<string> BuildProviderUserKeyCandidates(
         string providerUserKey,
         string subject,
-        string userName,
+        string? samAccountName,
         IReadOnlyList<string> userPrincipalCandidates)
     {
         var keys = new List<string>
         {
             providerUserKey,
-            string.IsNullOrWhiteSpace(subject) ? "" : "sub:" + subject,
-            string.IsNullOrWhiteSpace(userName) ? "" : "name:" + userName,
-            userName
+            string.IsNullOrWhiteSpace(subject) ? "" : "sub:" + subject
         };
 
-        foreach (var principal in userPrincipalCandidates)
+        if (!string.IsNullOrWhiteSpace(samAccountName))
+        {
+            keys.Add("name:" + samAccountName.Trim());
+            keys.Add(samAccountName);
+        }
+
+        foreach (var principal in userPrincipalCandidates.Where(IsAccountIdentifier))
         {
             if (IsSid(principal))
             {
@@ -191,7 +210,7 @@ public static class OmpOidcClaimResolver
     private static IReadOnlyList<string> BuildUserPrincipalCandidates(
         ClaimsPrincipal principal,
         OmpOidcOptions options,
-        string userName,
+        string? samAccountName,
         IOmpSidAccountTranslator? sidTranslator)
     {
         var candidates = new List<string>();
@@ -206,11 +225,11 @@ public static class OmpOidcClaimResolver
             principal,
             options.ClaimTypes.UpnClaimType,
             UpnFallbackClaimTypes);
-        AddFirstClaimValue(
-            candidates,
-            principal,
-            options.ClaimTypes.SamAccountNameClaimType,
-            SamAccountNameFallbackClaimTypes);
+        if (!string.IsNullOrWhiteSpace(samAccountName))
+        {
+            candidates.Add(samAccountName);
+        }
+
         AddFirstClaimValue(
             candidates,
             principal,
@@ -226,10 +245,6 @@ public static class OmpOidcClaimResolver
             principal,
             options.ClaimTypes.DomainClaimType,
             DomainFallbackClaimTypes);
-        var samAccountName = FindFirstValue(
-            principal,
-            options.ClaimTypes.SamAccountNameClaimType,
-            SamAccountNameFallbackClaimTypes);
         if (!string.IsNullOrWhiteSpace(domain) &&
             !string.IsNullOrWhiteSpace(samAccountName))
         {
@@ -252,9 +267,26 @@ public static class OmpOidcClaimResolver
             }
         }
 
-        candidates.Add(userName);
+        // The "name" claim is a display name that some providers let users edit, so its value is
+        // not an account identifier even when it is written like one.
+        var nameClaimType = options.ClaimTypes.NameClaimType?.Trim();
+        if (!string.IsNullOrWhiteSpace(nameClaimType) &&
+            !string.Equals(nameClaimType, "name", StringComparison.OrdinalIgnoreCase))
+        {
+            var accountName = FindFirstValue(principal, nameClaimType)?.Trim();
+            if (accountName is not null && IsAccountIdentifier(accountName))
+            {
+                candidates.Add(accountName);
+            }
+        }
+
         return NormalizeDistinct(candidates);
     }
+
+    private static bool IsAccountIdentifier(string value)
+        => IsSid(value) ||
+            value.Contains('@', StringComparison.Ordinal) ||
+            IsDomainQualifiedName(value);
 
     private static void AddFirstClaimValue(
         List<string> values,

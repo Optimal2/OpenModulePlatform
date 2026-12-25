@@ -526,6 +526,14 @@ public sealed class EditModel : Pages.Admin.OmpPortalPageModel
                 result.MovedAuthLinkCount.ToString(CultureInfo.InvariantCulture),
                 result.TargetUserId.ToString(CultureInfo.InvariantCulture),
                 result.DuplicateUserId.ToString(CultureInfo.InvariantCulture));
+            if (result.DuplicateRolesNotMoved.Count > 0)
+            {
+                StatusMessage += " " + string.Format(
+                    CultureInfo.CurrentCulture,
+                    T("These roles were not moved: {0}."),
+                    string.Join(", ", result.DuplicateRolesNotMoved.Select(role => role.Name)));
+            }
+
             return RedirectToPage("/Admin/Users/Edit", new { userId });
         }
 

@@ -488,7 +488,28 @@ public sealed class HostAgentJobProcessor
         foreach (var entry in entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var entryResult = await ProcessMaintenanceCleanupEntryAsync(entry, job.HostAgentJobId, hostKey, ResolveServiceAppServiceCandidates, cancellationToken);
+            MaintenanceCleanupEntryResult entryResult;
+            try
+            {
+                entryResult = await ProcessMaintenanceCleanupEntryAsync(entry, job.HostAgentJobId, hostKey, ResolveServiceAppServiceCandidates, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogError(
+                    ex,
+                    "Maintenance cleanup of one finding failed; the remaining findings are still processed. HostAgentJobId={HostAgentJobId}, MaintenanceFindingId={MaintenanceFindingId}",
+                    job.HostAgentJobId,
+                    entry.MaintenanceFindingId);
+
+                entryResult = CreateMaintenanceCleanupEntryResult(entry, "Error", ex.Message);
+                await _repository.UpdateMaintenanceFindingResultAsync(
+                    entry.MaintenanceFindingId,
+                    MaintenanceFindingStatuses.Failed,
+                    entryResult.Message,
+                    job.HostAgentJobId,
+                    cancellationToken);
+            }
+
             AddMaintenanceCleanupResult(result, entryResult);
         }
 
@@ -539,7 +560,7 @@ public sealed class HostAgentJobProcessor
                 result = await CleanupDatabaseRowFindingAsync(entry, action, cancellationToken);
                 break;
             case MaintenanceTargetKinds.OrphanHost:
-                result = await CleanupOrphanHostFindingAsync(entry, action, cancellationToken);
+                result = await CleanupOrphanHostFindingAsync(entry, action, hostKey, cancellationToken);
                 break;
             default:
                 result = CreateMaintenanceCleanupEntryResult(
@@ -1526,7 +1547,7 @@ public sealed class HostAgentJobProcessor
         return findings;
     }
 
-    private async Task<IReadOnlyList<MaintenanceFindingUpsert>> BuildOrphanHostFindings(
+    internal async Task<IReadOnlyList<MaintenanceFindingUpsert>> BuildOrphanHostFindings(
         Guid hostId,
         string hostKey,
         CancellationToken cancellationToken)
@@ -1551,7 +1572,8 @@ public sealed class HostAgentJobProcessor
             findings.Add(new MaintenanceFindingUpsert
             {
                 FindingKey = $"orphan-host:{candidate.HostId:D}",
-                Scope = MaintenanceScanScopes.Host,
+                // The orphan host runs no HostAgent, so a job bound to it would never be claimed.
+                Scope = MaintenanceScanScopes.Global,
                 HostId = candidate.HostId,
                 Category = "OrphanHost",
                 TargetKind = MaintenanceTargetKinds.OrphanHost,
@@ -1803,6 +1825,19 @@ public sealed class HostAgentJobProcessor
             return CreateMaintenanceCleanupEntryResult(entry, "Skipped", "Refusing to delete a running Windows service.");
         }
 
+        var refusalReason = EvaluateServiceDeletionScope(
+            _settings.CurrentValue,
+            serviceName,
+            WindowsServiceQuery.TryGetServiceExecutablePath(serviceName),
+            () => EnumerateWorkerManagerServices()
+                .Where(service => string.Equals(service.State, "RUNNING", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(service.Name, serviceName, StringComparison.OrdinalIgnoreCase))
+                .Select(static service => service.ExecutablePath));
+        if (refusalReason is not null)
+        {
+            return CreateMaintenanceCleanupEntryResult(entry, "Skipped", refusalReason);
+        }
+
         var result = WindowsServiceQuery.Run("delete", serviceName);
         if (result.ExitCode == 0 || result.IsServiceNotFound())
         {
@@ -1821,6 +1856,63 @@ public sealed class HostAgentJobProcessor
             entry,
             "Error",
             $"sc.exe delete failed with exit code {result.ExitCode}: {result.CombinedOutput.Trim()}");
+    }
+
+    /// <summary>
+    /// Why a stopped service is not one the maintenance scan reports, or
+    /// <see langword="null"/> when it may be deleted. The service name comes from the
+    /// database, so the scan's own criteria are checked again here: a HostAgent name, a
+    /// WorkerManager name whose executable a running WorkerManager service also uses, or an
+    /// executable below the services root.
+    /// </summary>
+    internal static string? EvaluateServiceDeletionScope(
+        HostAgentSettings settings,
+        string serviceName,
+        string? executablePath,
+        Func<IEnumerable<string?>> resolveRunningWorkerManagerExecutablePaths)
+    {
+        var hostAgentPrefixes = HostAgentServiceNames.GetKnownPrefixes(
+            ResolveServiceNamePrefixForMaintenance(settings, settings.ServiceName));
+        if (IsServiceNameWithKnownPrefix(serviceName, hostAgentPrefixes))
+        {
+            return null;
+        }
+
+        var fullExecutablePath = TryNormalizeExecutablePath(executablePath);
+        if (fullExecutablePath is null)
+        {
+            return $"Refusing to delete Windows service '{serviceName}': its executable path could not be read.";
+        }
+
+        if (IsServiceNameWithKnownPrefix(serviceName, KnownWorkerManagerServiceNamePrefixes))
+        {
+            return resolveRunningWorkerManagerExecutablePaths().Any(path =>
+                    string.Equals(TryNormalizeExecutablePath(path), fullExecutablePath, GetPathComparison()))
+                ? null
+                : $"Refusing to delete Windows service '{serviceName}': no running WorkerManager service uses the same executable.";
+        }
+
+        return !string.IsNullOrWhiteSpace(settings.ServicesRoot)
+            && IsSameOrChildPath(settings.ServicesRoot.Trim(), fullExecutablePath)
+                ? null
+                : $"Refusing to delete Windows service '{serviceName}': its executable is not under the configured services root.";
+    }
+
+    private static string? TryNormalizeExecutablePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path))
+        {
+            return null;
+        }
+
+        try
+        {
+            return Path.GetFullPath(path);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
@@ -2241,11 +2333,24 @@ public sealed class HostAgentJobProcessor
     private async Task<MaintenanceCleanupEntryResult> CleanupOrphanHostFindingAsync(
         MaintenanceFindingCleanupEntry entry,
         MaintenanceFindingAction? action,
+        string hostKey,
         CancellationToken cancellationToken)
     {
         if (action?.HostId is not { } hostId)
         {
             return CreateMaintenanceCleanupEntryResult(entry, "Error", "The cleanup action does not contain a host identity.");
+        }
+
+        // The finding can be old by the time its cleanup is approved, and any host can run the
+        // global job. As in the scan, the host that runs it is never an orphan.
+        var candidates = await _repository.GetOrphanHostCandidatesAsync(
+            Guid.Empty,
+            MaxOrphanHostCandidates,
+            cancellationToken);
+        if (!candidates.Any(candidate => candidate.HostId == hostId
+            && !string.Equals(candidate.HostKey, hostKey, StringComparison.OrdinalIgnoreCase)))
+        {
+            return CreateMaintenanceCleanupEntryResult(entry, "Skipped", "The host no longer exists or no longer matches the orphan criteria; nothing was deleted.");
         }
 
         var deletedRows = await _repository.DeleteOrphanHostAsync(
@@ -3154,13 +3259,65 @@ public sealed class HostAgentJobProcessor
         string error,
         CancellationToken cancellationToken)
     {
-        await _repository.CompleteHostAgentJobAsync(
+        var completed = await _repository.CompleteHostAgentJobAsync(
             job.HostAgentJobId,
             job.LeaseToken,
             HostAgentJobStatuses.Failed,
             null,
             error,
             cancellationToken);
+
+        // Without the lease another HostAgent may be running the job and owns its findings.
+        if (completed && string.Equals(job.JobType, HostAgentJobTypes.MaintenanceCleanup, StringComparison.Ordinal))
+        {
+            await ReleaseQueuedCleanupFindingsAsync(job, error, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// Marks the findings a failed cleanup job never handled as failed. A finding that stays
+    /// queued for a job that has ended can neither be queued again nor ignored in the Portal.
+    /// </summary>
+    private async Task ReleaseQueuedCleanupFindingsAsync(
+        HostAgentJobWorkItem job,
+        string error,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await _repository.ReleaseQueuedCleanupFindingsAsync(
+                job.HostAgentJobId,
+                ReadCleanupFindingIds(job.PayloadJson),
+                $"The cleanup job ended before this finding was handled: {error}",
+                cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(
+                ex,
+                "HostAgent could not release the queued findings of a failed maintenance cleanup job. HostAgentJobId={HostAgentJobId}",
+                job.HostAgentJobId);
+        }
+    }
+
+    // An unreadable payload is itself a reason for the job to fail. The findings that point at
+    // the job are still released then.
+    private static IReadOnlyCollection<long> ReadCleanupFindingIds(string? payloadJson)
+    {
+        if (string.IsNullOrWhiteSpace(payloadJson))
+        {
+            return [];
+        }
+
+        try
+        {
+            var payload = JsonSerializer.Deserialize<MaintenanceCleanupJobPayload>(payloadJson, JsonOptions);
+            return payload?.FindingIds ?? [];
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
     }
 
     private async Task TryMarkJobFailedAfterCancellationAsync(

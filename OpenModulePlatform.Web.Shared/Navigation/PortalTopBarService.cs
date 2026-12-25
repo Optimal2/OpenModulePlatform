@@ -30,6 +30,8 @@ public sealed class PortalTopBarService
     private const string RuntimeAdvisoryTitleKey = "Older .NET runtime on the server";
     private const string RuntimeAdvisoryContentKey = "The server is running .NET {0}. OMP is built for {1}, which includes the latest security fixes. Update the ASP.NET Core Hosting Bundle on the server.";
     private const string RuntimeAdvisoryWarningIconUrl = "/_content/OpenModulePlatform.Web.Shared/icons/warning.svg";
+    private const string TokenExpiredTitleKey = "Your changes were not saved";
+    private const string TokenExpiredContentKey = "The page had been open too long, or your sign-in had changed, so the form was rejected. Enter your changes again and save.";
     private const byte BitValueKind = 3;
 
     /// <summary>The Portal user setting the user menu's Do not disturb row flips (with
@@ -171,7 +173,8 @@ public sealed class PortalTopBarService
         Func<CultureSelectionResult> ResolveCulture,
         Func<TopBarPortalEntryRow, IReadOnlyDictionary<Guid, TopBarAppEntry>, string?> ResolveHref,
         Func<string, string> BuildEndpointHref,
-        HttpContext? HttpContext);
+        HttpContext? HttpContext,
+        string CurrentHost);
 
     public async Task<PortalTopBarModel> CreateAsync(
         WebAppOptions options,
@@ -199,7 +202,8 @@ public sealed class PortalTopBarService
                 () => _cultureSelectionService.Resolve(options, request),
                 (row, accessibleApps) => ResolvePortalEntryHref(request, row, accessibleApps),
                 path => BuildRequestEndpointHref(request, path),
-                request.HttpContext),
+                request.HttpContext,
+                request.Host.Host),
             ct);
     }
 
@@ -218,7 +222,8 @@ public sealed class PortalTopBarService
                 () => _cultureSelectionService.ResolveFromCurrentCulture(options),
                 (row, accessibleApps) => ResolvePortalEntryHref(currentUri, row, accessibleApps),
                 path => BuildUriEndpointHref(currentUri, path),
-                HttpContext: null),
+                HttpContext: null,
+                CurrentHost: currentUri.Host),
             ct);
     }
 
@@ -331,6 +336,7 @@ public sealed class PortalTopBarService
                 accessibleApps,
                 permissions,
                 GetPortalBasePath(options),
+                BuildPlatformHosts(options, apps, context.CurrentHost),
                 row => context.ResolveHref(row, accessibleApps));
             var userId = TryGetOmpUserId(user);
             var notificationUpdateOptions = await GetNotificationUpdateOptionsAsync(
@@ -360,6 +366,7 @@ public sealed class PortalTopBarService
                     isPortalAdmin,
                     _runtimeAdvisorySource,
                     _localizer);
+                banners = PrependTokenExpiredBanner(banners, context.HttpContext?.Request, _localizer);
             }
 
             if (userId is int resolvedUserId)
@@ -410,7 +417,9 @@ public sealed class PortalTopBarService
                 notificationMarkReadUrl: context.BuildEndpointHref(NotificationService.MarkReadPath),
                 notificationMarkAllReadUrl: context.BuildEndpointHref(NotificationService.MarkAllReadPath),
                 notificationRecentUrl: context.BuildEndpointHref(NotificationService.RecentPath),
-                notificationPushUrl: context.BuildEndpointHref(TopBarNotificationHub.Path),
+                // Only the Portal process dispatches push events, so a hub in any other app
+                // would accept the connection and then stay silent.
+                notificationPushUrl: PortalTopBarModelFactory.CombinePortalHref(topBarOptions.PortalBaseUrl, TopBarNotificationHub.Path),
                 notificationsUrl: PortalTopBarModelFactory.CombinePortalHref(topBarOptions.PortalBaseUrl, "/notifications"),
                 canUseMessages: userId.HasValue && messagesEnabled,
                 messageConversations,
@@ -509,6 +518,7 @@ public sealed class PortalTopBarService
             accessibleApps,
             roleContext.EffectivePermissions,
             GetPortalBasePath(options),
+            BuildPlatformHosts(options, apps, request.Host.Host),
             row => ResolvePortalEntryHref(request, row, accessibleApps));
         var entries = FlattenNavigationGroups(groups);
         var entry = entries.FirstOrDefault(candidate =>
@@ -606,7 +616,7 @@ public sealed class PortalTopBarService
             notificationMarkReadUrl: NotificationService.MarkReadPath,
             notificationMarkAllReadUrl: NotificationService.MarkAllReadPath,
             notificationRecentUrl: NotificationService.RecentPath,
-            notificationPushUrl: TopBarNotificationHub.Path,
+            notificationPushUrl: PortalTopBarModelFactory.CombinePortalHref(topBarOptions.PortalBaseUrl, TopBarNotificationHub.Path),
             notificationsUrl: "/notifications",
             canUseMessages: false,
             messageConversations: Array.Empty<PortalTopBarMessageConversation>(),
@@ -674,6 +684,37 @@ public sealed class PortalTopBarService
             // Version metadata and localization are advisory only; neither may break the top bar.
             return databaseBanners;
         }
+    }
+
+    /// <summary>
+    /// Tells the user that <see cref="Mvc.AntiforgeryFailureRedirectFilter"/> discarded their
+    /// form. Only a GET counts: a form rendered with the page can carry the flag in its own
+    /// address, so the next successful POST may have it too. The top bar script removes the
+    /// flag from the browser's address once the page is shown.
+    /// </summary>
+    private static IReadOnlyList<PortalTopBarBanner> PrependTokenExpiredBanner(
+        IReadOnlyList<PortalTopBarBanner> banners,
+        HttpRequest? request,
+        IStringLocalizer<SharedResource> localizer)
+    {
+        if (request is null
+            || !HttpMethods.IsGet(request.Method)
+            || !request.Query.ContainsKey(Mvc.AntiforgeryFailureRedirectFilter.TokenExpiredQueryKey))
+        {
+            return banners;
+        }
+
+        var warning = new PortalTopBarBanner(
+            // Database identities are positive and zero is the runtime advisory.
+            BannerId: -1,
+            localizer[TokenExpiredTitleKey].Value,
+            localizer[TokenExpiredContentKey].Value,
+            BannerService.LevelWarning,
+            BannerService.LevelName(BannerService.LevelWarning),
+            RuntimeAdvisoryWarningIconUrl,
+            StartsAtUtc: null,
+            ExpiresAtUtc: null);
+        return [warning, .. banners];
     }
 
     private static string FormatRuntimeVersion(Version version)
@@ -839,6 +880,7 @@ public sealed class PortalTopBarService
         IReadOnlyDictionary<Guid, TopBarAppEntry> accessibleApps,
         IReadOnlySet<string> permissions,
         string portalBasePath,
+        IReadOnlySet<string> platformHosts,
         Func<TopBarPortalEntryRow, string?> resolveHref)
     {
         var nodes = rows
@@ -846,7 +888,7 @@ public sealed class PortalTopBarService
             .Select(row =>
             {
                 var href = resolveHref(row);
-                var canAccess = CanAccessPortalEntry(row, href, apps, accessibleApps, permissions, portalBasePath);
+                var canAccess = CanAccessPortalEntry(row, href, apps, accessibleApps, permissions, portalBasePath, platformHosts);
                 return new TopBarPortalEntryNode(row, canAccess ? href : null, canAccess);
             })
             .ToArray();
@@ -976,7 +1018,8 @@ public sealed class PortalTopBarService
         IReadOnlyList<TopBarAppEntry> apps,
         IReadOnlyDictionary<Guid, TopBarAppEntry> accessibleApps,
         IReadOnlySet<string> permissions,
-        string portalBasePath)
+        string portalBasePath,
+        IReadOnlySet<string> platformHosts)
     {
         if (string.IsNullOrWhiteSpace(href))
         {
@@ -993,7 +1036,7 @@ public sealed class PortalTopBarService
             return accessibleApps.ContainsKey(targetAppInstanceId);
         }
 
-        return CanAccessTargetHref(href, apps, accessibleApps, permissions, portalBasePath);
+        return CanAccessTargetHref(href, apps, accessibleApps, permissions, portalBasePath, platformHosts);
     }
 
     private static bool CanAccessTargetHref(
@@ -1001,11 +1044,19 @@ public sealed class PortalTopBarService
         IReadOnlyList<TopBarAppEntry> apps,
         IReadOnlyDictionary<Guid, TopBarAppEntry> accessibleApps,
         IReadOnlySet<string> permissions,
-        string portalBasePath)
+        string portalBasePath,
+        IReadOnlySet<string> platformHosts)
     {
         var path = href;
         if (Uri.TryCreate(href, UriKind.Absolute, out var absoluteUri))
         {
+            // The path rules below describe this platform only; on another host the same
+            // path is an unrelated page.
+            if (absoluteUri.Scheme is "http" or "https" && !platformHosts.Contains(absoluteUri.Host))
+            {
+                return true;
+            }
+
             path = absoluteUri.AbsolutePath;
         }
 
@@ -1033,7 +1084,26 @@ public sealed class PortalTopBarService
                 || HasInferredAdminAccess(app, permissions);
         }
 
-        return IsPortalRelativePath(normalizedPath, portalBasePath);
+        return true;
+    }
+
+    private static IReadOnlySet<string> BuildPlatformHosts(
+        WebAppOptions options,
+        IReadOnlyList<TopBarAppEntry> apps,
+        string currentHost)
+    {
+        var hosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { currentHost };
+        foreach (var url in apps
+            .SelectMany(app => new[] { app.RoutePath, app.PublicUrl, app.HostBaseUrl })
+            .Append(options.PortalTopBar?.PortalBaseUrl))
+        {
+            if (Uri.TryCreate(Clean(url), UriKind.Absolute, out var uri))
+            {
+                hosts.Add(uri.Host);
+            }
+        }
+
+        return hosts;
     }
 
     private static Guid? GetPortalEntryAppInstanceId(TopBarPortalEntryRow row)
@@ -1679,7 +1749,7 @@ END";
                 // the shared top bar for every user — script execution in the app's
                 // origin from app-registration write access (R5S-E1).
                 return absoluteRoute.Scheme is "http" or "https"
-                    ? absoluteRoute.ToString()
+                    ? absoluteRoute.AbsoluteUri
                     : null;
             }
 
@@ -1765,7 +1835,7 @@ END";
             // for every user — so portal-entry write access became script
             // execution in each app's origin (R4-E2).
             return absoluteUri.Scheme is "http" or "https"
-                ? absoluteUri.ToString()
+                ? absoluteUri.AbsoluteUri
                 : null;
         }
 
@@ -1815,7 +1885,7 @@ END";
                 // a javascript:/data: RoutePath still became a clickable top-bar href
                 // for every user of a Blazor module (R6-E1).
                 return absoluteRoute.Scheme is "http" or "https"
-                    ? absoluteRoute.ToString()
+                    ? absoluteRoute.AbsoluteUri
                     : null;
             }
 
@@ -1862,7 +1932,7 @@ END";
             // for every user — so portal-entry write access became script
             // execution in each app's origin (R4-E2).
             return absoluteUri.Scheme is "http" or "https"
-                ? absoluteUri.ToString()
+                ? absoluteUri.AbsoluteUri
                 : null;
         }
 

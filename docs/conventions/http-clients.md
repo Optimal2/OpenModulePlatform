@@ -368,8 +368,8 @@ Use the **standard browser `fetch` API** everywhere unless a specific library is
 export async function getJson(url, options = {}) {
     const response = await fetch(url, {
         credentials: 'same-origin',
-        headers: { 'Accept': 'application/json', ...options.headers },
         ...options,
+        headers: { 'Accept': 'application/json', ...options.headers },
     });
     if (!response.ok) {
         throw new HttpError(response.status, await response.text());
@@ -385,7 +385,7 @@ export async function fetchWithRetry(url, options, { maxAttempts = 3, baseDelayM
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
             const response = await fetch(url, options);
-            if (response.ok || !isTransientError(response.status)) return response;
+            if (response.ok || attempt === maxAttempts || !isTransientError(response.status)) return response;
         } catch (error) {
             if (attempt === maxAttempts || !isTransientNetworkError(error)) throw error;
         }

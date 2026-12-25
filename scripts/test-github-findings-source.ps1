@@ -82,7 +82,12 @@ if ($Suite -eq 'All' -or $Suite -eq 'Node') {
     $arguments = @('--test', '--test-reporter=tap')
     if ($Filter) { $arguments += '--test-name-pattern=' + $Filter }
     $arguments += @('tests/portal-dashboard-accessibility.test.cjs',
-        'tests/portal-dashboard-fragment.test.cjs', 'tests/portal-dashboard-notification-restore.test.cjs')
+        'tests/portal-dashboard-fragment.test.cjs', 'tests/portal-dashboard-notification-restore.test.cjs',
+        'tests/portal-dashboard-save.test.cjs', 'tests/portal-dashboard-restore-bindings.test.cjs',
+        'tests/context-guard-heartbeat.test.cjs', 'tests/omp-live-refresh-reconnect.test.cjs',
+        'tests/portal-topbar-favorite-href.test.cjs', 'tests/portal-topbar-summary-refresh.test.cjs',
+        'tests/portal-topbar-token-expired-flag.test.cjs', 'tests/portal-dashboard-favorite-href.test.cjs',
+        'tests/message-thread-page-visibility.test.cjs')
     $output = Invoke-NativeCheck 'node' $arguments 'Node'
     if ($output -notmatch '(?m)^# tests ([1-9][0-9]*)\s*$' -or
         $output -notmatch '(?m)^# fail 0\s*$' -or $output -notmatch '(?m)^# pass ([1-9][0-9]*)\s*$') {

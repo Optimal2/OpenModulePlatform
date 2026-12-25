@@ -161,7 +161,7 @@ See `OpenModulePlatform.Web.ContextGuardModule/appsettings.json` for the neutral
 - `OpenModulePlatform.Web.ContextGuardModule.Tests`: one-time redemption (including concurrent redemption yielding exactly one success), TTL with expired-vs-reused tombstone reasons, pending-only capacity with bounded oldest-first tombstone eviction, field filtering and limits, both supersede scopes, heartbeat timeout/state, end-request checks (length, secret, disabled) with proof that secrets and field/correlation values do not enter log messages, and option validation including the weak-end acknowledgement rule.
 - `OpenModulePlatform.UiTests/ContextGuardModuleTests.cs`: real loopback HTTP and Chromium on separate calling/guard origins: anonymous POST → login → exact iframe fields; same-user supersede and blanking; `user+client` isolation; redeemed/expired keys; end-call blanking; key-free browser URLs; markup/script field values rendered inert in guard page and target; heartbeat refused without a valid antiforgery token; fully anonymous heartbeat/state callers challenged with `302` to login and authenticated callers without an OMP identity refused with `403`; short end correlation refused (`400`); secret-gated end (`403`/`204`); disabled end (`404`); disallowed origin refused (`403` at HTTP level); body/count/value limits refused (`413`); per-address rate limiting (`429`), including independent buckets for forwarded clients and spoofed-header refusal when forwarding is disabled; hand-off cookie `Secure` behavior for the default and `sameAsRequest` policies.
 
-Run the database-free browser suites, including these five tests, with:
+Run the database-free browser suites, including `ContextGuardModuleTests`, with:
 
 ```powershell
 & "./scripts/local-ci.ps1" -IncludeUi

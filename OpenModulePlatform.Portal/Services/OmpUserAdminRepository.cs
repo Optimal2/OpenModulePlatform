@@ -592,6 +592,12 @@ VALUES(@user_id, @provider_id, @provider_user_key, N'enabled', SYSUTCDATETIME())
             providerId is not null,
             duplicateLinks,
             conflictCount);
+        var duplicateRolesNotMoved = await GetDuplicateRolesMissingOnTargetAsync(
+            conn,
+            tx: null,
+            duplicateUserId,
+            targetUserId,
+            ct);
 
         return new PreviewMergeAdfsDuplicateUserResult(
             evaluation.Status,
@@ -605,7 +611,8 @@ VALUES(@user_id, @provider_id, @provider_user_key, N'enabled', SYSUTCDATETIME())
             evaluation.DisabledOrDeletedAdfsLinksIgnored,
             evaluation.SkippedAuthLinkCount,
             evaluation.ConflictCount,
-            evaluation.Messages);
+            evaluation.Messages,
+            duplicateRolesNotMoved);
     }
 
     public async Task<MergeAdfsDuplicateUserResult> MergeAdfsDuplicateUserAsync(
@@ -660,8 +667,18 @@ VALUES(@user_id, @provider_id, @provider_user_key, N'enabled', SYSUTCDATETIME())
                     evaluation.SkippedAuthLinkCount,
                     evaluation.ConflictCount,
                     [],
-                    evaluation.Messages);
+                    evaluation.Messages,
+                    []);
             }
+
+            // Role assignments are reported instead of copied: the administrator decides
+            // whether the kept account should have them.
+            var duplicateRolesNotMoved = await GetDuplicateRolesMissingOnTargetAsync(
+                conn,
+                tx,
+                duplicateUserId,
+                targetUserId,
+                ct);
 
             var beforeJson = SerializeMergeAuditBefore(
                 targetUser!,
@@ -695,7 +712,8 @@ VALUES(@user_id, @provider_id, @provider_user_key, N'enabled', SYSUTCDATETIME())
                     evaluation.SkippedAuthLinkCount,
                     evaluation.ConflictCount,
                     [],
-                    messages);
+                    messages,
+                    []);
             }
 
             await DisableDuplicateAndTouchTargetAsync(conn, tx, duplicateUserId, targetUserId, ct);
@@ -705,6 +723,7 @@ VALUES(@user_id, @provider_id, @provider_user_key, N'enabled', SYSUTCDATETIME())
                 duplicateUserId,
                 DisabledAccountStatus,
                 evaluation.AdfsLinksToMove,
+                duplicateRolesNotMoved,
                 movedCount,
                 evaluation.SkippedAuthLinkCount,
                 evaluation.ConflictCount);
@@ -734,7 +753,8 @@ VALUES(@user_id, @provider_id, @provider_user_key, N'enabled', SYSUTCDATETIME())
                     MergeAdfsDuplicateUserStatus.Merged,
                     movedCount,
                     evaluation.SkippedAuthLinkCount,
-                    evaluation.ConflictCount));
+                    evaluation.ConflictCount),
+                duplicateRolesNotMoved);
         }
         catch
         {
@@ -1141,6 +1161,47 @@ ORDER BY ap.display_name,
         return rows;
     }
 
+    private static async Task<IReadOnlyList<MergeAdfsRoleAssignment>> GetDuplicateRolesMissingOnTargetAsync(
+        SqlConnection conn,
+        SqlTransaction? tx,
+        int duplicateUserId,
+        int targetUserId,
+        CancellationToken ct)
+    {
+        const string sql = @"
+SELECT r.RoleId,
+       r.Name
+FROM omp.RolePrincipals duplicate_role
+INNER JOIN omp.Roles r ON r.RoleId = duplicate_role.RoleId
+WHERE duplicate_role.PrincipalType = N'OmpUser'
+  AND duplicate_role.Principal = CONVERT(nvarchar(20), @duplicate_user_id)
+  AND NOT EXISTS
+  (
+      SELECT 1
+      FROM omp.RolePrincipals target_role
+      WHERE target_role.RoleId = duplicate_role.RoleId
+        AND target_role.PrincipalType = N'OmpUser'
+        AND target_role.Principal = CONVERT(nvarchar(20), @target_user_id)
+  )
+ORDER BY r.Name,
+         r.RoleId;";
+
+        var rows = new List<MergeAdfsRoleAssignment>();
+        await using var cmd = tx is null
+            ? new SqlCommand(sql, conn)
+            : new SqlCommand(sql, conn, tx);
+        Add(cmd, "@duplicate_user_id", duplicateUserId);
+        Add(cmd, "@target_user_id", targetUserId);
+
+        await using var rdr = await cmd.ExecuteReaderAsync(ct);
+        while (await rdr.ReadAsync(ct))
+        {
+            rows.Add(new MergeAdfsRoleAssignment(rdr.GetInt32(0), rdr.GetString(1)));
+        }
+
+        return rows;
+    }
+
     private static async Task LockUserProviderAuthRowsAsync(
         SqlConnection conn,
         SqlTransaction tx,
@@ -1289,6 +1350,7 @@ VALUES(@actor, @action, @target_type, @target_id, @before_json, @after_json);";
         int duplicateUserId,
         int duplicateFinalAccountStatus,
         IReadOnlyList<MergeAdfsAuthLinkPreview> movedLinks,
+        IReadOnlyList<MergeAdfsRoleAssignment> duplicateRolesNotMoved,
         int movedAuthLinkCount,
         int skippedAuthLinkCount,
         int conflictCount)
@@ -1299,6 +1361,7 @@ VALUES(@actor, @action, @target_type, @target_id, @before_json, @after_json);";
             DuplicateFinalAccountStatus = duplicateFinalAccountStatus,
             MovedAuthLinkIds = movedLinks.Select(link => link.UserAuthId).ToArray(),
             MovedLinks = movedLinks,
+            DuplicateRolesNotMoved = duplicateRolesNotMoved,
             Counts = new
             {
                 MovedAuthLinkCount = movedAuthLinkCount,
@@ -1764,7 +1827,8 @@ public sealed record PreviewMergeAdfsDuplicateUserResult(
     IReadOnlyList<MergeAdfsAuthLinkPreview> DisabledOrDeletedAdfsLinksIgnored,
     int SkippedAuthLinkCount,
     int ConflictCount,
-    IReadOnlyList<string> Messages);
+    IReadOnlyList<string> Messages,
+    IReadOnlyList<MergeAdfsRoleAssignment> DuplicateRolesNotMoved);
 
 public sealed record MergeAdfsDuplicateUserResult(
     MergeAdfsDuplicateUserStatus Status,
@@ -1774,7 +1838,13 @@ public sealed record MergeAdfsDuplicateUserResult(
     int SkippedAuthLinkCount,
     int ConflictCount,
     IReadOnlyList<MergeAdfsAuthLinkPreview> MovedLinks,
-    IReadOnlyList<string> Messages);
+    IReadOnlyList<string> Messages,
+    IReadOnlyList<MergeAdfsRoleAssignment> DuplicateRolesNotMoved);
+
+/// <summary>
+/// A role the duplicate user holds directly and the target user does not.
+/// </summary>
+public sealed record MergeAdfsRoleAssignment(int RoleId, string Name);
 
 public sealed record MergeAdfsUserSummary(
     int UserId,

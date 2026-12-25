@@ -6,7 +6,9 @@ namespace OpenModulePlatform.HostAgent.Runtime.Models;
 /// deployment here. <see cref="RuntimeName"/> and <see cref="TargetPath"/> come from
 /// omp.HostAppDeploymentStates -- the platform's own record, written when HostAgent
 /// itself deployed the instance -- and are the attribution basis for removing the
-/// now-unmanaged Windows service.
+/// now-unmanaged Windows service. An otherwise wanted instance that is blocked
+/// (<c>IsAllowed = 0</c>) is included with <see cref="DesiredState"/> 2, so its service is
+/// stopped and its installation retained.
 /// </summary>
 public sealed class DisabledServiceAppServiceDescriptor
 {

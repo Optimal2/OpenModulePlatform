@@ -37,7 +37,7 @@ private companion repository.
 - **Destinations:** NLog writes to rolling file + console in every app.
   - `OpenModulePlatform.HostAgent.WindowsService/appsettings.json:81-89`
   - Emergency startup fallback writes a one-off text file: `OpenModulePlatform.HostAgent.WindowsService/Program.cs:120-138`
-- **Correlation IDs:** `OmpRequestCorrelationMiddleware` (`OpenModulePlatform.Web.Shared/Web/OmpRequestCorrelationMiddleware.cs`) resolves or generates an `X-Correlation-ID` per request, stores it in `HttpContext.Items["CorrelationId"]`, echoes it on the response and opens a logging scope with the property `CorrelationId`. It is registered by `UseOmpWebDefaults` (`OmpWebHostingExtensions.cs`, `app.UseOmpRequestCorrelation()`) right after the security headers, so every shared-pipeline app carries it. The Portal, Content and iFrame layouts (checked-in and packaged `appsettings.json`) render it with `${scopeproperty:item=CorrelationId}`; the Auth app runs its own pipeline without the scope. No `Activity.Current.Id` usage. A domain-specific `CorrelationKey` exists separately for push-event outbox deduplication.
+- **Correlation IDs:** `OmpRequestCorrelationMiddleware` (`OpenModulePlatform.Web.Shared/Web/OmpRequestCorrelationMiddleware.cs`) resolves or generates an `X-Correlation-ID` per request, stores it in `HttpContext.Items["CorrelationId"]`, echoes it on the response and opens a logging scope with the property `CorrelationId`. It is registered by `UseOmpWebDefaults` (`OmpWebHostingExtensions.cs`, `app.UseOmpRequestCorrelation()`) right after the security headers, so every shared-pipeline app carries it. The Portal, Content and Context Guard layouts (checked-in and packaged `appsettings.json`) and the checked-in iFrame layout render it with `${scopeproperty:item=CorrelationId}`; the iFrame module has no packaged `appsettings.json` (see `docs/LOGGING.md`), and the Auth app runs its own pipeline without the scope. No `Activity.Current.Id` usage. A domain-specific `CorrelationKey` exists separately for push-event outbox deduplication.
   - `OpenModulePlatform.EventPublisher.Abstractions/PushEvent.cs` (`CorrelationKey`)
 
 ### Contoso
@@ -210,16 +210,16 @@ private companion repository.
 | **AdventureWorks** | NLog + MEL/ILogger (via Web.Shared) | Root `appsettings.json` NLog section | Debug/Info/Warning/Error | Yes; a few plain strings | File + console | None |
 | **Tailwind (PrintConnect)** | NLog + MEL/ILogger (via Web.Shared) | `appsettings.json` NLog section | Info/Warning/Error | Yes; bootstrap strings | File + console + IIS stdout + bootstrap fallback | `HttpContext.TraceIdentifier` |
 | **Globex** | NLog + MEL/ILogger | `appsettings.json` NLog sections | Info/Warning/Error | Yes; concatenated descriptors in one service | File + console | None |
-| **ODVGateway** | MEL/ILogger only | `appsettings.json` `Logging:LogLevel` only | Info/Warning/Error | Yes | Default console/debug only | None |
+| **ODVGateway** | NLog + MEL/ILogger | `appsettings.json` NLog section | Info/Warning/Error | Yes | File + console | Request `CorrelationId` scope (own middleware, `X-Correlation-ID`) |
 | **OpenDocViewer** | Custom `systemLogger`/`userLogger`, `morgan` | `odv.config.js` / `odv.site.config.js` runtime config | debug/info/warn/error (`systemLogger`) | JSON in transit; string in browser console | Browser console, HTTP POST, rolling files | `sessionId`/`iframeId` in user logs |
 | **AgentDocMap** | `console` only | None | log/error/warn | No | stdout/stderr | None |
 
 ### Key divergences
 
-- **.NET library split:** 6 of 8 .NET repos use NLog as the provider; **Contoso** and **ODVGateway** rely on plain MEL.
-- **Configuration split:** NLog-based .NET repos configure logging in `appsettings.json`; Contoso and ODVGateway only use the MEL `Logging:LogLevel` section.
+- **.NET library split:** at the audit date 6 of 8 .NET repos used NLog as the provider, while **Contoso** and **ODVGateway** relied on plain MEL. ODVGateway now uses NLog as well (see section 4).
+- **Configuration split:** NLog-based .NET repos, ODVGateway included, configure logging in `appsettings.json`; at the audit date Contoso only used the MEL `Logging:LogLevel` section.
 - **JS ecosystem split:** OpenDocViewer has a custom logger + `morgan`; AgentDocMap uses raw `console`.
-- **Correlation IDs:** **OpenModulePlatform** carries a request `CorrelationId` scope via `OmpRequestCorrelationMiddleware` (see section 1); **Tailwind (PrintConnect)** uses `TraceIdentifier` and **OpenDocViewer** uses `sessionId`/`iframeId` for user logs.
+- **Correlation IDs:** **OpenModulePlatform** carries a request `CorrelationId` scope via `OmpRequestCorrelationMiddleware` (see section 1), and **ODVGateway** opens the same scope in its own pipeline; **Tailwind (PrintConnect)** uses `TraceIdentifier` and **OpenDocViewer** uses `sessionId`/`iframeId` for user logs.
 
 ## 3. Recommended standard pattern
 
@@ -227,13 +227,13 @@ private companion repository.
 
 **Use NLog as the provider and `Microsoft.Extensions.Logging` (`ILogger<T>`) as the abstraction, configured entirely in `appsettings.json`.**
 
-- NLog is already the dominant provider across OMP services and web apps, pinned centrally in `OpenModulePlatform/Directory.Packages.props:45-46` (`NLog.Extensions.Hosting` and `NLog.Web.AspNetCore` `6.2.0`). ODVGateway is the one repository still on `6.1.4` (`src/ODVGateway/ODVGateway.csproj:15`, measured 2026-09-08); it pins the package directly rather than through central package management.
+- NLog is already the dominant provider across OMP services and web apps, pinned centrally in `OpenModulePlatform/Directory.Packages.props` (`NLog.Extensions.Hosting` and `NLog.Web.AspNetCore`; read the current versions there). ODVGateway pins the package directly in `src/ODVGateway/ODVGateway.csproj` rather than through central package management, so a family-wide bump must be made there by hand.
 - Web apps should continue to inherit NLog through `OpenModulePlatform.Web.Shared/Extensions/OmpWebLoggingExtensions.cs:12-23` (`ClearProviders()` + `UseNLog(...)`).
 - Service/worker hosts should call `logging.ClearProviders(); logging.AddNLog();` (or equivalent host setup) and keep the NLog section in `appsettings.json`.
 - Use MEL log levels (`Debug`/`Information`/`Warning`/`Error`/`Critical`) in code; map them to NLog rules using `minLevel`/`maxLevel`.
 - Prefer structured message templates (`"Event {Property}"`, value) over string interpolation or pre-built strings.
 - Standard destinations: rolling file + console. Use the shared layout `${longdate}|${uppercase:${level}}|${logger}|${message}${onexception:inner= ${exception:format=tostring}}` unless a repo needs something different.
-- Add an ASP.NET Core request-correlation middleware that pushes `HttpContext.TraceIdentifier` (or `Activity.Current.Id`) into `NLog.MappedDiagnosticsLogicalContext`/`AsyncLocal` scope so every log line in a request carries the same ID.
+- Web apps get request correlation from `UseOmpWebDefaults`, which registers `OmpRequestCorrelationMiddleware` (header `X-Correlation-ID`, logging-scope property `CorrelationId`). Do not add a second middleware; render the ID with `${scopeproperty:item=CorrelationId}` in the NLog layout. An app with its own pipeline calls `UseOmpRequestCorrelation()` or implements the same header and scope property.
 
 ### JS/npm ecosystem
 
@@ -255,10 +255,8 @@ private companion repository.
 
 ### ODVGateway
 
-- **Current state:** Plain ASP.NET Core MEL logging; only console/debug output by default.
-- **Migration:** Add `NLog.Web.AspNetCore` and an `appsettings.json` `"NLog"` section, then call `builder.Host.UseNLog()` (or consume `OpenModulePlatform.Web.Shared` if appropriate). Keep existing structured templates; they already follow the convention.
-- **Priority:** Medium. ODVGateway is a small, focused gateway; adding NLog gives consistent file logging and makes production troubleshooting easier.
-- **Risk:** Low. No logging behavior change other than adding a file target.
+- **Current state:** Migrated. ODVGateway references `NLog.Web.AspNetCore`, calls `builder.Host.UseNLog()`, has an `"NLog"` section with file and console targets in `appsettings.json`, and renders the request `CorrelationId` in its layouts. The ODVGateway map in section 1 describes the state before this change.
+- **Migration:** None remaining.
 
 ### AgentDocMap
 
@@ -277,4 +275,4 @@ private companion repository.
 ### Repos already aligned
 
 - **Fabrikam, Northwind, AdventureWorks, Tailwind (PrintConnect), Globex** already follow the recommended .NET pattern (NLog + MEL/ILogger, `appsettings.json` config, structured templates, file + console).
-- **Tailwind (PrintConnect)** additionally has correlation via `TraceIdentifier`; this is the model other .NET web apps should adopt.
+- **Tailwind (PrintConnect)** additionally logs `TraceIdentifier` as a request ID. The model for other .NET web apps is the `CorrelationId` scope from `OmpRequestCorrelationMiddleware` (section 1), because `TraceIdentifier` does not propagate across service boundaries.

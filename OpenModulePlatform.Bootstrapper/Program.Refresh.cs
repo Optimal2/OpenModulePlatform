@@ -1,8 +1,10 @@
+using System.Data.Common;
 using System.Diagnostics;
 using System.Drawing;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using OpenModulePlatform.Installation;
 using static OpenModulePlatform.Installation.InstallationEngine;
@@ -212,7 +214,8 @@ internal static partial class Program
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(defaultValue: false);
 
-        using var form = new InstallerRefreshProgressForm(logPath);
+        var refreshRun = new InstallerRefreshRun();
+        using var form = new InstallerRefreshProgressForm(logPath, refreshRun);
         form.Shown += async (_, _) =>
         {
             var exitCode = 1;
@@ -231,9 +234,7 @@ internal static partial class Program
                 // settled task and reading its failure observes every outcome without a
                 // catch clause, the same design as the GUI action boundary.
                 form.SetStatus("Building updated installer package...");
-                var refresh = RunInstallerPackageRefreshCoreAsync(cli, logPath);
-                await WhenSettledAsync(refresh);
-                if (FailureOf(refresh) is not { } ex)
+                if (await refreshRun.RunAsync(() => RunInstallerPackageRefreshCoreAsync(cli, logPath)) is not { } ex)
                 {
                     exitCode = 0;
                     form.SetStatus("Updated installer package created. Starting installer...");
@@ -335,6 +336,8 @@ internal static partial class Program
                 packageConfigPath,
                 "-OutputRoot",
                 packageOutputRoot,
+                "-AdditionalSourceRoots",
+                string.Join(';', sourceRoots),
                 "-SkipZip"
             ],
             workingDirectory: sourceRoot);
@@ -535,6 +538,8 @@ internal static partial class Program
             // DPAPI-protected on the target (the same model as the HostAgent
             // account credential). A host-profile config kept OUTSIDE the package
             // takes the metadata-only branch above and retains its local secrets.
+            // Other profiles below the package's own hosts folder are not touched
+            // here; MergeCurrentPackageData carries them over with the same redaction.
             var redistributableJson = RedactRedistributablePackageConfigSecrets(json);
             await AtomicJsonFile.WriteAsync(generatedConfigPath, redistributableJson + Environment.NewLine, Encoding.UTF8);
             wroteAnyConfig = true;
@@ -560,27 +565,149 @@ internal static partial class Program
         "iisAppPoolPassword"
     ];
 
-    private static string RedactRedistributablePackageConfigSecrets(string json)
+    private static readonly string[] RedistributableIdentityOverrideProperties =
+    [
+        "iisAppPoolOverrides",
+        "serviceAppIdentityOverrides"
+    ];
+
+    [GeneratedRegex(@"(?:^|;)\s*[""']?(?:Password|Pwd)[""']?\s*=", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ConnectionStringPasswordRegex();
+
+    internal static string RedactRedistributablePackageConfigSecrets(string json)
     {
-        if (JsonNode.Parse(json) is not JsonObject root)
+        // Profiles are read with comments, trailing commas and any casing of the property names.
+        var node = JsonNode.Parse(
+            json,
+            new JsonNodeOptions { PropertyNameCaseInsensitive = true },
+            documentOptions: new JsonDocumentOptions
+            {
+                AllowTrailingCommas = true,
+                CommentHandling = JsonCommentHandling.Skip
+            });
+        if (node is not JsonObject root)
         {
             return json;
         }
 
-        if (root["sql"] is JsonObject sql && sql.ContainsKey("password"))
+        if (root["sql"] is JsonObject sql)
         {
-            sql["password"] = string.Empty;
+            ClearPropertyIfPresent(sql, "password");
+        }
+
+        // Every value this key can decrypt is cleared below, so the key has no
+        // use left in the package.
+        if (root["security"] is JsonObject security)
+        {
+            ClearPropertyIfPresent(security, "portableEncryptionKey");
         }
 
         if (root["hostAgent"] is JsonObject hostAgent)
         {
-            foreach (var property in RedistributableHostAgentSecretProperties.Where(hostAgent.ContainsKey))
+            foreach (var property in RedistributableHostAgentSecretProperties)
             {
-                hostAgent[property] = string.Empty;
+                ClearPropertyIfPresent(hostAgent, property);
             }
+
+            foreach (var overrides in RedistributableIdentityOverrideProperties
+                .Select(property => hostAgent[property])
+                .OfType<JsonObject>())
+            {
+                foreach (var (_, identity) in overrides)
+                {
+                    if (identity is JsonObject identityObject)
+                    {
+                        ClearPropertyIfPresent(identityObject, "password");
+                    }
+                }
+            }
+
+            RedactAppSettingsSecrets(hostAgent["appSettings"]);
         }
 
         return root.ToJsonString(JsonOptions);
+    }
+
+    private static void ClearPropertyIfPresent(JsonObject node, string propertyName)
+    {
+        if (node.ContainsKey(propertyName))
+        {
+            node[propertyName] = string.Empty;
+        }
+    }
+
+    // appSettings is free-form JSON: clear *Password values at any depth, in any
+    // casing, and the credentials inside connection strings.
+    private static void RedactAppSettingsSecrets(JsonNode? node)
+    {
+        if (node is JsonArray array)
+        {
+            for (var index = 0; index < array.Count; index++)
+            {
+                if (TryRemoveConnectionStringPassword(array[index], out var redactedItem))
+                {
+                    array[index] = redactedItem;
+                }
+                else
+                {
+                    RedactAppSettingsSecrets(array[index]);
+                }
+            }
+
+            return;
+        }
+
+        if (node is not JsonObject settings)
+        {
+            return;
+        }
+
+        foreach (var (name, value) in settings.ToArray())
+        {
+            if ((name.EndsWith("Password", StringComparison.OrdinalIgnoreCase)
+                    || name.EndsWith("Pwd", StringComparison.OrdinalIgnoreCase))
+                && value?.GetValueKind() is JsonValueKind.String or JsonValueKind.Number)
+            {
+                settings[name] = string.Empty;
+            }
+            else if (TryRemoveConnectionStringPassword(value, out var redactedValue))
+            {
+                settings[name] = redactedValue;
+            }
+            else
+            {
+                RedactAppSettingsSecrets(value);
+            }
+        }
+    }
+
+    private static bool TryRemoveConnectionStringPassword(JsonNode? node, out string redacted)
+    {
+        redacted = string.Empty;
+        if (node is not JsonValue value
+            || !value.TryGetValue<string>(out var text)
+            || !ConnectionStringPasswordRegex().IsMatch(text))
+        {
+            return false;
+        }
+
+        try
+        {
+            var connection = new DbConnectionStringBuilder { ConnectionString = text };
+            connection.Remove("Password");
+            connection.Remove("Pwd");
+            if (!ConnectionStringPasswordRegex().IsMatch(connection.ConnectionString))
+            {
+                redacted = connection.ConnectionString;
+            }
+        }
+        catch (ArgumentException)
+        {
+            // The password cannot be located safely in a malformed value, so the
+            // whole value stays cleared.
+        }
+
+        return true;
     }
 
     private static async Task WriteSyncedArtifactTargetsIntoConfigAsync(string configPath, BootstrapConfig config)
@@ -664,7 +791,7 @@ internal static partial class Program
         }
     }
 
-    private static void MergeCurrentPackageData(
+    internal static void MergeCurrentPackageData(
         string currentPackageRoot,
         string generatedPackageRoot,
         string currentConfigPath)
@@ -697,11 +824,25 @@ internal static partial class Program
             currentPackageRoot,
             generatedPackageRoot,
             "widget-data");
+        PreserveCurrentPackageDirectory(
+            currentPackageRoot,
+            generatedPackageRoot,
+            Path.Join("data", "profiles"),
+            isProfileData: true);
+        // Host profiles are the operator's source of truth. The active profile's
+        // merged config is already in the generated package and is not overwritten.
+        PreserveCurrentPackageDirectory(
+            currentPackageRoot,
+            generatedPackageRoot,
+            "hosts",
+            isProfileData: true);
 
         var generatedHostsRoot = Path.Join(generatedPackageRoot, "data", "hosts");
         var generatedSampleHostRoot = Path.Join(generatedHostsRoot, "bootstrap.local.sample");
         var activeConfigKey = Path.GetFileNameWithoutExtension(currentConfigPath);
 
+        // The generated files are copied last: files from an earlier refresh are
+        // replaced, and host-local files that are not generated remain.
         CopyCurrentHostData(currentPackageRoot, generatedPackageRoot, activeConfigKey);
 
         if (!string.IsNullOrWhiteSpace(activeConfigKey)
@@ -717,7 +858,8 @@ internal static partial class Program
     private static void PreserveCurrentPackageDirectory(
         string currentPackageRoot,
         string generatedPackageRoot,
-        string relativeDirectory)
+        string relativeDirectory,
+        bool isProfileData = false)
     {
         var currentRoot = Path.Join(currentPackageRoot, relativeDirectory);
         if (!Directory.Exists(currentRoot))
@@ -725,10 +867,105 @@ internal static partial class Program
             return;
         }
 
+        var generatedRoot = Path.Join(generatedPackageRoot, relativeDirectory);
         CopyDirectoryRecursive(
             currentRoot,
-            Path.Join(generatedPackageRoot, relativeDirectory),
+            generatedRoot,
             overwriteExistingFiles: false);
+        if (isProfileData)
+        {
+            RedactProfileFiles(generatedRoot);
+        }
+    }
+
+    // Matches a non-empty string value of a *Password or *Pwd key in a PowerShell data file, also
+    // in a comment, after another key on the same line and as a here-string.
+    [GeneratedRegex(
+        @"(?<![\w$])((?:'[\w .-]*(?:Password|Pwd)'|""[\w .-]*(?:Password|Pwd)""|\w*(?:Password|Pwd))\s*=\s*)" +
+        @"(?:@'[ \t]*\r?\n.*?\r?\n'@|@""[ \t]*\r?\n.*?\r?\n""@|'(?:[^']|'')+'|""(?:[^""`]|`.|"""")+"")",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.CultureInvariant)]
+    private static partial Regex PowerShellDataPasswordRegex();
+
+    // Matches the password inside a connection string in a PowerShell data file.
+    [GeneratedRegex(
+        @"([;'""]\s*(?:Password|Pwd)\s*=(?>\s*))(?!['""])[^;'""\r\n]+",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PowerShellDataConnectionStringPasswordRegex();
+
+    /// <summary>
+    /// Applies the redaction of the active profile to every profile file that is carried over
+    /// into the redistributable package. A file that cannot be parsed stops the refresh, because
+    /// its content cannot be checked; the current package is then left as it is.
+    /// </summary>
+    private static void RedactProfileFiles(string profileRoot)
+    {
+        foreach (var path in Directory.EnumerateFiles(profileRoot, "*", SearchOption.AllDirectories))
+        {
+            var isJson = Path.GetExtension(path).Equals(".json", StringComparison.OrdinalIgnoreCase);
+            if (!isJson && !Path.GetExtension(path).Equals(".psd1", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            Encoding encoding;
+            string text;
+            string redacted;
+            try
+            {
+                (text, encoding) = ReadProfileText(path, isJson);
+                redacted = isJson
+                    ? RedactProfileJson(text)
+                    : PowerShellDataConnectionStringPasswordRegex().Replace(
+                        PowerShellDataPasswordRegex().Replace(text, "$1''"),
+                        "$1");
+            }
+            catch (Exception ex) when (ex is JsonException or ArgumentException)
+            {
+                throw new InvalidOperationException(
+                    $"The profile file '{path}' is not valid JSON, so its passwords cannot be removed from the package. Correct or remove the file and refresh again.",
+                    ex);
+            }
+
+            if (!redacted.Equals(text, StringComparison.Ordinal))
+            {
+                File.WriteAllText(path, redacted, encoding);
+            }
+        }
+    }
+
+    // A profile without secrets keeps its text, including its comments.
+    private static string RedactProfileJson(string text)
+    {
+        var redacted = RedactRedistributablePackageConfigSecrets(text);
+        var documentOptions = new JsonDocumentOptions
+        {
+            AllowTrailingCommas = true,
+            CommentHandling = JsonCommentHandling.Skip
+        };
+        return JsonNode.DeepEquals(
+            JsonNode.Parse(text, documentOptions: documentOptions),
+            JsonNode.Parse(redacted))
+                ? text
+                : redacted;
+    }
+
+    private static (string Text, Encoding Encoding) ReadProfileText(string path, bool isJson)
+    {
+        var bytes = File.ReadAllBytes(path);
+        try
+        {
+            using var reader = new StreamReader(
+                new MemoryStream(bytes),
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true),
+                detectEncodingFromByteOrderMarks: true);
+            // Windows PowerShell reads a data file without a byte order mark as ANSI.
+            return (reader.ReadToEnd(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: !isJson));
+        }
+        catch (DecoderFallbackException) when (!isJson)
+        {
+            // An ANSI data file. Latin-1 maps every byte to one character and back.
+            return (Encoding.Latin1.GetString(bytes), Encoding.Latin1);
+        }
     }
 
     private static void MergeCurrentGlobalConfigObjectLibrary(
@@ -761,16 +998,16 @@ internal static partial class Program
         foreach (var currentHostRoot in Directory.EnumerateDirectories(currentHostsRoot, "*", SearchOption.TopDirectoryOnly))
         {
             var configKey = Path.GetFileName(currentHostRoot);
-            if (configKey.Equals("bootstrap.local.sample", StringComparison.OrdinalIgnoreCase)
-                || (!string.IsNullOrWhiteSpace(activeConfigKey)
-                    && configKey.Equals(activeConfigKey, StringComparison.OrdinalIgnoreCase)))
+            var isSample = configKey.Equals("bootstrap.local.sample", StringComparison.OrdinalIgnoreCase);
+            if (isSample && !configKey.Equals(activeConfigKey, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
 
             CopyDirectoryRecursive(
                 currentHostRoot,
-                Path.Join(generatedPackageRoot, "data", "hosts", configKey));
+                Path.Join(generatedPackageRoot, "data", "hosts", configKey),
+                overwriteExistingFiles: !isSample);
         }
     }
 
@@ -1505,8 +1742,32 @@ internal static partial class Program
             ? path
             : path + Path.DirectorySeparatorChar;
 
+    /// <summary>
+    /// Runs the refresh away from the UI thread and knows whether the progress
+    /// window may close. The refresh blocks for minutes, and closing the window
+    /// ends the process.
+    /// </summary>
+    internal sealed class InstallerRefreshRun
+    {
+        private bool _inProgress;
+
+        public async Task<Exception?> RunAsync(Func<Task> refresh)
+        {
+            _inProgress = true;
+            var run = Task.Run(refresh);
+            await WhenSettledAsync(run);
+            _inProgress = false;
+            return FailureOf(run);
+        }
+
+        public bool MayClose(Func<bool> confirm)
+            => !_inProgress || confirm();
+    }
+
     private sealed class InstallerRefreshProgressForm : Form
     {
+        private readonly InstallerRefreshRun _refreshRun;
+
         private readonly Label _statusLabel = new()
         {
             AutoSize = true,
@@ -1530,8 +1791,9 @@ internal static partial class Program
             MarqueeAnimationSpeed = 30
         };
 
-        public InstallerRefreshProgressForm(string logPath)
+        public InstallerRefreshProgressForm(string logPath, InstallerRefreshRun refreshRun)
         {
+            _refreshRun = refreshRun;
             ExitCode = 1;
             Text = "OpenModulePlatform installer refresh";
             StartPosition = FormStartPosition.CenterScreen;
@@ -1585,6 +1847,31 @@ internal static partial class Program
         [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         public int ExitCode { get; set; }
 
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (e.CloseReason is CloseReason.UserClosing or CloseReason.None
+                && !_refreshRun.MayClose(ConfirmCloseDuringRefresh))
+            {
+                e.Cancel = true;
+                return;
+            }
+
+            base.OnFormClosing(e);
+        }
+
+        private bool ConfirmCloseDuringRefresh()
+            => MessageBox.Show(
+                this,
+                "The installer package refresh is still running. Closing now stops it and can leave the "
+                    + "installer package missing or incomplete."
+                    + Environment.NewLine
+                    + Environment.NewLine
+                    + "Close anyway?",
+                "OpenModulePlatform installer",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+
         public void SetStatus(string text)
         {
             if (InvokeRequired)
@@ -1598,7 +1885,9 @@ internal static partial class Program
 
         public void AppendLogLine(string line)
         {
-            if (IsDisposed)
+            // The refresh writes from worker threads, also while a confirmed close
+            // tears the window down.
+            if (IsDisposed || !IsHandleCreated)
             {
                 return;
             }

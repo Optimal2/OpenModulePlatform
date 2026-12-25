@@ -451,6 +451,18 @@
                     </table>
                 }
 
+                @if (preview.DuplicateRolesNotMoved.Count > 0)
+                {
+                    <h5 class="top-gap">@L["Roles that will not move"]</h5>
+                    <p class="muted">@L["The duplicate user has these roles directly and the target user does not. Assign them to the target user if they are still needed."]</p>
+                    <ul>
+                        @foreach (var role in preview.DuplicateRolesNotMoved)
+                        {
+                            <li>@role.Name</li>
+                        }
+                    </ul>
+                }
+
                 @if (preview.CanMerge)
                 {
                     <form method="post" asp-page-handler="MergeAdfsDuplicate" class="form-grid top-gap">

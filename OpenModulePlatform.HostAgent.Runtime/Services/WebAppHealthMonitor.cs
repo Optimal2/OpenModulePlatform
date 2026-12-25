@@ -25,8 +25,36 @@ public sealed class WebAppHealthMonitor
         "Microsoft.AspNetCore.App"
     ];
 
+    // The ASP.NET Core Module gives an application 120 seconds to start by default.
+    private static readonly TimeSpan DeploymentStartupDeadline = TimeSpan.FromSeconds(120);
+    private static readonly TimeSpan DeploymentReadinessPollDelay = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Waits for a newly started application to report ready. A timeout, a connection
+    /// failure or an error status is expected while it starts and is retried until the
+    /// startup deadline; an answer that waiting cannot change fails at once.
+    /// </summary>
+    internal static async Task WaitForDeploymentReadinessAsync(Uri url, int timeoutSeconds, CancellationToken ct,
+        string? hostHeader = null)
+    {
+        var started = TimeProvider.System.GetTimestamp();
+        while (await TryProbeDeploymentAsync(url, timeoutSeconds, ct, handler: null, hostHeader) is { } failure)
+        {
+            if (!failure.MayRecover || TimeProvider.System.GetElapsedTime(started) >= DeploymentStartupDeadline)
+                throw failure.ToException();
+            await Task.Delay(DeploymentReadinessPollDelay, ct);
+        }
+    }
+
     internal static async Task ProbeDeploymentAsync(Uri url, int timeoutSeconds, CancellationToken ct,
         HttpMessageHandler? handler = null, string? hostHeader = null)
+    {
+        if (await TryProbeDeploymentAsync(url, timeoutSeconds, ct, handler, hostHeader) is { } failure)
+            throw failure.ToException();
+    }
+
+    private static async Task<DeploymentProbeFailure?> TryProbeDeploymentAsync(Uri url, int timeoutSeconds, CancellationToken ct,
+        HttpMessageHandler? handler, string? hostHeader)
     {
         if (url.Scheme != Uri.UriSchemeHttp && url.Scheme != Uri.UriSchemeHttps)
             throw new InvalidOperationException("Deployment readiness URL must use HTTP or HTTPS.");
@@ -39,19 +67,27 @@ public sealed class WebAppHealthMonitor
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             if (!string.IsNullOrWhiteSpace(hostHeader)) request.Headers.Host = hostHeader;
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-            if (!response.IsSuccessStatusCode)
-            {
-                var status = (int)response.StatusCode;
-                var hint = status is (>= 300 and < 400) or 401 or 403
-                    ? " The readiness URL must answer 2xx without authentication; a redirect or challenge to a login page is not ready."
-                    : string.Empty;
-                throw new InvalidOperationException($"Deployment readiness probe failed: HTTP {status}.{hint}");
-            }
+            if (response.IsSuccessStatusCode)
+                return null;
+
+            var status = (int)response.StatusCode;
+            var requiresSignIn = status is (>= 300 and < 400) or 401 or 403;
+            var hint = requiresSignIn
+                ? " The readiness URL must answer 2xx without authentication; a redirect or challenge to a login page is not ready."
+                : string.Empty;
+            return new DeploymentProbeFailure(
+                $"Deployment readiness probe failed: HTTP {status}.{hint}", MayRecover: !requiresSignIn);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or TaskCanceledException)
         {
-            throw new InvalidOperationException("Deployment readiness probe failed: " + ex.Message, ex);
+            return new DeploymentProbeFailure(
+                "Deployment readiness probe failed: " + ex.Message, MayRecover: true, ex);
         }
+    }
+
+    private sealed record DeploymentProbeFailure(string Message, bool MayRecover, Exception? Cause = null)
+    {
+        public InvalidOperationException ToException() => new(Message, Cause);
     }
 
     private readonly IOptionsMonitor<HostAgentSettings> _settings;
@@ -107,7 +143,12 @@ public sealed class WebAppHealthMonitor
             // reason (WP1's 503 body). This path owns the recycle decision for the
             // failure: once per unhealthy episode, inside the cooldown, and only
             // when a complete .NET 10 framework pair exists on disk.
-            await HandleRuntimeIntegrityFailureAsync(hostId, settings, result, cancellationToken);
+            await HandleRuntimeIntegrityFailureAsync(
+                hostId,
+                settings,
+                result,
+                operatorRequested: recycleIfUnhealthy,
+                cancellationToken);
             return result;
         }
 
@@ -140,7 +181,17 @@ public sealed class WebAppHealthMonitor
                 return result;
             }
 
-            var message = _appPoolRecycler.Recycle(result.AppPoolName);
+            string message;
+            try
+            {
+                message = _appPoolRecycler.Recycle(result.AppPoolName);
+            }
+            catch (Exception ex) when (!recycleIfUnhealthy && DeploymentFaults.IsRecordable(ex))
+            {
+                await RecordAutomaticRecycleFailureAsync(hostId, result, ex, cancellationToken);
+                return result;
+            }
+
             await _repository.RecordWebAppHealthActionAsync(
                 hostId,
                 result.HealthKey,
@@ -161,6 +212,7 @@ public sealed class WebAppHealthMonitor
         Guid hostId,
         HostAgentSettings settings,
         WebAppHealthProbeResult result,
+        bool operatorRequested,
         CancellationToken cancellationToken)
     {
         var healthKey = result.HealthKey;
@@ -211,7 +263,7 @@ public sealed class WebAppHealthMonitor
         {
             message = _appPoolRecycler.Recycle(result.AppPoolName);
         }
-        catch
+        catch (Exception ex)
         {
             // A failed IIS call must not consume the one attempt for this episode.
             lock (_integrityStateLock)
@@ -219,7 +271,13 @@ public sealed class WebAppHealthMonitor
                 _integrityRecycleAttempted.Remove(healthKey);
             }
 
-            throw;
+            if (operatorRequested || !DeploymentFaults.IsRecordable(ex))
+            {
+                throw;
+            }
+
+            await RecordAutomaticRecycleFailureAsync(hostId, result, ex, cancellationToken);
+            return;
         }
 
         await _repository.RecordWebAppHealthActionAsync(
@@ -237,6 +295,29 @@ public sealed class WebAppHealthMonitor
             result.RuntimeIntegrityVersion,
             availability.NetCoreAppVersion,
             availability.AspNetCoreAppVersion);
+    }
+
+    /// <summary>
+    /// Records a failed automatic recycle as an action, so the cooldown spaces the retries
+    /// and the rest of the HostAgent cycle still runs.
+    /// </summary>
+    private async Task RecordAutomaticRecycleFailureAsync(
+        Guid hostId,
+        WebAppHealthProbeResult result,
+        Exception exception,
+        CancellationToken cancellationToken)
+    {
+        await _repository.RecordWebAppHealthActionAsync(
+            hostId,
+            result.HealthKey,
+            $"Automatic recycle of IIS application pool '{result.AppPoolName}' failed: {exception.Message}",
+            cancellationToken);
+        result.LastActionUtc = _clock.GetUtcNow().UtcDateTime;
+        _logger.LogWarning(
+            exception,
+            "Automatic web app application pool recycle failed; it is retried after the recycle cooldown. HealthKey={HealthKey}, AppPoolName={AppPoolName}",
+            result.HealthKey,
+            result.AppPoolName);
     }
 
     private async Task RecordRecycleRefusedAsync(

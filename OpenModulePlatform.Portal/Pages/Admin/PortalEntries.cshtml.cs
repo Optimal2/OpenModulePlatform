@@ -274,9 +274,55 @@ public sealed class PortalEntriesModel : OmpPortalPageModel
         }
     }
 
+    /// <summary>
+    /// Orders the rows the way the navigation shows them: siblings by stored sort order and
+    /// then name, with every child directly after its parent. The layout script renumbers the
+    /// rows in page order, so any other order would be saved back as a new layout.
+    /// </summary>
+    internal static IReadOnlyList<PortalEntryAdminRow> OrderByStoredLayout(IReadOnlyList<PortalEntryAdminRow> rows)
+    {
+        var sorted = rows
+            .OrderBy(entry => entry.DefaultSortOrder)
+            .ThenBy(entry => entry.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var ids = sorted.Select(entry => entry.PortalEntryId).ToHashSet();
+        var children = sorted
+            .Where(entry => entry.ParentEntryId is int parentId && ids.Contains(parentId))
+            .ToLookup(entry => entry.ParentEntryId!.Value);
+        var added = new HashSet<int>();
+        var ordered = new List<PortalEntryAdminRow>(sorted.Length);
+
+        void Add(PortalEntryAdminRow row)
+        {
+            if (!added.Add(row.PortalEntryId))
+            {
+                return;
+            }
+
+            ordered.Add(row);
+            foreach (var child in children[row.PortalEntryId])
+            {
+                Add(child);
+            }
+        }
+
+        foreach (var topLevel in sorted.Where(entry => entry.ParentEntryId is not int parentId || !ids.Contains(parentId)))
+        {
+            Add(topLevel);
+        }
+
+        // Rows in a parent cycle have no top-level ancestor and are still missing here.
+        foreach (var remaining in sorted)
+        {
+            Add(remaining);
+        }
+
+        return ordered;
+    }
+
     private async Task LoadAsync(CancellationToken ct)
     {
-        Rows = await _portalEntries.GetAdminRowsAsync(ct);
+        Rows = OrderByStoredLayout(await _portalEntries.GetAdminRowsAsync(ct));
         RowDepths = BuildDepthLookup(Rows);
         ParentOptions = await _portalEntries.GetParentOptionsAsync(null, ct);
         IFrameStandaloneHelper = await _iframeStandaloneHelper.GetOptionsAsync(ct);

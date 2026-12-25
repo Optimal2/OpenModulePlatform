@@ -74,7 +74,7 @@ public static class PortalTopBarModelFactory
             SessionStatusVisibleIntervalSeconds = PositiveOrDefault(options.SessionStatusCheck?.VisibleIntervalSeconds, 60),
             SessionStatusHiddenIntervalSeconds = PositiveOrDefault(options.SessionStatusCheck?.HiddenIntervalSeconds, 180),
             NotificationUpdateMode = notificationUpdateOptions.Mode,
-            NotificationPushUrl = TopBarNotificationHub.Path,
+            NotificationPushUrl = CombinePortalHref(topBarOptions.PortalBaseUrl, TopBarNotificationHub.Path),
             NotificationPollIntervalSeconds = notificationUpdateOptions.PollIntervalSeconds,
             TopBarPollingEnabled = notificationUpdateOptions.UsesPolling,
             TopBarSummaryUrl = PortalTopBarModel.DefaultTopBarSummaryPath,

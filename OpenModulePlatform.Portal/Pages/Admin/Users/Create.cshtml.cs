@@ -87,7 +87,7 @@ public sealed class CreateModel : Pages.Admin.OmpPortalPageModel
                 AccountStatus = Input.AccountStatus
             },
             createAdLink ? adProviderUserKey : null,
-            createLocalLogin ? LocalLogin.UserName.Trim() : null,
+            createLocalLogin ? LocalLogin.UserName?.Trim() : null,
             createLocalLogin ? LocalLogin.Password : null,
             ct);
 
@@ -220,16 +220,18 @@ public sealed class CreateModel : Pages.Admin.OmpPortalPageModel
 
     public sealed class LocalLoginInputModel
     {
+        // Nullable because the local login is optional: MVC treats a non-nullable string as
+        // required, and an empty form field binds as null.
         [Display(Name = "User name")]
-        public string UserName { get; set; } = string.Empty;
+        public string? UserName { get; set; }
 
         [DataType(DataType.Password)]
         [Display(Name = "Password")]
-        public string Password { get; set; } = string.Empty;
+        public string? Password { get; set; }
 
         [DataType(DataType.Password)]
         [Display(Name = "Confirm password")]
-        public string ConfirmPassword { get; set; } = string.Empty;
+        public string? ConfirmPassword { get; set; }
 
         public bool HasAnyInput()
             => !string.IsNullOrWhiteSpace(UserName)

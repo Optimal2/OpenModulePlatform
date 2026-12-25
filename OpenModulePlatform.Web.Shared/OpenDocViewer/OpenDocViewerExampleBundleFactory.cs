@@ -93,7 +93,7 @@ public static class OpenDocViewerExampleBundleFactory
 
         if (Uri.TryCreate(url, UriKind.Absolute, out var absolute))
         {
-            return absolute.ToString();
+            return absolute.AbsoluteUri;
         }
 
         var path = url.StartsWith("/", StringComparison.Ordinal)
@@ -114,7 +114,7 @@ public static class OpenDocViewerExampleBundleFactory
 
         if (Uri.TryCreate(url, UriKind.Absolute, out var absolute))
         {
-            return absolute.ToString();
+            return absolute.AbsoluteUri;
         }
 
         if (url.StartsWith("/", StringComparison.Ordinal))
@@ -122,7 +122,7 @@ public static class OpenDocViewerExampleBundleFactory
             return $"{baseUri.Scheme}://{baseUri.Authority}{url}";
         }
 
-        return new Uri(baseUri, url).ToString();
+        return new Uri(baseUri, url).AbsoluteUri;
     }
 
     private static object Metadata(string key, string value, string label)

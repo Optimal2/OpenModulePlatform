@@ -46,12 +46,19 @@ public sealed class ExampleWorkerAppModuleConfigService
             return new RefreshResult(runtime, null, "config_not_found");
         }
 
-        var config = JsonSerializer.Deserialize<ExampleWorkerAppModuleOptions>(
-                         json,
-                         new JsonSerializerOptions(JsonSerializerDefaults.Web))
-                     ?? new ExampleWorkerAppModuleOptions();
+        try
+        {
+            var config = JsonSerializer.Deserialize<ExampleWorkerAppModuleOptions>(
+                             json,
+                             new JsonSerializerOptions(JsonSerializerDefaults.Web))
+                         ?? new ExampleWorkerAppModuleOptions();
 
-        return new RefreshResult(runtime, config, null);
+            return new RefreshResult(runtime, config, null);
+        }
+        catch (JsonException)
+        {
+            return new RefreshResult(runtime, null, "config_invalid");
+        }
     }
 
     public sealed record RefreshResult(

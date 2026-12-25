@@ -34,6 +34,9 @@ The optional host profile is JSON. Its supported fields are:
   widgetDataFiles
   modules
 
+targetHostProfile is required in the profile unless -TargetHostProfile is
+passed; the parameter wins when both are given.
+
 Each file list may contain either strings in the same syntax as the matching
 command-line parameter, or objects with sourcePath/path and optional
 destinationName. artifactConfigurationFiles objects use componentKey,
@@ -646,7 +649,9 @@ if (-not [string]::IsNullOrWhiteSpace($OutputPath) -and (Test-Path -LiteralPath 
 # same version must never leave with different content and no trace of it.
 $sourceProvenance = Assert-OmpSourceTreeClean -RepositoryRoot $repositoryRoot -AllowDirtySource:$AllowDirtySource
 # Validate before creating any package objects, including reuse of existing artifacts.
+$global:LASTEXITCODE = 0
 & (Join-Path $scriptDirectory 'validate-module-definitions.ps1') -RepositoryRoot $repositoryRoot
+if ($LASTEXITCODE -ne 0) { throw "Module definition validation failed for '$repositoryRoot' ($LASTEXITCODE)." }
 & (Join-Path $scriptDirectory 'Test-ModuleSqlGuards.ps1') -RepositoryRoot $repositoryRoot
 $versionValidator = Join-Path $repositoryRoot 'scripts\omp\validate-component-versions.ps1'
 if (-not (Test-Path -LiteralPath $versionValidator -PathType Leaf)) { throw 'The owning repository version validator is required for packaging.' }
@@ -676,6 +681,12 @@ if (-not $includeHostSpecificObjects `
 if (-not [string]::IsNullOrWhiteSpace($HostProfilePath)) {
     $resolvedHostProfilePath = Resolve-PathFromBase -Path $HostProfilePath -BasePath $repositoryRoot
     Add-HostProfileArguments -Path $resolvedHostProfilePath -ModuleKeys $repositoryModuleKeys
+
+    # A host profile makes the package host-specific, so its target must be
+    # known: without one the package would be named and stamped as global.
+    if ([string]::IsNullOrWhiteSpace($TargetHostProfile)) {
+        throw "The host profile '$resolvedHostProfilePath' has no targetHostProfile. Add it to the profile, or pass -TargetHostProfile, to build a host-specific package."
+    }
 }
 
 if ([string]::IsNullOrWhiteSpace($PackageKey)) {

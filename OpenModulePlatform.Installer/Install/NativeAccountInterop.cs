@@ -226,6 +226,7 @@ public static class AccountPasswordValidator
 
         const int logon32LogonNetwork = 3;
         const int logon32ProviderDefault = 0;
+        const int errorLogonTypeNotGranted = 1385;
 
         var ok = logonUser(
             userName,
@@ -237,7 +238,9 @@ public static class AccountPasswordValidator
         var win32Error = Marshal.GetLastWin32Error();
         using (token)
         {
-            if (!ok)
+            // Windows checks the logon right after the password, so this error means the
+            // password is correct for an account that is denied network logon.
+            if (!ok && win32Error != errorLogonTypeNotGranted)
             {
                 error = new System.ComponentModel.Win32Exception(win32Error).Message;
                 return false;

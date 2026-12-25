@@ -87,6 +87,8 @@ window.OmpTime = {
         timer: 0,
         running: false,
         summaryPollInFlight: false,
+        summaryRefreshPending: false,
+        summaryRefreshPendingForce: false,
         failures: 0,
         handlersRegistered: false,
         mode: TOPBAR_UPDATE_MANUAL_MODE,
@@ -552,10 +554,9 @@ window.OmpTime = {
 
             var existingLink = existing.querySelector('.portal-topbar__favorite-link');
             if (existingLink) {
-                // Same push path, same guard as the message row below (R7-E1): the favorite row
-                // was missed when that fix went in, so a push event could still carry a
-                // javascript: or off-site href into this anchor (R8-P1-3).
-                existingLink.href = isSafeLocalDestination(payload.href) ? payload.href : '#';
+                // The payload can arrive by push, so a javascript: href must not reach this
+                // anchor (R8-P1-3). Off-site http(s) targets are valid app routes here.
+                existingLink.href = isSafeFavoriteHref(payload.href) ? payload.href : '#';
                 renderFavoriteLinkText(existingLink, groupTitle, entryTitle, label || payload.label || payload.entryKey);
             }
         } else if (existing) {
@@ -851,6 +852,22 @@ window.OmpTime = {
             return false;
         }
         return true;
+    }
+
+    // Favorites are links the user clicks, never automatic navigation, and the
+    // server sends app routes as absolute URLs. Accept what the server-rendered
+    // row accepts: anything that resolves to http or https.
+    function isSafeFavoriteHref(url) {
+        if (typeof url !== 'string' || url.trim().length === 0) {
+            return false;
+        }
+
+        try {
+            var protocol = new URL(url, document.baseURI).protocol;
+            return protocol === 'http:' || protocol === 'https:';
+        } catch (error) {
+            return false;
+        }
     }
 
     // Read the antiforgery token from any server-rendered form so dynamically
@@ -2006,9 +2023,38 @@ window.OmpTime = {
         }, TOPBAR_PUSH_DEBOUNCE_MS);
     }
 
+    // A request that meets a fetch in flight must run afterwards: that fetch may
+    // have read the state before the change, and the request may have consumed
+    // the only poll timer.
+    function deferTopbarSummaryRefresh(force) {
+        topbarPollingState.summaryRefreshPending = true;
+        topbarPollingState.summaryRefreshPendingForce = topbarPollingState.summaryRefreshPendingForce || !!force;
+    }
+
+    // Ends the fetch in flight. Returns true when a deferred refresh was handed
+    // to the scheduler, so the caller must not replace its timer.
+    function completeTopbarSummaryRefresh() {
+        topbarPollingState.running = false;
+        topbarPollingState.summaryPollInFlight = false;
+        if (!topbarPollingState.summaryRefreshPending) {
+            return false;
+        }
+
+        var force = topbarPollingState.summaryRefreshPendingForce;
+        topbarPollingState.summaryRefreshPending = false;
+        topbarPollingState.summaryRefreshPendingForce = false;
+        scheduleTopbarSummaryRefresh(0, force);
+        return true;
+    }
+
     async function runTopbarSummaryRefreshForRoot(root) {
         var config = getTopbarPollingConfig(root);
-        if (!config.url || topbarPollingState.summaryPollInFlight) {
+        if (!config.url) {
+            return;
+        }
+
+        if (topbarPollingState.summaryPollInFlight) {
+            deferTopbarSummaryRefresh(true);
             return;
         }
 
@@ -2022,8 +2068,7 @@ window.OmpTime = {
                 window.console.warn('OMP topbar summary refresh failed.', error);
             }
         } finally {
-            topbarPollingState.running = false;
-            topbarPollingState.summaryPollInFlight = false;
+            completeTopbarSummaryRefresh();
         }
     }
 
@@ -2085,6 +2130,7 @@ window.OmpTime = {
         }
 
         if (topbarPollingState.summaryPollInFlight) {
+            deferTopbarSummaryRefresh(force);
             return;
         }
 
@@ -2100,9 +2146,8 @@ window.OmpTime = {
                 window.console.warn('OMP topbar summary refresh failed.', error);
             }
         } finally {
-            topbarPollingState.running = false;
-            topbarPollingState.summaryPollInFlight = false;
-            if (isTopbarAutomaticRefreshActive(getTopbarPollingConfig(topbarPollingState.root))) {
+            if (!completeTopbarSummaryRefresh()
+                && isTopbarAutomaticRefreshActive(getTopbarPollingConfig(topbarPollingState.root))) {
                 scheduleTopbarSummaryRefresh(getTopbarPollingDelay(config), false);
             }
         }
@@ -2887,8 +2932,25 @@ window.OmpTime = {
         }
     }
 
+    // The server has already rendered the warning for this flag. Drop it from the address so
+    // that a reload or a saved link does not show the warning again.
+    function removeTokenExpiredFlag() {
+        var pairs = window.location.search.substring(1).split('&');
+        var kept = pairs.filter(function (pair) {
+            return pair.split('=')[0] !== 'ompTokenExpired';
+        });
+        if (kept.length === pairs.length) {
+            return;
+        }
+
+        var url = new URL(window.location.href);
+        url.search = kept.join('&');
+        window.history.replaceState(window.history.state, '', url.href);
+    }
+
     function initAll() {
         document.querySelectorAll('[data-portal-topbar-root]').forEach(initTopbar);
+        removeTokenExpiredFlag();
     }
 
     window.ompPortalTopBar = window.ompPortalTopBar || {};

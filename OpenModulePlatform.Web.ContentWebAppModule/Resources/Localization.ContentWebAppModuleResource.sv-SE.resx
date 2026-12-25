@@ -7,4 +7,6 @@
   <data name="The report query returned no columns." xml:space="preserve"><value>Rapportfrågan returnerade inga kolumner.</value></data>
   <data name="No rows were returned." xml:space="preserve"><value>Inga rader returnerades.</value></data>
   <data name="Result truncated at {0} rows." xml:space="preserve"><value>Resultatet är avkortat vid {0} rader.</value></data>
+  <data name="This content page was changed by someone else since you opened it. Your changes were not saved. Copy your changes, reload the page and try again." xml:space="preserve"><value>Innehållssidan ändrades av någon annan efter att du öppnade den. Dina ändringar sparades inte. Kopiera dina ändringar, ladda om sidan och försök igen.</value></data>
+  <data name="You cannot use the report {0} because you do not have access to it." xml:space="preserve"><value>Du kan inte använda rapporten {0} eftersom du inte har åtkomst till den.</value></data>
 </root>

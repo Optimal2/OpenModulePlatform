@@ -1134,8 +1134,14 @@ WHERE r.Name NOT IN (@everyoneRoleName, @authenticatedUsersRoleName)
     {
         var principals = new List<(string PrincipalType, string Principal)>();
 
-        AddPrincipal(principals, "User", oidcClaims.UserName);
-        AddPrincipal(principals, "ADUser", oidcClaims.UserName);
+        // Two people can share a display name and some providers let users edit it, so it never
+        // selects a role, not even when it is written like an account name.
+        if (!oidcClaims.UserNameIsDisplayName)
+        {
+            AddPrincipal(principals, "User", oidcClaims.UserName);
+            AddPrincipal(principals, "ADUser", oidcClaims.UserName);
+        }
+
         foreach (var candidate in oidcClaims.UserPrincipalCandidates)
         {
             AddPrincipal(principals, "ADUser", candidate);

@@ -222,17 +222,22 @@ internal static class AppliedOverlayFileReconciler
     /// A null or incomplete payload inventory cannot prove the absence of a collision, so it
     /// plans neither removal nor restoration: the entries are retained (the inventory is
     /// preserved, the warning repeats) and the deployment itself proceeds.
+    /// <paramref name="configurationFiles"/> is the complete resolved configuration set for
+    /// the deployment. A recorded path that set supplies is written by the deployment itself
+    /// even when no overlay owns it any longer, so its record is dropped and the file is
+    /// neither removed, restored nor reported.
     /// </summary>
     internal static OverlayRemovalPlan Plan(
         string stateRoot,
         string targetPath,
         WebAppDeploymentDescriptor deployment,
         IReadOnlyList<AppliedOverlayFileEntry> desiredFiles,
-        PayloadPathInventory? payload = null)
-        => Plan(stateRoot, targetPath, deployment.AppInstanceId, deployment.HostKey, desiredFiles, payload);
+        PayloadPathInventory? payload = null,
+        IReadOnlyCollection<ArtifactConfigurationFileDescriptor>? configurationFiles = null)
+        => Plan(stateRoot, targetPath, deployment.AppInstanceId, deployment.HostKey, desiredFiles, payload, configurationFiles);
 
     /// <summary>
-    /// Service-app overload of <see cref="Plan(string, string, WebAppDeploymentDescriptor, IReadOnlyList{AppliedOverlayFileEntry}, PayloadPathInventory?)"/>:
+    /// Service-app overload of <see cref="Plan(string, string, WebAppDeploymentDescriptor, IReadOnlyList{AppliedOverlayFileEntry}, PayloadPathInventory?, IReadOnlyCollection{ArtifactConfigurationFileDescriptor}?)"/>:
     /// the same trusted-inventory reconciliation, bound to the app instance and host the
     /// service deployment carries.
     /// </summary>
@@ -241,8 +246,9 @@ internal static class AppliedOverlayFileReconciler
         string targetPath,
         ServiceAppDeploymentDescriptor deployment,
         IReadOnlyList<AppliedOverlayFileEntry> desiredFiles,
-        PayloadPathInventory? payload = null)
-        => Plan(stateRoot, targetPath, deployment.AppInstanceId, deployment.HostKey, desiredFiles, payload);
+        PayloadPathInventory? payload = null,
+        IReadOnlyCollection<ArtifactConfigurationFileDescriptor>? configurationFiles = null)
+        => Plan(stateRoot, targetPath, deployment.AppInstanceId, deployment.HostKey, desiredFiles, payload, configurationFiles);
 
     private static OverlayRemovalPlan Plan(
         string stateRoot,
@@ -250,7 +256,8 @@ internal static class AppliedOverlayFileReconciler
         Guid appInstanceId,
         string? hostKey,
         IReadOnlyList<AppliedOverlayFileEntry> desiredFiles,
-        PayloadPathInventory? payload)
+        PayloadPathInventory? payload,
+        IReadOnlyCollection<ArtifactConfigurationFileDescriptor>? configurationFiles)
     {
         var inventory = AppliedOverlayFileInventory.TryRead(stateRoot, targetPath, appInstanceId, out var readDiagnostic);
         if (inventory is null)
@@ -298,6 +305,11 @@ internal static class AppliedOverlayFileReconciler
             .Where(static path => path is not null)
             .Cast<string>()
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var suppliedPaths = (configurationFiles ?? [])
+            .Select(static file => CanonicalRelativePath.TryCanonicalize(file.RelativePath))
+            .Where(static path => path is not null)
+            .Cast<string>()
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var removals = new List<AppliedOverlayFileEntry>();
         var restores = new List<AppliedOverlayFileEntry>();
         var retained = new List<AppliedOverlayFileEntry>();
@@ -323,6 +335,14 @@ internal static class AppliedOverlayFileReconciler
             }
 
             if (desiredPaths.Contains(canonicalEntry))
+            {
+                continue;
+            }
+
+            // Ownership moved from the overlay to an ordinary configuration file: the
+            // recorded bytes no longer describe the file, and removing it would delete
+            // configuration the deployment still supplies.
+            if (suppliedPaths.Contains(canonicalEntry))
             {
                 continue;
             }

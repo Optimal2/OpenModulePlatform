@@ -142,7 +142,10 @@ END;";
     /// the module: the document's moduleKey must be the row's module key spelled exactly the same,
     /// omp.Modules must register the derived schema for that module, and no other module may
     /// register or be named as that schema or differ from its key only in letter case. Any mismatch refuses the whole event rather than running a step against a schema
-    /// the module does not own.
+    /// the module does not own. A module with no omp.Modules row at all has been removed: its
+    /// definition row stays applied, but none of its steps are in force, so it contributes none and
+    /// does not stop the event. Rows it left behind that still reference the removed platform row
+    /// stop the delete through their foreign key instead.
     /// </summary>
     private static IReadOnlyList<ModuleRuntimeMaintenance.Step> BoundSteps(AppliedDefinition definition)
     {
@@ -156,6 +159,8 @@ END;";
         string? problem = null;
         if (!string.Equals(steps[0].ModuleKey, definition.ModuleKey, StringComparison.Ordinal))
             problem = $"the stored document declares moduleKey '{steps[0].ModuleKey}'";
+        else if (definition is { RegisteredSchemaName: null, OtherClaimants: 0 })
+            return [];
         else if (definition.RegisteredSchemaName is null)
             problem = "the module is not registered in omp.Modules";
         else if (!string.Equals(definition.RegisteredSchemaName, schema, StringComparison.OrdinalIgnoreCase))

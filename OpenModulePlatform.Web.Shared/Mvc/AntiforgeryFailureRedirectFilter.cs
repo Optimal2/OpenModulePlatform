@@ -18,12 +18,14 @@ namespace OpenModulePlatform.Web.Shared.Mvc;
 /// <remarks>
 /// R12-C2. The reload alone is a silent data loss: the posted form is discarded, the page
 /// comes back looking exactly as it did, and the operator has every reason to believe the
-/// change was saved. Two things fix that here, and neither of them can live in a page:
+/// change was saved. Three things prevent that here, and none of them can live in a page:
 /// <list type="bullet">
-/// <item>The reload carries <see cref="TokenExpiredQueryKey"/>, so the app can tell the
-/// operator their change was NOT saved. A query flag rather than TempData because the
-/// antiforgery result comes from an authorization filter - the page, and therefore its
-/// TempData, never runs.</item>
+/// <item>The reload carries <see cref="TokenExpiredQueryKey"/>, which the shared top bar
+/// turns into a warning that the change was NOT saved. A query flag rather than TempData
+/// because the antiforgery result comes from an authorization filter - the page, and
+/// therefore its TempData, never runs.</item>
+/// <item>A script request keeps the 400. fetch follows a redirect on its own and would
+/// report the reloaded page as a successful save.</item>
 /// <item>The rest of the query string is preserved. Dropping all of it also dropped the
 /// page's own state: on a module's settings page the reload lost <c>?selectedKey=</c>
 /// and jumped to a different setting than the one the operator had been editing, so the
@@ -58,8 +60,21 @@ public sealed class AntiforgeryFailureRedirectFilter : IAsyncAlwaysRunResultFilt
                 return next();
             }
 
-            // PathBase keeps the app prefix on hosts that mount the app under a sub-path.
+            // Browsers send Sec-Fetch-Mode themselves over HTTPS and on localhost: "navigate"
+            // for a form post, another value for fetch and XMLHttpRequest.
             var request = context.HttpContext.Request;
+            var fetchMode = request.Headers["Sec-Fetch-Mode"].ToString();
+            if (string.Equals(
+                    request.Headers["X-Requested-With"].ToString(),
+                    "XMLHttpRequest",
+                    StringComparison.OrdinalIgnoreCase)
+                || (fetchMode.Length > 0
+                    && !string.Equals(fetchMode, "navigate", StringComparison.OrdinalIgnoreCase)))
+            {
+                return next();
+            }
+
+            // PathBase keeps the app prefix on hosts that mount the app under a sub-path.
             var target = request.PathBase.Add(request.Path);
             var path = target.HasValue ? target.Value! : "/";
 

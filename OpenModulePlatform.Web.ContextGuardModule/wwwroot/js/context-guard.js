@@ -12,7 +12,12 @@
     const form = document.getElementById("context-delivery");
     const frame = document.getElementById("context-target");
     const status = document.getElementById("context-status");
-    const delivery = root.dataset.delivery;
+    // Configuration accepts any casing of the delivery mode.
+    const delivery = (root.dataset.delivery || "").toLowerCase();
+    const heartbeatIntervalMs = Number(root.dataset.heartbeatIntervalMs);
+    // An unanswered request must count as a failed heartbeat. The floor keeps a
+    // short interval from turning a slow answer into a failure.
+    const heartbeatRequestTimeoutMs = Math.max(heartbeatIntervalMs, 5000);
     let stopped = false;
     let failures = 0;
     let timer = null;
@@ -42,6 +47,7 @@
             const response = await fetch(root.dataset.heartbeatUrl, {
                 method: "POST",
                 credentials: "same-origin",
+                signal: AbortSignal.timeout(heartbeatRequestTimeoutMs),
                 headers: {
                     "RequestVerificationToken": root.dataset.antiforgeryToken,
                     "Accept": "application/json"
@@ -62,11 +68,11 @@
                 return;
             }
         }
-        if (!stopped) timer = window.setTimeout(heartbeat, Number(root.dataset.heartbeatIntervalMs));
+        if (!stopped) timer = window.setTimeout(heartbeat, heartbeatIntervalMs);
     };
 
     if (form) form.submit();
     if (delivery === "embed") {
-        timer = window.setTimeout(heartbeat, Number(root.dataset.heartbeatIntervalMs));
+        timer = window.setTimeout(heartbeat, heartbeatIntervalMs);
     }
 })();

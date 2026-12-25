@@ -975,6 +975,9 @@
   <data name="The ADFS authentication provider was not found." xml:space="preserve"><value>The ADFS authentication provider was not found.</value></data>
   <data name="The duplicate user has no enabled ADFS auth links to move." xml:space="preserve"><value>The duplicate user has no enabled ADFS auth links to move.</value></data>
   <data name="The duplicate user has enabled non-ADFS auth links. Remove or review those links before running this repair." xml:space="preserve"><value>The duplicate user has enabled non-ADFS auth links. Remove or review those links before running this repair.</value></data>
+  <data name="Roles that will not move" xml:space="preserve"><value>Roles that will not move</value></data>
+  <data name="The duplicate user has these roles directly and the target user does not. Assign them to the target user if they are still needed." xml:space="preserve"><value>The duplicate user has these roles directly and the target user does not. Assign them to the target user if they are still needed.</value></data>
+  <data name="These roles were not moved: {0}." xml:space="preserve"><value>These roles were not moved: {0}.</value></data>
   <data name="Conflicting ADFS auth links were found. No repair can run until the auth-link data is reviewed." xml:space="preserve"><value>Conflicting ADFS auth links were found. No repair can run until the auth-link data is reviewed.</value></data>
   <data name="The duplicate user's ADFS auth links changed during the repair. Preview again before retrying." xml:space="preserve"><value>The duplicate user's ADFS auth links changed during the repair. Preview again before retrying.</value></data>
   <data name="The ADFS duplicate repair could not be completed." xml:space="preserve"><value>The ADFS duplicate repair could not be completed.</value></data>

@@ -141,6 +141,7 @@ and its permissions are healthy.
 
 | Setting | Default | Range/behavior |
 | --- | --- | --- |
+| `ServiceNamePrefix` | `OMP.HostAgent` | Prefix of the versioned HostAgent service name; must not be empty and must match `HostAgent:SelfUpgrade:ServiceNamePrefix` on the machine. Set it with `Install-HostAgentSentinel.ps1 -ServiceNamePrefix`; when the parameter is omitted, an installed value is preserved. |
 | `PollIntervalSeconds` | `30` | 1–3600 seconds; check runs immediately on startup, then this delay after each check. |
 | `OkHeartbeatMinutes` | `10` | 1–1440 minutes; evaluated on each polling cycle. |
 | `StopSelfWhenHostAgentDown` | `true` | Stop with SCM exit code 100 if HostAgent remains down, or 102 if no HostAgent matches. Set `false` to keep running and report the fault through events. |
@@ -161,8 +162,8 @@ or confirmation. When Sentinel stops itself, SCM schedules its next restart
 after five minutes. An overlapping HostAgent self-upgrade logs 101 when the
 overlap outlasts the configured confirmation period. Restart Sentinel after
 changing configuration. The service name must match
-`^OMP\.HostAgent\.\d+\.\d+\.\d+$` (case-insensitive SCM names); Sentinel itself
-and unversioned/custom-named agents are excluded. Healthy means exactly one match,
+`^<ServiceNamePrefix>\.\d+\.\d+\.\d+$` (case-insensitive SCM names); Sentinel itself,
+unversioned agents and agents with another prefix are excluded. Healthy means exactly one match,
 Running, and a live PID. Process start time is used for the OK message; SCM does
 not supply a historical Running-transition timestamp. Default checks detect
 service/process loss, **not a hung HostAgent loop**. During an upgrade, a temporary
@@ -275,6 +276,7 @@ OpenModulePlatformHostAgentFirst-<version>/
         files/
   payload/
     OpenModulePlatform.HostAgent.WindowsService.zip
+    OpenModulePlatform.HostAgent.Sentinel.zip
   install-hostagent-first.cmd
   install-hostagent-first-console.cmd
   uninstall-hostagent-first.cmd
@@ -312,7 +314,8 @@ portable module definitions and artifact package objects live in
 `data/global`; the selected bootstrap configuration decides which artifact
 versions should be installed or selected immediately. Top-level `payload` is
 reserved for the direct HostAgent service zip needed before HostAgent can deploy
-itself from an artifact package.
+itself from an artifact package, and for the HostAgent Sentinel zip, which is
+installed separately.
 
 The root bootstrapper is published separately with single-file settings so the
 operator entry point stays as small and obvious as the .NET runtime allows. The
@@ -386,7 +389,8 @@ HostAgent is included twice by design: once as a direct installer payload for
 the first manual service bootstrap, and once as a manifest-based `host-agent`
 artifact package that later HostAgent self-upgrade can consume. Other compiled
 runtime components, including WorkerManager and WorkerProcessHost, are packaged
-only as OMP artifact packages with module/app metadata.
+only as OMP artifact packages with module/app metadata; the exception is
+HostAgent Sentinel, which is only a direct payload zip.
 
 During bootstrap the installer also records the current `host-agent` artifact in
 `omp.HostAgentDesiredStates` for the configured host. The configured
@@ -455,6 +459,15 @@ them later through Portal.
    local development only. Production packages should leave it at the default
    `false` and use a trusted SQL Server certificate.
 
+   `sql.bootstrapPortalAdminPrincipal` is added to `PortalAdmins` only while that
+   role has no principal other than the sample value `DOMAIN\UserOrGroup`. Later
+   runs do not add it, so manage administrators in the Portal. If the first
+   install used a wrong principal and no administrator can sign in, run a manually
+   edited copy of `sql/2-initialize-openmoduleplatform.sql` with the correct
+   database name, principal and `@DefaultHostKey`, and `@AllowBootstrapReseed = 1`.
+   That mode also resets operator changes to the core rows, so do not use it for
+   anything else.
+
 4. Double-click `OpenModulePlatform.Bootstrapper.exe` in the package root, or
    run:
 
@@ -519,7 +532,10 @@ HostAgent folder. Three cases exist (`RunUpgradeOrCompleteAsync` in
   the host profile (`RefreshExistingHostAgentRuntimeSettingsAsync`) and, when
   `hostAgent.startService` is true (the default), stops and starts it so the
   refreshed settings take effect. The install directory and artifact folders
-  are not touched.
+  are not touched. If a password and its credential key are both blank in the
+  profile, the existing credential reference is kept as long as the account is
+  the same. Set `credentialStore.automationMode` to `Disabled` to turn the store
+  off instead.
 - Only a HostAgent service with another version suffix exists: the runtime
   installation is left unchanged so HostAgent self-upgrade can complete the
   version switch. The running desired HostAgent also cleans up duplicate
@@ -600,7 +616,7 @@ the package and installed database with the source repository manifest:
   configuration so the current install/upgrade action uses the freshly synced
   versions, but it does not rewrite the tracked host profile files. Persisting
   host config changes is an explicit package refresh or manual config-editing
-  step. The exception is `Refresh and stage package` (and the CLI verb
+  step. The exception is `Refresh + stage global package` (and the CLI verb
   `--refresh-and-stage-package`): when its refresh step updated artifact
   targets, they are written back to the host profile config after the stage
   (and the awaited import, if any) succeeded, so the tracked config describes
@@ -638,8 +654,9 @@ When only installer code changed, update just the committed executable:
   -PackageRoot "<installer-package-root>"
 ```
 
-This runner-only update does not rebuild or commit module definitions, artifact
-zips, SQL payloads, manifests, helper tools, or package libraries. It is the
+This runner-only update refreshes the root executable and, when present, the
+Bootstrapper copy and zip below `tools/`. It does not rebuild or commit module
+definitions, artifact zips, SQL payloads, manifests, or package libraries. It is the
 preferred private-installer-repository path when the installer binary changed
 but the package contents should remain generated on each developer machine.
 
@@ -764,7 +781,7 @@ When using a profile below `hosts`, pass the profile JSON and the package root
 explicitly for console automation:
 
 ```cmd
-OpenModulePlatform.Bootstrapper.exe --config ..\..\hosts\developer-laptop\bootstrap.json --payload-root .
+OpenModulePlatform.Bootstrapper.exe --config ..\hosts\developer-laptop\bootstrap.json --payload-root .
 ```
 
 Use `--yes` only for controlled automated runs:
@@ -791,11 +808,11 @@ The verbs below are listed as the usage text in
 | --- | --- |
 | `--maintain-platform-core` | Explicit existing-database maintenance: imports exactly the canonical `omp_core` definition through the guarded InstallationEngine importer and compiled platform migration. Requires `--config`, `--payload-root`, and `--expected-core-version`. `--plan-only` performs offline preflight; otherwise confirmation or `--yes` is required. No artifact stage, service installation, runtime-settings write, credential-store write, database creation, or runtime access grant. |
 | `--refresh-installer-package` | Pulls the configured source repositories, rebuilds the whole installer package from source (`scripts/deployment/package-hostagent-first.ps1`, including the installer binaries) and swaps the installed package root for the rebuilt one. This is a different, much slower operation than the data-folder refresh below. Optional: `--parent-process-id`, `--restart-gui`, `--log-file`. |
-| `--refresh-and-stage-package` | Refreshes the installer's data folder (`data/global`, `data/hosts`) from every configured source repository, builds one global universal package and stages it in this host's HostAgent import folder so the next import picks it up. It does not rebuild the installer binaries. This is the normal loop for updating an existing installation. Optional: `--full-content-check`, `--skip-refresh`, and one of `--wait-for-import` or `--wait-for-import-seconds <n>`. |
+| `--refresh-and-stage-package` | Refreshes the installer's data folder (`data/global`, `data/hosts`) from every configured source repository, builds one global universal package and stages it in this host's HostAgent import folder so the next import picks it up. It does not rebuild the installer binaries. This is the normal loop for updating an existing installation. Optional: `--full-content-check`, `--release-signing` (runs the release identity gate and component signing during the refresh; cannot be combined with `--skip-refresh`), `--skip-refresh`, and one of `--wait-for-import` or `--wait-for-import-seconds <n>`. |
 | `--skip-refresh` | With `--refresh-and-stage-package`: stages what is already in the data folder without refreshing it first. Use it when the data folder was just refreshed by another step. |
 | `--wait-for-import` | With `--refresh-and-stage-package`: blocks until the host agent has finished importing the staged package, with the built-in limit of 180 seconds, instead of returning as soon as the files are in place. Without it a script can race ahead and check a state the import has not reached yet. |
 | `--wait-for-import-seconds <n>` | Alternative to `--wait-for-import` with an explicit limit in seconds. Reaching the limit is reported as a failure, not as a completed import: an import that has not finished must never read as one that has. |
-| `--check-developer-source-status` | Reports whether the installed package still matches the source repository, without changing anything. Read-only. Optional: `--json`. |
+| `--check-developer-source-status` | Compares the developer source manifests with this installer package and with the installed database (applied module definitions and artifact versions), without changing anything. Read-only. Exit codes: `0` = up to date, `2` = updates pending, `1` = the check could not be completed. Optional: `--json`. |
 
 ### How this differs from `--sync-package-objects`
 
@@ -816,17 +833,22 @@ migration, update the standalone Bootstrapper executor first, apply core with
 that executor, and only then stage artifacts. Installing a service manually
 before its module minimum is satisfied is not a substitute.
 
-For the HostScope transition, the required core identity is `omp_core` version
-`0.3.270`. The Bootstrapper/installer package containing this maintenance verb is
-repository version `0.3.1031` or later. The core definition and its SQL are
-unchanged by the maintenance verb. Portal and HostAgent artifacts still require
-core `0.3.270`; their executors do not have to be running before this maintenance.
+The expected core version must equal the `definitionVersion` in the package's
+`omp_core.module-definition.json`; the maintenance verb rejects any other value
+and any version below `0.3.270`. The Bootstrapper/installer package containing
+this maintenance verb is repository version `0.3.1031` or later. The core
+definition and its SQL are unchanged by the maintenance verb. The minimum core
+version of each `omp_core` artifact is its `minModuleDefinitionVersion` in
+`omp-components.json` (currently `0.3.302` for HostAgent, WorkerManager and
+WorkerProcessHost); their executors do not have to be running before this
+maintenance.
 
 Prerequisites: select the intended host's existing trusted bootstrap profile,
 check its explicit `sql.server` and `sql.database`, and use SQL credentials with
 the existing core import's DDL/DML/catalog permissions. The profile must retain
 its valid `sql.bootstrapPortalAdminPrincipal`: the standard guarded core import
-also validates/repairs embedded, idempotent baseline SQL. This is not a schema-only
+also validates/repairs embedded, idempotent baseline SQL. The principal is not
+added when `PortalAdmins` already has a real principal. This is not a schema-only
 SQL runner. The existing Bootstrapper EXE manifest requests Administrator
 elevation, including for `--plan-only`; use an elevated operator console. The
 maintenance action itself does not administer services or require a restart.
@@ -844,24 +866,31 @@ profile or change credentials to make a failed preflight pass.
 if ($LASTEXITCODE -ne 0) { throw 'Runner refresh failed; stop.' }
 $exe = Join-Path $pkg 'OpenModulePlatform.Bootstrapper.exe'
 
+# The Bootstrapper is a GUI-subsystem executable: `& $exe` neither waits for it
+# nor sets $LASTEXITCODE. Wait for the process and read its own exit code.
+function Invoke-Bootstrapper([string[]]$Arguments, [string]$Failure) {
+    $all = $Arguments + @('--config', ('"{0}"' -f $cfg), '--payload-root', ('"{0}"' -f $pkg.TrimEnd('\')))
+    $process = Start-Process -FilePath $exe -ArgumentList $all -NoNewWindow -PassThru
+    $null = $process.Handle
+    $process.WaitForExit()
+    if ($process.ExitCode -ne 0) { throw $Failure }
+}
+
 # Refresh the old object library without staging anything. Stop on any warning.
-& $exe --sync-package-objects --config $cfg --payload-root $pkg --full-content-check
-if ($LASTEXITCODE -ne 0) { throw 'Object refresh failed; stop.' }
+Invoke-Bootstrapper @('--sync-package-objects', '--full-content-check') 'Object refresh failed; stop.'
 $core = Join-Path $pkg 'data\global\module-definitions\omp_core.module-definition.json'
 $coreHash = (Get-FileHash -LiteralPath $core -Algorithm SHA256).Hash
+$coreVersion = (Get-Content -LiteralPath $core -Raw | ConvertFrom-Json).definitionVersion
 
-& $exe --maintain-platform-core --config $cfg --payload-root $pkg --expected-core-version 0.3.270 --plan-only
-if ($LASTEXITCODE -ne 0) { throw 'Offline preflight failed; stop.' }
+Invoke-Bootstrapper @('--maintain-platform-core', '--expected-core-version', $coreVersion, '--plan-only') 'Offline preflight failed; stop.'
 # Review target, canonical definition path, version and normalized JSON hash.
-& $exe --maintain-platform-core --config $cfg --payload-root $pkg --expected-core-version 0.3.270 --yes
-if ($LASTEXITCODE -ne 0) { throw 'Core maintenance failed; do not stage artifacts.' }
+Invoke-Bootstrapper @('--maintain-platform-core', '--expected-core-version', $coreVersion, '--yes') 'Core maintenance failed; do not stage artifacts.'
 if ((Get-FileHash -LiteralPath $core -Algorithm SHA256).Hash -ne $coreHash) {
     throw 'Core payload changed; repeat maintenance before staging.'
 }
 
 # Preserve the just-verified payload; do not refresh core again during stage.
-& $exe --refresh-and-stage-package --config $cfg --payload-root $pkg --skip-refresh --full-content-check --wait-for-import-seconds 180
-if ($LASTEXITCODE -ne 0) { throw 'Artifact stage/import did not complete successfully.' }
+Invoke-Bootstrapper @('--refresh-and-stage-package', '--skip-refresh', '--full-content-check', '--wait-for-import-seconds', '180') 'Artifact stage/import did not complete successfully.'
 ```
 
 Plan exit `0` means offline preflight only: it opens no SQL connection and cannot
@@ -955,6 +984,22 @@ When `uninstall-hostagent-first-clean.cmd` removes runtime folders, it never
 follows a junction or symbolic link: a link inside a runtime folder is removed as
 a link and its target is kept, and a configured runtime folder that is itself a
 link or a drive root is refused with a message that names it.
+
+Before it asks for confirmation, the clean helper lists the folders it will delete.
+The helper and the graphical `Clean uninstall` and `Full uninstall` actions keep
+folders on a network path, including a mapped network drive, because other nodes
+can use them; delete them by hand after the last node is removed. A shared folder
+that is configured by its local path on the file server counts as local and is
+deleted.
+
+Without `-ConfigPath`, `uninstall-hostagent-first.ps1` uses the host profile whose
+`profile.machineNames`, `hostAgent.hostName` or `hostAgent.hostKey` matches this
+computer, with or without a domain suffix. A `*.sample.json` profile counts only
+when no other profile matches. If several profiles match, or the package has host
+profiles but none matches, nothing is removed and the script asks for
+`-ConfigPath`. Also pass `-ConfigPath` when the computer was installed from an
+edited sample config in the package root. The script warns and returns exit code
+`1` when it found nothing to uninstall, and `2` when the operator cancelled.
 
 Those helpers do not remove SQL Server databases or database objects. Use the
 GUI full-uninstall action when database objects should be removed as part of the
@@ -1146,7 +1191,7 @@ selected data level, for example `artifacts/<package>.zip`. The bootstrapper
 looks below `data/hosts/<config-file-name-without-extension>` first, then
 `data/profiles/<config-file-name-without-extension>`, and then falls back to
 `data/global` (`EnumerateHostAndGlobalDataRoots` in
-`OpenModulePlatform.Bootstrapper/Program.cs`). Runtime configuration differences should normally
+`OpenModulePlatform.Installation/InstallationEngine.Services.cs`). Runtime configuration differences should normally
 be captured as config overlay objects in the central library; host-local
 artifact overrides should be reserved for bootstrap repair scenarios.
 
@@ -1197,9 +1242,21 @@ and the file path, never the parser exception text (which may contain secrets).
 Produce values in the
 `enc:aesgcm:v1:...` format before packaging the private installer profile. The
 portable key can be stored as `security.portableEncryptionKey` or supplied
-through `security.portableEncryptionKeyEnvironmentVariable`. This encryption is
+through `security.portableEncryptionKeyEnvironmentVariable`. When that variable is
+named, `scripts/protect-bootstrap-config-secrets.ps1` encrypts with the key from it
+and stops if it is not set. The script never generates a new key for a config that
+already has encrypted passwords. This encryption is
 package-portable by design so the installer can run on the target machine; keep
 the key with the same care as the installer package.
+
+A package refresh clears the passwords and `security.portableEncryptionKey` in the
+active package-local config and in `configs/*.json`, including `*Password` values
+under `hostAgent.appSettings` and passwords in connection strings. Configs outside
+the package are not changed. The next install on a host that already has a stored
+credential for the same account keeps using it. In other cases, put the password
+back first, or name a stored credential with the matching credential key, such as
+`passwordCredentialKey` for a per-app override. The installer window has a field
+only for the service account password.
 
 During installation the bootstrapper decrypts those values only in memory,
 writes them into `hostagent.credentials.json`, and protects that file with
@@ -1212,7 +1269,11 @@ computer and decrypted there. Because any process on the machine that can read
 the file could decrypt it under that scope, the bootstrapper also replaces the
 file's inherited ACL with one that grants access only to Administrators, SYSTEM,
 the installing identity and the HostAgent service account; the HostAgent applies
-the same ACL when it writes or copies the store itself.
+the same ACL when it writes or copies the store itself. The backup folder that an
+install makes of the previous HostAgent installation grants access only to
+Administrators, SYSTEM and the installing identity. Every HostAgent install also
+applies that restriction to earlier backups and shows a warning for a backup that
+cannot be restricted.
 
 Only HostAgent should need a manual service bootstrap. Once HostAgent is running,
 application versions should be changed through OMP artifacts and instance

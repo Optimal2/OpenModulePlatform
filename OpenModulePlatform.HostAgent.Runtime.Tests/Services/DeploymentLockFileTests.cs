@@ -572,9 +572,10 @@ public sealed class DeploymentLockFileTests : IDisposable
         var iterations = 0;
         try
         {
-            // Enough iterations that a ~28 % per-iteration hit rate makes a miss impossible in
-            // practice, but bounded so a fixed build finishes in well under a second.
-            while (iterations < 2000 && !stopping.IsCancellationRequested)
+            // At least 2000 iterations, then on until both states have been seen. On a loaded
+            // runner the churn thread may not get the processor during the first 2000, so a fixed
+            // count would fail a correct tree. The 20 s token still bounds a race that never occurs.
+            while ((iterations < 2000 || !sawLocked || !sawUnlocked) && !stopping.IsCancellationRequested)
             {
                 iterations++;
                 try

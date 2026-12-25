@@ -872,6 +872,7 @@ BEGIN
         LastClientIp nvarchar(64) NULL,
         LastVerifiedUtc datetime2(3) NULL,
         SortOrder int NOT NULL CONSTRAINT DF_omp_AppInstances_SortOrder DEFAULT(0),
+        SourceTemplateAppInstanceId int NULL,
         CreatedUtc datetime2(3) NOT NULL CONSTRAINT DF_omp_AppInstances_CreatedUtc DEFAULT SYSUTCDATETIME(),
         UpdatedUtc datetime2(3) NOT NULL CONSTRAINT DF_omp_AppInstances_UpdatedUtc DEFAULT SYSUTCDATETIME(),
         CONSTRAINT FK_omp_AppInstances_ModuleInstance FOREIGN KEY(ModuleInstanceId) REFERENCES omp.ModuleInstances(ModuleInstanceId),
@@ -887,6 +888,17 @@ IF COL_LENGTH(N'omp.AppInstances', N'TargetHostTemplateId') IS NULL
 BEGIN
     ALTER TABLE omp.AppInstances
         ADD TargetHostTemplateId int NULL;
+END
+GO
+
+-- The omp.InstanceTemplateAppInstances row that manages this row, written only by
+-- omp.MaterializeInstanceTemplate. There is no foreign key: the value has to
+-- outlive a deleted template row, because that is how the materializer finds the
+-- runtime row the template row left behind.
+IF COL_LENGTH(N'omp.AppInstances', N'SourceTemplateAppInstanceId') IS NULL
+BEGIN
+    ALTER TABLE omp.AppInstances
+        ADD SourceTemplateAppInstanceId int NULL;
 END
 GO
 
@@ -3452,6 +3464,142 @@ BEGIN
         VALUES(NEWID(), source.InstanceId, source.ModuleId, source.ModuleInstanceKey, source.DisplayName, source.Description, 1, source.SortOrder)
     OUTPUT $action INTO @ModuleActions(ActionName);
 
+    -- Template disable propagation. Both MERGE source queries contain only
+    -- ENABLED template rows, so disabling a template row used to make it vanish
+    -- from the source and leave the materialized runtime row enabled forever.
+    -- The statements below turn off materialized rows whose template row still
+    -- exists but is disabled, at any level of the chain (template, template
+    -- module instance, template app instance).
+    --
+    -- They run before the app MERGE because TR_AppInstances_ValidateActivePlacement
+    -- refuses a second active web app row in the same placement: a replaced row has
+    -- to be off before the row that replaces it is inserted.
+    --
+    -- Scope is the same natural-key chain the Portal uses to recognize
+    -- template-managed rows before it blocks direct edits of them: a concrete
+    -- row only joins when its instance uses the template and every key matches.
+    -- Hand-created rows have keys that do not exist in the template, so they
+    -- never join and are never touched. A WHEN NOT MATCHED BY SOURCE branch was
+    -- considered and rejected: the app source is filtered by the requesting
+    -- host and host-template assignment, so such a branch would turn off rows
+    -- that belong to other hosts on every host-scoped run.
+    --
+    -- Placement filters (host, host template, host assignment activity) are
+    -- deliberately NOT part of the disable condition: a disabled template row
+    -- means off everywhere, and any in-scope materialization run heals all
+    -- placements of it in one pass.
+    UPDATE mi
+    SET IsEnabled = 0,
+        UpdatedUtc = SYSUTCDATETIME()
+    FROM omp.ModuleInstances mi
+    INNER JOIN omp.Instances i ON i.InstanceId = mi.InstanceId
+    INNER JOIN omp.InstanceTemplates it ON it.InstanceTemplateId = i.InstanceTemplateId
+    INNER JOIN omp.InstanceTemplateModuleInstances tmi
+        ON tmi.InstanceTemplateId = it.InstanceTemplateId
+       AND tmi.ModuleId = mi.ModuleId
+       AND tmi.ModuleInstanceKey = mi.ModuleInstanceKey
+    WHERE mi.IsEnabled = 1
+      AND (it.IsEnabled = 0 OR tmi.IsEnabled = 0)
+      AND i.IsEnabled = 1
+      AND (@InstanceKey IS NULL OR i.InstanceKey = @InstanceKey)
+      AND
+      (
+          @HostKey IS NULL
+          OR EXISTS
+          (
+              SELECT 1
+              FROM omp.Hosts h
+              WHERE h.InstanceId = i.InstanceId
+                AND h.HostKey = @HostKey
+                AND h.IsEnabled = 1
+          )
+      );
+
+    SET @ModuleDisableChanges = @@ROWCOUNT;
+
+    UPDATE ai
+    SET IsEnabled = 0,
+        UpdatedUtc = SYSUTCDATETIME()
+    FROM omp.AppInstances ai
+    INNER JOIN omp.ModuleInstances mi ON mi.ModuleInstanceId = ai.ModuleInstanceId
+    INNER JOIN omp.Instances i ON i.InstanceId = mi.InstanceId
+    INNER JOIN omp.InstanceTemplates it ON it.InstanceTemplateId = i.InstanceTemplateId
+    INNER JOIN omp.InstanceTemplateModuleInstances tmi
+        ON tmi.InstanceTemplateId = it.InstanceTemplateId
+       AND tmi.ModuleId = mi.ModuleId
+       AND tmi.ModuleInstanceKey = mi.ModuleInstanceKey
+    INNER JOIN omp.InstanceTemplateAppInstances tai
+        ON tai.InstanceTemplateModuleInstanceId = tmi.InstanceTemplateModuleInstanceId
+       AND tai.AppInstanceKey = ai.AppInstanceKey
+    WHERE ai.IsEnabled = 1
+      AND (it.IsEnabled = 0 OR tmi.IsEnabled = 0 OR tai.IsEnabled = 0)
+      AND i.IsEnabled = 1
+      AND (@InstanceKey IS NULL OR i.InstanceKey = @InstanceKey)
+      AND
+      (
+          @HostKey IS NULL
+          OR EXISTS
+          (
+              SELECT 1
+              FROM omp.Hosts h
+              WHERE h.InstanceId = i.InstanceId
+                AND h.HostKey = @HostKey
+                AND h.IsEnabled = 1
+          )
+      );
+
+    SET @AppDisableChanges = @@ROWCOUNT;
+
+    -- A deleted template row, or one whose app or module instance key changed, no
+    -- longer matches its runtime row by key. The recorded template row id does, and
+    -- a runtime row the template no longer names is turned off. Two kinds of row are
+    -- left alone: hand-created rows, which have no recorded id, and rows recorded
+    -- under another template than the one the instance uses now.
+    UPDATE ai
+    SET IsEnabled = 0,
+        UpdatedUtc = SYSUTCDATETIME()
+    FROM omp.AppInstances ai
+    INNER JOIN omp.ModuleInstances mi ON mi.ModuleInstanceId = ai.ModuleInstanceId
+    INNER JOIN omp.Instances i ON i.InstanceId = mi.InstanceId
+    WHERE ai.IsEnabled = 1
+      AND ai.SourceTemplateAppInstanceId IS NOT NULL
+      AND i.InstanceTemplateId IS NOT NULL
+      AND NOT EXISTS
+      (
+          SELECT 1
+          FROM omp.InstanceTemplateModuleInstances tmi
+          INNER JOIN omp.InstanceTemplateAppInstances tai
+              ON tai.InstanceTemplateModuleInstanceId = tmi.InstanceTemplateModuleInstanceId
+          WHERE tmi.InstanceTemplateId = i.InstanceTemplateId
+            AND tmi.ModuleInstanceKey = mi.ModuleInstanceKey
+            AND tai.AppInstanceKey = ai.AppInstanceKey
+      )
+      AND NOT EXISTS
+      (
+          SELECT 1
+          FROM omp.InstanceTemplateAppInstances tai
+          INNER JOIN omp.InstanceTemplateModuleInstances tmi
+              ON tmi.InstanceTemplateModuleInstanceId = tai.InstanceTemplateModuleInstanceId
+          WHERE tai.InstanceTemplateAppInstanceId = ai.SourceTemplateAppInstanceId
+            AND tmi.InstanceTemplateId <> i.InstanceTemplateId
+      )
+      AND i.IsEnabled = 1
+      AND (@InstanceKey IS NULL OR i.InstanceKey = @InstanceKey)
+      AND
+      (
+          @HostKey IS NULL
+          OR EXISTS
+          (
+              SELECT 1
+              FROM omp.Hosts h
+              WHERE h.InstanceId = i.InstanceId
+                AND h.HostKey = @HostKey
+                AND h.IsEnabled = 1
+          )
+      );
+
+    SET @AppDisableChanges += @@ROWCOUNT;
+
     ;WITH ConcreteModules AS
     (
         SELECT
@@ -3631,71 +3779,32 @@ BEGIN
             source.SortOrder)
     OUTPUT $action INTO @AppActions(ActionName);
 
-    -- Template disable propagation. Both MERGE source queries above contain only
-    -- ENABLED template rows, so disabling a template row used to make it vanish
-    -- from the source and leave the materialized runtime row enabled forever.
-    -- The statements below turn off materialized rows whose template row still
-    -- exists but is disabled, at any level of the chain (template, template
-    -- module instance, template app instance).
-    --
-    -- Scope is the same natural-key chain the Portal uses to recognize
-    -- template-managed rows before it blocks direct edits of them: a concrete
-    -- row only joins when its instance uses the template and every key matches.
-    -- Hand-created rows have keys that do not exist in the template, so they
-    -- never join and are never touched. A WHEN NOT MATCHED BY SOURCE branch was
-    -- considered and rejected: the app source is filtered by the requesting
-    -- host and host-template assignment, so such a branch would turn off rows
-    -- that belong to other hosts on every host-scoped run.
-    --
-    -- Placement filters (host, host template, host assignment activity) are
-    -- deliberately NOT part of the disable condition: a disabled template row
-    -- means off everywhere, and any in-scope materialization run heals all
-    -- placements of it in one pass.
-    UPDATE mi
-    SET IsEnabled = 0,
-        UpdatedUtc = SYSUTCDATETIME()
-    FROM omp.ModuleInstances mi
-    INNER JOIN omp.Instances i ON i.InstanceId = mi.InstanceId
-    INNER JOIN omp.InstanceTemplates it ON it.InstanceTemplateId = i.InstanceTemplateId
-    INNER JOIN omp.InstanceTemplateModuleInstances tmi
-        ON tmi.InstanceTemplateId = it.InstanceTemplateId
-       AND tmi.ModuleId = mi.ModuleId
-       AND tmi.ModuleInstanceKey = mi.ModuleInstanceKey
-    WHERE mi.IsEnabled = 1
-      AND (it.IsEnabled = 0 OR tmi.IsEnabled = 0)
-      AND i.IsEnabled = 1
-      AND (@InstanceKey IS NULL OR i.InstanceKey = @InstanceKey)
-      AND
-      (
-          @HostKey IS NULL
-          OR EXISTS
-          (
-              SELECT 1
-              FROM omp.Hosts h
-              WHERE h.InstanceId = i.InstanceId
-                AND h.HostKey = @HostKey
-                AND h.IsEnabled = 1
-          )
-      );
-
-    SET @ModuleDisableChanges = @@ROWCOUNT;
-
+    -- Record which template row manages each runtime row, and clear the value when
+    -- none does. Clearing makes the disable for deleted and renamed keys above a
+    -- one-time step: afterwards the row is an ordinary hand-managed row, which an
+    -- operator may enable again. This is a statement of its own, not part of the
+    -- MERGE, so that recording the value alone neither counts as a change nor makes
+    -- the placement trigger re-check rows whose placement did not change.
     UPDATE ai
-    SET IsEnabled = 0,
-        UpdatedUtc = SYSUTCDATETIME()
+    SET SourceTemplateAppInstanceId = desired.InstanceTemplateAppInstanceId
     FROM omp.AppInstances ai
     INNER JOIN omp.ModuleInstances mi ON mi.ModuleInstanceId = ai.ModuleInstanceId
     INNER JOIN omp.Instances i ON i.InstanceId = mi.InstanceId
-    INNER JOIN omp.InstanceTemplates it ON it.InstanceTemplateId = i.InstanceTemplateId
-    INNER JOIN omp.InstanceTemplateModuleInstances tmi
-        ON tmi.InstanceTemplateId = it.InstanceTemplateId
-       AND tmi.ModuleId = mi.ModuleId
-       AND tmi.ModuleInstanceKey = mi.ModuleInstanceKey
-    INNER JOIN omp.InstanceTemplateAppInstances tai
-        ON tai.InstanceTemplateModuleInstanceId = tmi.InstanceTemplateModuleInstanceId
-       AND tai.AppInstanceKey = ai.AppInstanceKey
-    WHERE ai.IsEnabled = 1
-      AND (it.IsEnabled = 0 OR tmi.IsEnabled = 0 OR tai.IsEnabled = 0)
+    LEFT JOIN
+    (
+        SELECT
+            tmi.InstanceTemplateId,
+            tmi.ModuleInstanceKey,
+            tai.AppInstanceKey,
+            tai.InstanceTemplateAppInstanceId
+        FROM omp.InstanceTemplateModuleInstances tmi
+        INNER JOIN omp.InstanceTemplateAppInstances tai
+            ON tai.InstanceTemplateModuleInstanceId = tmi.InstanceTemplateModuleInstanceId
+    ) desired
+        ON desired.InstanceTemplateId = i.InstanceTemplateId
+       AND desired.ModuleInstanceKey = mi.ModuleInstanceKey
+       AND desired.AppInstanceKey = ai.AppInstanceKey
+    WHERE ISNULL(ai.SourceTemplateAppInstanceId, -1) <> ISNULL(desired.InstanceTemplateAppInstanceId, -1)
       AND i.IsEnabled = 1
       AND (@InstanceKey IS NULL OR i.InstanceKey = @InstanceKey)
       AND
@@ -3710,8 +3819,6 @@ BEGIN
                 AND h.IsEnabled = 1
           )
       );
-
-    SET @AppDisableChanges = @@ROWCOUNT;
 
     COMMIT TRANSACTION;
 

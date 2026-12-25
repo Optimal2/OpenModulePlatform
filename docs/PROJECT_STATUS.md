@@ -31,7 +31,8 @@ The repository is now aligned on `.NET 10`, a pinned .NET 10 SDK line in `global
 ## Areas that are still incomplete
 
 - deeper desired topology versus actual runtime reconciliation views
-- explicit origin linkage between installation topology rows and materialized objects
+- explicit origin linkage between installation topology rows and materialized module
+  instances (app instances already have it)
 - more complete operational use of the deployment history tables
 - a stronger core-level model for configuration concepts
 - multi-profile administration when one database must contain several OMP
@@ -52,7 +53,7 @@ The repository is now aligned on `.NET 10`, a pinned .NET 10 SDK line in `global
 
 ### Still under design
 
-- explicit origin tracking between installation topology and runtime rows
+- explicit origin tracking between installation topology and runtime module instances
 - multi-profile deployment and assignment flows
 - richer lifecycle and health semantics for the generic worker runtime
 

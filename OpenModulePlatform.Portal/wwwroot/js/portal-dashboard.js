@@ -12,6 +12,20 @@
         return url.charAt(0) === '/' && url.charAt(1) !== '/' && url.charAt(1) !== '\\';
     }
 
+    // Same rule as the top bar's favorite rows: a favorite may point at an app on another
+    // host, so absolute http and https addresses are valid here, but no other scheme is.
+    function isSafeFavoriteHref(url) {
+        if (typeof url !== 'string' || url.trim().length === 0) {
+            return false;
+        }
+        try {
+            const protocol = new URL(url, document.baseURI).protocol;
+            return protocol === 'http:' || protocol === 'https:';
+        } catch {
+            return false;
+        }
+    }
+
     const minWidth = 160;
     const minHeight = 96;
     const defaultGridSize = 32;
@@ -380,6 +394,7 @@
             nextTemporaryWidgetId: -1,
             savedSnapshot: null,
             savedSignature: '',
+            savePromise: null,
             editCanvasWidth: 0,
             editCanvasHeight: 0,
             draftWriteTimer: 0,
@@ -403,6 +418,14 @@
 
         editToggle.addEventListener('click', async () => {
             if (isEditing) {
+                if (state.savePromise) {
+                    // Whoever started the save reports its error.
+                    await state.savePromise.catch(() => {});
+                    if (!isEditing) {
+                        return;
+                    }
+                }
+
                 if (!updateDirtyState()) {
                     setEditing(false);
                     return;
@@ -413,7 +436,11 @@
                     try {
                         await saveDashboardChanges(root, canvas, token, state);
                         maxOrder = getMaxOrder(canvas);
-                        setEditing(false);
+                        // A change made during the save is still unsaved, so
+                        // editing goes on until it is saved or discarded.
+                        if (!updateDirtyState()) {
+                            setEditing(false);
+                        }
                     } catch (error) {
                         handleDashboardSaveError(root, error);
                     }
@@ -1295,10 +1322,9 @@
         const link = document.createElement('a');
         link.className = 'dashboard-entry-list__item';
         // The entry list is rebuilt from payloads that can arrive over the push channel, so the
-        // href gets the same treatment as the notification destination above and the top bar's
-        // rows (R8-P1-3). '#' keeps the row clickable-looking but inert rather than silently
-        // dropping the entry.
-        link.href = isSafeLocalDestination(href) ? href : '#';
+        // href gets the same treatment as the top bar's rows (R8-P1-3). '#' keeps the row
+        // clickable-looking but inert rather than silently dropping the entry.
+        link.href = isSafeFavoriteHref(href) ? href : '#';
 
         const logo = document.createElement('span');
         logo.className = 'dashboard-entry-list__logo';
@@ -4138,8 +4164,9 @@
             url.searchParams.set('widgetId', String(widgetId));
             url.searchParams.set('width', String(Math.round(element.getBoundingClientRect().width) || parseFloat(element.style.width) || 0));
             // A refresh wants what the module shows now, not the Portal's cached
-            // copy of the last page load.
-            url.searchParams.set('fresh', '1');
+            // copy of the last page load. The handler binds a bool, which takes
+            // "true" but not "1".
+            url.searchParams.set('fresh', 'true');
             const response = await fetch(url.toString(), {
                 credentials: 'same-origin',
                 signal: controller.signal,
@@ -5217,31 +5244,60 @@
         showDashboardStatus(root, message);
     }
 
+    // One save at a time: a new widget is posted without an ID until the first
+    // response arrives, so a parallel save would create it twice. A save asked
+    // for meanwhile waits, and then sends only what is still unsaved. If the
+    // first one failed, its own caller reports that and this one tries again.
     async function saveDashboardChanges(root, canvas, token, state) {
-        if (getDashboardSignature(canvas, state) !== (state?.savedSignature || '')) {
+        let waited = false;
+        while (state.savePromise) {
+            waited = true;
+            await state.savePromise.catch(() => {});
+        }
+
+        if (waited && getDashboardSignature(canvas, state) === state.savedSignature) {
+            return;
+        }
+
+        state.savePromise = performDashboardSave(root, canvas, token, state);
+        updateDashboardDirtyState(root, canvas, state);
+        try {
+            await state.savePromise;
+        } finally {
+            state.savePromise = null;
+            updateDashboardDirtyState(root, canvas, state);
+        }
+    }
+
+    async function performDashboardSave(root, canvas, token, state) {
+        if (getDashboardSignature(canvas, state) !== (state.savedSignature || '')) {
             writeDashboardDraft(root, canvas, state);
         }
 
-        await saveLayout(root, canvas, token, state);
-        state.pendingRemovedWidgetIds.clear();
-        state.addedWidgetIds.clear();
-        state.savedSnapshot = captureDashboardSnapshot(canvas, state);
-        state.savedSignature = getDashboardSignature(canvas, state);
-        clearDashboardDraft(root, state);
+        const saved = await saveLayout(root, canvas, token, state);
+        saved.removedWidgetIds.forEach((id) => state.pendingRemovedWidgetIds.delete(id));
+        saved.addedWidgetIds.forEach((id) => state.addedWidgetIds.delete(id));
+        state.savedSnapshot = saved.snapshot;
+        state.savedSignature = saved.signature;
+        if (getDashboardSignature(canvas, state) === state.savedSignature) {
+            clearDashboardDraft(root, state);
+        } else {
+            writeDashboardDraft(root, canvas, state);
+        }
         hideDashboardDraftPrompt(root);
-        updateDashboardDirtyState(root, canvas, state);
     }
 
     // Save and Reset follow the same question: does the canvas differ from
     // what was last saved? Without a difference neither has anything to do,
-    // so both sit disabled until the first change.
+    // so both sit disabled until the first change, and while a save is under way.
     function updateDashboardDirtyState(root, canvas, state, saveButton = root.querySelector('[data-dashboard-save]')) {
         const isDirty = getDashboardSignature(canvas, state) !== (state?.savedSignature || '');
+        const isDisabled = !isDirty || !!state?.savePromise;
         root.classList.toggle('has-dashboard-changes', isDirty);
         for (const button of [saveButton, root.querySelector('[data-dashboard-reset-changes]')]) {
             if (button) {
-                button.disabled = !isDirty;
-                button.setAttribute('aria-disabled', String(!isDirty));
+                button.disabled = isDisabled;
+                button.setAttribute('aria-disabled', String(isDisabled));
             }
         }
 
@@ -5264,16 +5320,18 @@
                 contentScale: normalizeContentScale(widget.dataset.widgetContentScale),
                 hideTitlebarWhenViewing: widget.dataset.widgetTitlebarHidden === 'true'
             }))
-            .sort((left, right) => {
-                const idCompare = left.userActiveWidgetId - right.userActiveWidgetId;
-                return idCompare !== 0 ? idCompare : left.widgetId - right.widgetId;
-            });
+            .sort(compareDashboardSignatureWidgets);
 
         return JSON.stringify({
             alignToGrid: !!state?.alignToGrid,
             expandedCanvas: !!state?.expandedCanvas,
             widgets
         });
+    }
+
+    function compareDashboardSignatureWidgets(left, right) {
+        const idCompare = left.userActiveWidgetId - right.userActiveWidgetId;
+        return idCompare !== 0 ? idCompare : left.widgetId - right.widgetId;
     }
 
     function requestDashboardDoneChoice(root) {
@@ -5339,19 +5397,68 @@
             }))
             .filter((widget) => widget.widgetId > 0);
 
+        // The canvas can change while the requests are under way, so what counts
+        // as saved is taken here, together with the payload.
+        const saved = {
+            signature: getDashboardSignature(canvas, state),
+            snapshot: captureDashboardSnapshot(canvas, state),
+            addedWidgetIds: Array.from(state.addedWidgetIds),
+            removedWidgetIds: Array.from(state.pendingRemovedWidgetIds)
+        };
+
         const result = await postForm(root.dataset.saveUrl, token, {
             widgetsJson: JSON.stringify(widgets)
         });
         applySavedWidgetIds(canvas, result);
+        applySavedWidgetIdsToSavedLayout(canvas, state, saved, result);
 
-        const removedIds = Array.from(state?.pendingRemovedWidgetIds || []);
-        for (const userActiveWidgetId of removedIds) {
+        for (const userActiveWidgetId of saved.removedWidgetIds) {
             if (userActiveWidgetId <= 0) {
                 continue;
             }
 
             await postForm(root.dataset.removeUrl, token, { userActiveWidgetId });
         }
+
+        return saved;
+    }
+
+    function applySavedWidgetIdsToSavedLayout(canvas, state, saved, result) {
+        const createdWidgetIds = new Map();
+        (Array.isArray(result?.addedWidgets) ? result.addedWidgets : []).forEach((item) => {
+            const temporaryId = parseInt(item.temporaryUserActiveWidgetId || '0', 10);
+            const userActiveWidgetId = parseInt(item.userActiveWidgetId || '0', 10);
+            if (temporaryId && userActiveWidgetId) {
+                createdWidgetIds.set(temporaryId, userActiveWidgetId);
+            }
+        });
+        if (createdWidgetIds.size === 0) {
+            return;
+        }
+
+        const layout = JSON.parse(saved.signature);
+        layout.widgets.forEach((widget) => {
+            widget.userActiveWidgetId = createdWidgetIds.get(widget.userActiveWidgetId) ?? widget.userActiveWidgetId;
+        });
+        layout.widgets.sort(compareDashboardSignatureWidgets);
+        saved.signature = JSON.stringify(layout);
+
+        saved.snapshot.widgets.forEach((widget) => {
+            const userActiveWidgetId = createdWidgetIds.get(parseInt(widget.dataset.userActiveWidgetId || '0', 10));
+            if (userActiveWidgetId) {
+                widget.dataset.userActiveWidgetId = String(userActiveWidgetId);
+            }
+        });
+
+        // A new widget removed during the request had no ID to remove then; the
+        // server has created it since, so the next save has to delete it.
+        const canvasIds = new Set(Array.from(canvas.querySelectorAll('[data-dashboard-widget]'))
+            .map((widget) => parseInt(widget.dataset.userActiveWidgetId || '0', 10)));
+        createdWidgetIds.forEach((userActiveWidgetId) => {
+            if (!canvasIds.has(userActiveWidgetId)) {
+                state.pendingRemovedWidgetIds.add(userActiveWidgetId);
+            }
+        });
     }
 
     async function resetDashboardChanges(root, canvas, token, state, snapshot, nextOrder, onChange = () => {}) {
@@ -5464,6 +5571,24 @@
         });
         element.querySelectorAll('[data-widget-content-scale-control]').forEach((control) => {
             delete control.dataset.dashboardWidgetSettingsBound;
+        });
+        element.querySelectorAll('[data-widget-entry-filter-control]').forEach((control) => {
+            delete control.dataset.dashboardWidgetSettingsBound;
+        });
+        element.querySelectorAll('[data-widget-preset-zoom-control]').forEach((control) => {
+            delete control.dataset.dashboardWidgetSettingsBound;
+        });
+        element.querySelectorAll('[data-blank-widget-style-control]').forEach((control) => {
+            delete control.dataset.dashboardWidgetSettingsBound;
+        });
+        element.querySelectorAll('[data-dashboard-entry-filter]').forEach((input) => {
+            delete input.dataset.dashboardEntryFilterBound;
+        });
+        element.querySelectorAll('[data-blank-widget]').forEach((blank) => {
+            delete blank.dataset.blankWidgetRuntimeBound;
+        });
+        element.querySelectorAll('[data-blank-widget-admin]').forEach((panel) => {
+            delete panel.dataset.blankWidgetAdminBound;
         });
         getDashboardMusicPlayers(element).forEach((player) => {
             delete player.dataset.dashboardMusicBound;

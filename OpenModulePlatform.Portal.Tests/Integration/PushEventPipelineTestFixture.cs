@@ -141,6 +141,39 @@ CREATE TABLE omp.push_event_outbox
 );",
             conn);
         await outboxCmd.ExecuteNonQueryAsync();
+
+        // The Portal status page is rendered for a rejected POST too, and it reads the
+        // signed-in user's Portal settings.
+        await using var portalSchemaCmd = new SqlCommand(
+            "IF SCHEMA_ID(N'omp_portal') IS NULL EXEC(N'CREATE SCHEMA omp_portal');",
+            conn);
+        await portalSchemaCmd.ExecuteNonQueryAsync();
+
+        await using var userSettingsCmd = new SqlCommand(
+            @"
+IF OBJECT_ID(N'omp_portal.user_setting_definitions', N'U') IS NULL
+CREATE TABLE omp_portal.user_setting_definitions
+(
+    user_setting_definition_id int IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    setting_category nvarchar(100) NOT NULL,
+    setting_name nvarchar(200) NOT NULL,
+    value_kind tinyint NOT NULL,
+    default_int_value int NULL,
+    default_string_value nvarchar(max) NULL,
+    default_bit_value bit NULL,
+    is_enabled bit NOT NULL DEFAULT(1)
+);
+IF OBJECT_ID(N'omp_portal.user_setting_bit_values', N'U') IS NULL
+CREATE TABLE omp_portal.user_setting_bit_values
+(
+    user_id int NOT NULL,
+    user_setting_definition_id int NOT NULL,
+    value_kind tinyint NOT NULL DEFAULT(3),
+    setting_value bit NOT NULL,
+    PRIMARY KEY(user_id, user_setting_definition_id)
+);",
+            conn);
+        await userSettingsCmd.ExecuteNonQueryAsync();
     }
 
     private async Task EnsureTestUserExistsAsync()

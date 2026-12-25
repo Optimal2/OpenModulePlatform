@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using OpenModulePlatform.Artifacts;
 using OpenModulePlatform.HostAgent.Runtime.Models;
 
 namespace OpenModulePlatform.HostAgent.Runtime.Services;
@@ -114,6 +115,22 @@ public sealed class HostAgentFileMirrorService
                 if (!Directory.Exists(sourcePath))
                 {
                     RecordFailure(key, sourcePath, targetPath, "The source path was not found.", ex: null);
+                    continue;
+                }
+
+                // Stale-entry deletion in a target that contains the source removes the source
+                // itself, and a target below the source is copied into itself on every cycle.
+                // Checked here and not at startup: an installation that already has such a
+                // mirror must lose that mirror only, not its whole HostAgent.
+                if (OmpPathContainment.IsSameOrChildPath(sourcePath, targetPath)
+                    || OmpPathContainment.IsSameOrChildPath(targetPath, sourcePath))
+                {
+                    RecordFailure(
+                        key,
+                        sourcePath,
+                        targetPath,
+                        "The source and target paths must not contain each other. Correct HostAgent:FileMirrors.",
+                        ex: null);
                     continue;
                 }
 

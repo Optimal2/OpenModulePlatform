@@ -119,7 +119,9 @@ The rule uses Microsoft ScriptDom syntax trees and decoded identifiers. It
 covers INSERT (including positional/default INSERT), UPDATE, DELETE and MERGE,
 alias targets anywhere in a FROM/JOIN, chained CTE targets, OUTPUT INTO, and
 SELECT INTO. BULK INSERT and the ALTER TABLE family are also checked, including
-both the source and destination of SWITCH. Statement-form ENABLE/DISABLE TRIGGER,
+both the source and destination of SWITCH. ALTER SCHEMA TRANSFER is checked for the
+transferred table. DROP TABLE and TRUNCATE TABLE are checked inside dynamic SQL;
+written directly, they are always blocked. Statement-form ENABLE/DISABLE TRIGGER,
 ALTER INDEX, DROP INDEX (including legacy syntax), UPDATE STATISTICS and CREATE
 STATISTICS also check the target table. DBCC DBREINDEX, CLEANTABLE, CHECKTABLE,
 CHECKCONSTRAINTS and SHOW_STATISTICS check their literal table argument using the
@@ -479,11 +481,13 @@ copies of the line-ending helpers byte-identical to the validator's shared core.
 The `compatibleArtifacts` array defines artifact slots, not already-installed
 artifact rows. An artifact zip import uses these rows to validate
 `appKey`/`packageType`/`targetName` and the optional minimum artifact version,
-and to resolve `relativePathTemplate`. Do not set `maxVersion` to the latest
-known build number as a release marker. Normal code-only artifact releases must
-be importable and selectable without publishing a new module definition.
-Use `maxVersion` only as a deliberate hard compatibility ceiling for a known
-artifact line that must not move forward under the current module contract.
+and to resolve `relativePathTemplate`. `maxVersion` is an enforced ceiling:
+Portal and HostAgent reject an artifact version above it. In this repository
+`scripts/omp/bump-version.ps1` raises `maxVersion` to the new component version
+on every component bump and bumps the definition's `definitionVersion` with it,
+so always ship the bumped module definition together with the artifact. Never
+leave `maxVersion` behind the component version. A `null` `maxVersion` means no
+ceiling.
 Applying only the module definition should not require the zip payload or create
 a fake artifact version.
 
@@ -491,8 +495,9 @@ When a particular artifact build really requires a newer module definition
 because SQL, OMP metadata, or another module contract changed, put that
 requirement in the artifact package manifest as
 `moduleDefinition.minVersion`. Portal and HostAgent then reject that artifact
-until the required module definition has been applied, while ordinary artifact
-releases remain independent.
+until the required module definition has been applied. Ordinary artifact releases
+leave that minimum unchanged, but still need a definition whose `maxVersion`
+covers the artifact version.
 
 Runtime binding rows are stricter than compatibility slots. `omp.AppInstances.ArtifactId`,
 `omp.WorkerInstances.ArtifactId`, and `omp.InstanceTemplateAppInstances.DesiredArtifactId`
@@ -761,6 +766,11 @@ the module. The stored document's `moduleKey` must equal its
 the derived schema for that module, and no other module may register or be
 named as that schema or differ from its key only in letter case. If any check
 fails, the event is refused and no step runs.
+
+A module without an `omp.Modules` row has been removed, unless another registered
+key differs from its key only in letter case. The applied definition of a removed
+module contributes no steps and does not stop the event. Rows the module left
+behind can still stop a delete through their foreign key.
 
 ### Runtime maintenance step grammar
 
@@ -1185,8 +1195,12 @@ The version gate works like this:
   the already-applied definition. It does not re-evaluate the module SQL
   scripts.
 - Changed definition content must have a new `definitionVersion`. Re-importing
-  an unchanged version can complete its missing SQL executions; it does not
-  replace the stored definition with different content under the same version.
+  an unchanged version can complete its missing SQL executions; by default it
+  does not replace the stored definition with different content under the same
+  version. Exceptions exist only in Portal: an administrator can select the
+  explicit replace option to correct a wrongly uploaded document, and quick
+  import replaces a same-version `omp_core` definition automatically. HostAgent
+  import never replaces it.
 
 Two repair passes run beyond that gate, for the imported definition version:
 
@@ -1210,20 +1224,45 @@ previous import. The safe operator mental model is:
 > re-import repairs missing objects and missing script executions, but changing
 > the definition content still requires a version bump.
 
+When Portal or the bootstrapper applies a definition again, existing app instance
+rows, in the installation and in the instance template, keep `DesiredState`,
+`IsEnabled`, `IsAllowed` and a placement that is already set. `RoutePath`,
+`PublicUrl`, `InstallPath`, `InstallationName` and the artifact are only filled in
+when the row has none; the artifact is also replaced when the row changes to another
+app. Names, descriptions and sort order follow the definition.
+
+Modules (`omp.Modules`), apps (`omp.Apps`) and module instances also keep
+`IsEnabled`; the definition sets it only on new rows. HostAgent import follows the
+same rule for modules and apps, the only ones of these rows that it writes from the
+definition.
+
+Two values differ between Portal and the bootstrapper:
+
+- **Placement (host and host role together):** Portal fills it in when an existing
+  app instance row has none. The bootstrapper sets it only on new rows.
+- **Artifact on a disabled app instance row:** Portal replaces an artifact that the
+  definition does not allow. The bootstrapper leaves it.
+
 When schema is behind:
 
 1. Verify the symptom in Portal (`/admin/moduledefinitions`) or with the
    module-specific validation script. Missing columns, unhealthy validation
    results, or runtime errors in module code can all indicate a stale schema.
-2. Re-run the module's idempotent setup/repair SQL. For the OMP core schema
-   this is `sql/1-setup-openmoduleplatform.sql`. Module-owned scripts are
-   listed in the module definition's `sqlScripts` array.
+2. Re-run the module's idempotent setup/repair SQL. For the OMP core schema,
+   re-import the `omp_core` module definition or run its repair in Portal
+   (`/admin/moduledefinitions`). Do not run `sql/1-setup-openmoduleplatform.sql`
+   directly against an old database: missing columns on the platform-owned
+   configuration tables and duplicate enabled overlays are handled only by the
+   compiled platform migration, which Portal, HostAgent and Bootstrapper run
+   before the script. Portal repair runs only the scripts it reports as needing
+   execution. Module-owned scripts are listed in the module definition's
+   `sqlScripts` array.
 3. After the SQL succeeds, refresh or re-apply the module definition so the
    applied version matches the intended contract and the integrity matrix
    shows green.
 
-Because the setup script is idempotent, running it again is safe and is the
-expected recovery path.
+Because the setup scripts are idempotent, repeating the repair through Portal or
+a re-import is safe and is the expected recovery path.
 
 ## Portal Administration
 
@@ -1241,9 +1280,10 @@ step is to upload or select the matching artifact versions.
 
 Dashboard widget rows whose payload the Portal no longer recognizes (for example
 a widget that moved to its own module repository) are kept intentionally: they
-render as an empty widget and are logged at Debug level, once per row per
-process. The Portal does not auto-clean them; an operator can remove them
-manually under Admin → DashboardWidgets.
+render as an empty widget and are logged as a warning, once per widget definition
+per process (again if the definition changes). The Portal does not auto-clean
+them; an operator can disable them under Admin → DashboardWidgets, which has no
+delete action.
 
 ## Compatibility Example
 

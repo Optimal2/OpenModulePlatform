@@ -90,6 +90,11 @@ public sealed class InstanceTemplateModuleEditModel : OmpPortalPageModel
         SetTitles(IsCreate ? "Add module instance" : "Edit module instance");
 
         ValidateInput();
+        if (ModelState.IsValid)
+        {
+            await ValidateKeyUnchangedAsync(ct);
+        }
+
         if (!ModelState.IsValid)
         {
             return Page();
@@ -174,6 +179,25 @@ public sealed class InstanceTemplateModuleEditModel : OmpPortalPageModel
             ModelState.AddModelError(
                 nameof(Input.ModuleInstanceKey),
                 T("Use a stable key with letters, digits, dash, underscore or dot."));
+        }
+    }
+
+    // Materialization matches runtime module instances by key. A new key creates a second
+    // module instance with its own apps and leaves the rows under the old key enabled.
+    private async Task ValidateKeyUnchangedAsync(CancellationToken ct)
+    {
+        if (IsCreate)
+        {
+            return;
+        }
+
+        var stored = await _repo.GetInstanceTemplateModuleAsync(Input.InstanceTemplateModuleInstanceId, ct);
+        if (stored is not null
+            && !string.Equals(stored.ModuleInstanceKey, Input.ModuleInstanceKey.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            ModelState.AddModelError(
+                nameof(Input.ModuleInstanceKey),
+                T("The key of an existing module instance cannot be changed. Disable this module instance and add a new one with the new key instead."));
         }
     }
 

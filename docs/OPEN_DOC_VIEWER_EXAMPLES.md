@@ -28,16 +28,15 @@ sample document through `?sessionurl=` pointing at the host-owned
 For the default OMP examples, the host page CSP must allow:
 
 - the viewer origin in `frame-src` or `child-src`
-- any inline example script blocks through a nonce or hash in `script-src`
+- the inline example script blocks in `script-src`, for as long as the pages
+  contain them
 
 That means:
 
 - same-origin viewer deployments can usually use `frame-src 'self'`
 - cross-origin viewer deployments must add the exact viewer origin
-- do not rely on `unsafe-inline` just to make the examples work; prefer a nonce
-  or hash for the inline blocks
-- for the current Razor Pages examples, a per-response nonce is usually the
-  practical choice because the bootstrap block renders request-specific JSON
+- the shared baseline policy allows the inline blocks through `'unsafe-inline'`;
+  move the blocks to static JavaScript before an app enforces a policy without it
 
 ## Example-specific notes
 
@@ -49,16 +48,19 @@ These files contain inline `<script>` blocks today:
 - `examples/ServiceAppModule/WebApp/Pages/OpenDocViewerDemo.cshtml`
 - `examples/WorkerAppModule/WebApp/Pages/OpenDocViewerDemo.cshtml`
 
-If a host enables CSP on those pages, `script-src` must include a matching
-nonce or hash for the inline bootstrap script.
-
-In practice, that bootstrap block changes per request because it contains the
-rendered bundle JSON. A fixed static hash is therefore usually not workable;
-use a nonce unless you deliberately compute a hash for the exact rendered
-response body.
+The platform emits a CSP for these apps by default: report-only, with
+`script-src 'self' 'unsafe-inline'` in the shared baseline, so the inline blocks
+work unchanged. See [CONTENT_SECURITY_POLICY.md](CONTENT_SECURITY_POLICY.md).
+Before an app enforces a policy without `'unsafe-inline'`, move the inline blocks
+to static JavaScript with `application/json` data blocks as described there. The
+configured policy is a static string and the pages render no nonce attribute, so
+a per-response nonce requires custom code in the host's own pipeline and pages.
+A fixed hash is usually not workable for the bootstrap block, because it contains
+the rendered bundle JSON and changes per request.
 
 The `WebAppModule` example also includes a second inline script for the local
-file picker flow. That second block needs the same nonce or hash treatment.
+file picker flow. It contains no server-rendered data and can move to a static
+file as it is.
 
 ### Blazor example
 
@@ -80,8 +82,8 @@ That path has two practical requirements:
 
 - the viewer must remain same-origin with the host page, otherwise
   `window.parent` and `window.opener` bootstrap access is unavailable
-- the host page CSP still needs the inline script block to be allowed by nonce
-  or hash
+- the host page CSP must still allow the script block: through `'unsafe-inline'`
+  while it is inline, or through `'self'` once it is a static file
 
 Allowing a cross-origin viewer in `frame-src` is not enough for that legacy
 bridge flow.
@@ -99,7 +101,8 @@ iframe is loaded.
 
 ## Example policies
 
-Example same-origin Razor Pages host policy shape:
+Example same-origin Razor Pages host policy shape while the pages contain inline
+blocks (drop `'unsafe-inline'` from `script-src` once they are static files):
 
 ```text
 Content-Security-Policy:
@@ -107,7 +110,7 @@ Content-Security-Policy:
   base-uri 'self';
   object-src 'none';
   frame-src 'self';
-  script-src 'self' 'nonce-{per-response-value}';
+  script-src 'self' 'unsafe-inline';
   style-src 'self' 'unsafe-inline';
   img-src 'self' data:;
 ```

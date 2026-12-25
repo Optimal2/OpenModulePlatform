@@ -220,9 +220,13 @@ identifies which deployable component the version belongs to. `component
 version` identifies the specific build output for that component.
 
 Repositories should avoid `registrationMode = bootstrap` for runtime code. The
-only remaining bootstrap exception is the HostAgent binary used by the installer
-for the first service installation or repair before HostAgent can manage its own
-upgrades. Other compiled runtime components, including WorkerManager and
+only components that declare it are Auth, which the installer treats as
+bootstrap-required although HostAgent can deploy it as a web app, and the
+independent HostAgent Sentinel, which is installed with
+`Install-HostAgentSentinel.ps1` (see
+[OMP_COMPONENT_MANIFEST.md](OMP_COMPONENT_MANIFEST.md)). The installer also
+places the HostAgent binary for the first service installation or repair before
+HostAgent can manage its own upgrades. Other compiled runtime components, including WorkerManager and
 WorkerProcessHost, must be represented as ordinary OMP apps with compatible
 artifacts.
 
@@ -236,10 +240,11 @@ When a new code-only artifact version is produced:
 4. Let HostAgent provision and deploy the selected artifact on each matching
    host.
 
-This path must not require a new module definition when the module's SQL and OMP
-metadata contract did not change. Module definitions define artifact slots and
-minimum compatible versions; they should not be bumped merely to move a
-`maxVersion` ceiling forward. If an artifact really does need a newer module
+This path does not raise `moduleDefinition.minVersion` when the module's SQL and
+OMP metadata contract did not change. Module definitions define artifact slots
+and the compatible version range. A non-null `maxVersion` is an enforced ceiling:
+`scripts/omp/bump-version.ps1` raises it and `definitionVersion` with every
+component bump, so ship the bumped definition with the artifact. If an artifact really does need a newer module
 definition, the artifact package should declare `moduleDefinition.minVersion`
 and the package import will wait until that definition has been applied.
 
@@ -267,7 +272,9 @@ runtime component should execute. Use stable values such as:
   service-app stop/copy/start handler.
 - `worker-host` for the WorkerProcessHost runtime executable consumed by
   WorkerManager.
-- `worker-plugin` for worker plugins consumed by WorkerManager.
+- `worker` for worker plugins consumed by WorkerManager. Do not use
+  `worker-plugin`: some tools accept the name, but such an artifact is not
+  compatible with a `Worker` app and WorkerManager refuses to start it.
 
 Archive or transport format should be modeled separately if OMP later supports
 zip, NuGet, HTTP, or cloud-backed artifact sources. Package type should not be
@@ -324,12 +331,15 @@ the concrete host. Use this only when the web app is intentionally identical on
 all web hosts, for example behind one load-balanced public URL.
 
 Host-specific services, worker processes, and non-load-balanced web apps should
-use concrete hosts. For active desired rows, OMP allows only one app definition
-per module instance and host placement. This means one service app can run once
-on `host-a` and once on `host-b`, but those are two concrete `AppInstanceId`
-values. OMP also prevents mixing a host-neutral row and host-specific rows for
-the same app definition in the same module instance, because a HostAgent would
-otherwise see two desired deployments for the same app on a concrete host. Their
+use concrete hosts. For active desired rows of web apps (`AppType` `Portal` or
+`WebApp`) whose app definition has `AllowMultipleActiveInstances = 0`, OMP allows
+only one row per app definition, module instance and host placement. It also
+prevents mixing a host-neutral row and host-specific rows for the same app
+definition in the same module instance, because a HostAgent would otherwise see
+two desired deployments for the same app on a concrete host. The database does
+not enforce these rules for service apps and workers, so check for duplicates
+before adding a row. One service app can run once on `host-a` and once on
+`host-b`, but those are two concrete `AppInstanceId` values. Its
 code must still handle multi-host execution according to the app's own runtime
 contract.
 
@@ -358,9 +368,10 @@ template can write the correct runtime identity for each concrete deployment.
 2. Teach package and installer scripts to consume `omp-components.json` so they
    can read component versions, app keys, package types, package paths, hashes,
    and stable seed identities from one source.
-3. Add schema constraints or validation to prevent duplicate active artifacts
-   for the same app/version/package/target combination when that can be done
-   without breaking existing installations.
+3. Done: the unique index `UX_omp_Artifacts_App_Version_Package_Target` prevents
+   duplicate artifacts for the same app/version/package/target combination. On a
+   database that already contains duplicates, applying the module definition
+   fails until they are cleaned up.
 4. Improve Portal artifact administration so selecting a new artifact for an
    app instance or desired installation app row is the standard upgrade path.
 5. Improve Portal and stored-procedure creation flows so new GUID identities are

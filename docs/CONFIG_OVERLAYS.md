@@ -283,34 +283,42 @@ an operator editing a deployed `appsettings.json` on disk is editing something
 that HostAgent will overwrite on the next deployment.
 
 **A new artifact version does not inherit configuration automatically - it is
-copied, and only under one narrow condition.** The Bootstrapper's
+copied from the slot's continuity source.** The installation engine's
 `CopyMissingArtifactConfigurationFilesFromPreviousVersionAsync`
-(`OpenModulePlatform.Bootstrapper/Program.cs:4525`, current `main` `16e72bbc`)
-behaves as follows:
+(`OpenModulePlatform.Installation/InstallationEngine.Artifacts.cs`) uses the same
+SQL as HostAgent and Portal
+(`ArtifactConfigurationFileImportSql.CopyConfigurationFilesFromContinuitySource`)
+and behaves as follows:
 
-1. It runs **only if the target artifact has zero configuration files**. If the
-   new version already carries even one file, nothing is copied and the rest of
-   the previous version's files are simply absent.
-2. The source is chosen from artifacts whose version compares **strictly lower**
-   than the target's; among those it takes the **highest** version, breaking ties
-   on the higher `ArtifactId`.
-3. The copy is `INSERT ... WHERE NOT EXISTS` on `RelativePath`, so it never
+1. It runs **only if the target artifact has zero configuration files**.
+2. The source is the artifact that the slot's pointers reference: app instances,
+   instance-template rows, or the last successful deployment. If the pointers
+   disagree, the most recently created pointed-to artifact with configuration
+   rows wins.
+3. If no pointer names a source, all other enabled versions in the slot are
+   searched per relative path. The newest row with an operator edit wins,
+   otherwise the newest row that exists.
+4. The copy is `INSERT ... WHERE NOT EXISTS` on `RelativePath`, so it never
    overwrites a file the target already has.
 
-The consequence worth internalising: **the source is the newest earlier version,
-which is not necessarily the version currently deployed.** If a host is running
-an older artifact than the newest one registered, the configuration carried into
-the next version comes from that newer registered artifact, not from what the
-host actually runs. Anything that must follow the environment rather than the
-build belongs in a config overlay keyed on `hostKey` - see the `artifactVersion`
-warning above.
+Rows that the new artifact lacks are also copied when an application pointer
+moves to it, from the artifact the pointer referenced before
+(`CarryConfigurationRowsOnPointerMove`). This happens when an import is applied
+automatically to matching applications, when the Portal template upgrade action
+is used, and when a newer artifact is saved in the template app editor.
+
+Artifact configuration is shared by every host that runs the artifact. Anything
+that must follow the environment rather than the build belongs in a config
+overlay keyed on `hostKey` - see the `artifactVersion` warning above.
 
 ## Live OMP connection scope
 
 HostAgent's `ForceLiveOmpConnectionString` protects `ConnectionStrings:OmpDb`
 only in the configuration row whose `relativePath` is `appsettings.json`
 (case-insensitive). After overlays have been applied, a web app gets the live
-connection in that file; a service app's existing `OmpDb` entry is replaced.
+connection in that file; a service app's existing `OmpDb` entry is replaced. The
+flat root key `"ConnectionStrings:OmpDb"` is treated the same way, in any letter
+case, and only one entry is kept.
 An explicit `null` or empty string is a foreign value in either case and is
 replaced with a warning once per artifact ID and version. Neither value means
 "inherit": omit the key to avoid declaring a connection, or use the

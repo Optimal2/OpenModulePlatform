@@ -45,6 +45,9 @@ ORDER BY InstanceId;
 IF @InstanceId IS NULL
     THROW 50000, 'Default OMP instance not found. Run the core SQL setup/init scripts first.', 1;
 
+-- The registration rows below are seeded in full on INSERT only. A rerun refreshes
+-- names and sort order, but keeps the enabled flags, state and host placement an
+-- operator has chosen, and fills the route and installation name only when missing.
 IF EXISTS (SELECT 1 FROM omp.Modules WHERE ModuleKey = N'omp_auth')
 BEGIN
     UPDATE omp.Modules
@@ -52,7 +55,6 @@ BEGIN
         ModuleType = N'WebAppModule',
         SchemaName = N'omp_auth',
         Description = N'Shared OpenModulePlatform authentication web application',
-        IsEnabled = 1,
         SortOrder = 90,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleKey = N'omp_auth';
@@ -71,7 +73,6 @@ BEGIN
     SET DisplayName = N'OMP Auth',
         AppType = N'WebApp',
         Description = N'Authentication web application for OMP cookie sign-in',
-        IsEnabled = 1,
         SortOrder = 90,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleId = @AuthModuleId AND AppKey = N'omp_auth';
@@ -123,7 +124,6 @@ BEGIN
         ModuleInstanceKey = N'omp_auth',
         DisplayName = N'OMP Auth',
         Description = N'Authentication app instance for the default OMP instance',
-        IsEnabled = 1,
         SortOrder = 90,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleInstanceId = @AuthModuleInstanceId;
@@ -189,16 +189,12 @@ ELSE
 BEGIN
     UPDATE omp.AppInstances
     SET ModuleInstanceId = @AuthModuleInstanceId,
-        HostId = NULL,
         AppId = @AuthAppId,
         AppInstanceKey = N'omp_auth',
         DisplayName = N'OMP Auth',
         Description = N'Shared authentication web application for the default OMP instance',
-        RoutePath = N'auth',
-        InstallationName = N'auth',
-        IsEnabled = 1,
-        IsAllowed = 1,
-        DesiredState = 1,
+        RoutePath = COALESCE(NULLIF(RoutePath, N''), N'auth'),
+        InstallationName = COALESCE(NULLIF(InstallationName, N''), N'auth'),
         SortOrder = 90,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE AppInstanceId = @AuthAppInstanceId;
@@ -222,13 +218,11 @@ END
 ELSE
 BEGIN
     UPDATE omp.InstanceTemplateAppInstances
-    SET InstanceTemplateHostId = NULL,
-        AppId = @AuthAppId,
+    SET AppId = @AuthAppId,
         DisplayName = N'OMP Auth',
         Description = N'Shared authentication web application for the default template',
-        RoutePath = N'auth',
-        InstallationName = N'auth',
-        DesiredState = 1,
+        RoutePath = COALESCE(NULLIF(RoutePath, N''), N'auth'),
+        InstallationName = COALESCE(NULLIF(InstallationName, N''), N'auth'),
         SortOrder = 90,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE InstanceTemplateModuleInstanceId = @AuthTemplateModuleInstanceId

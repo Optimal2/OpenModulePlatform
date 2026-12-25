@@ -330,18 +330,23 @@ public sealed class ArtifactUploadModel : OmpPortalPageModel
             var artifactId = 0;
             try
             {
-                artifactId = await _repo.SaveArtifactAsync(artifactData, ct);
+                // Not cancellable: the store already holds the new payload, and the
+                // registered hash has to follow it.
+                artifactId = await _repo.SaveArtifactAsync(artifactData, CancellationToken.None);
             }
             catch
             {
+                // The outer finally block puts a replaced payload back.
                 TryDelete(finalPath);
-                if (movedExistingToBackup)
-                {
-                    RestoreExistingArtifactBackup(backupPath, finalPath);
-                    movedExistingToBackup = false;
-                }
-
                 throw;
+            }
+
+            // The registered hash now describes the new payload, so no later failure
+            // may put the previous payload back.
+            if (movedExistingToBackup)
+            {
+                movedExistingToBackup = false;
+                TryDelete(backupPath);
             }
 
             var packagedConfigurationFileCount = 0;
@@ -382,12 +387,6 @@ public sealed class ArtifactUploadModel : OmpPortalPageModel
 
                     return RedirectToPage("/Admin/ArtifactEdit", new { id = artifactId });
                 }
-            }
-
-            if (movedExistingToBackup)
-            {
-                TryDelete(backupPath);
-                movedExistingToBackup = false;
             }
 
             ArtifactConfigurationFileCopyResult? copyResult = null;
@@ -468,9 +467,17 @@ public sealed class ArtifactUploadModel : OmpPortalPageModel
             TryDelete(tempZipPath);
             TryDelete(stagingPath);
 
-            if (movedExistingToBackup)
+            if (movedExistingToBackup && !TryRestoreExistingArtifactBackup(backupPath, finalPath))
             {
-                RestoreExistingArtifactBackup(backupPath, finalPath);
+                HttpContext.RequestServices.GetService<ILoggerFactory>()?
+                    .CreateLogger(GetType())
+                    .LogError(
+                        "The previous artifact files could not be restored after a failed replacement. ArtifactPath={ArtifactPath}, BackupPath={BackupPath}",
+                        finalPath,
+                        backupPath);
+                ModelState.AddModelError(
+                    string.Empty,
+                    PortalLocalizer["The previous artifact files could not be restored to the artifact store. A complete copy is kept in '{0}'.", backupPath]);
             }
         }
     }
@@ -560,6 +567,28 @@ public sealed class ArtifactUploadModel : OmpPortalPageModel
         {
             ModelState.AddModelError(nameof(Input.TargetName), T("Target name is required."));
         }
+
+        if (filenameMetadata is not null && Input.AppId > 0 && !FilenameMatchesInput(filenameMetadata))
+        {
+            ModelState.AddModelError(
+                nameof(Input.ZipFile),
+                T("The file name does not match the selected app, package type, target and version. Check the selection or choose another file."));
+        }
+    }
+
+    private bool FilenameMatchesInput(FilenameMetadata metadata)
+    {
+        var app = AppOptions.FirstOrDefault(option => option.AppId == Input.AppId);
+        return app is not null
+            && Matches(metadata.ModuleKey, app.ModuleKey)
+            && Matches(metadata.AppKey, app.AppKey)
+            && Matches(metadata.PackageType, Input.PackageType)
+            && Matches(metadata.TargetName, Input.TargetName)
+            && Matches(metadata.Version, Input.Version);
+
+        // Exported packages carry the sanitized form of each value in their file name.
+        static bool Matches(string filenamePart, string? value)
+            => filenamePart.Equals(OmpArtifactNaming.SanitizePathSegment(value), StringComparison.OrdinalIgnoreCase);
     }
 
     private string? ResolveArtifactStoreRoot()
@@ -850,9 +879,16 @@ public sealed class ArtifactUploadModel : OmpPortalPageModel
         string message,
         ArtifactConfigurationCarryForwardResult? carryForwardResult)
     {
-        if (carryForwardResult is null || string.IsNullOrWhiteSpace(carryForwardResult.SourceVersion))
+        if (carryForwardResult is null)
         {
             return message;
+        }
+
+        if (string.IsNullOrWhiteSpace(carryForwardResult.SourceVersion))
+        {
+            // Without a source version the outcomes describe the rows this artifact already had.
+            var importMessage = carryForwardResult.BuildImportMessage();
+            return string.IsNullOrWhiteSpace(importMessage) ? message : message + " " + importMessage;
         }
 
         var preserved = carryForwardResult.PathsWithOutcome(ArtifactConfigurationCarryForwardOutcome.Preserved);
@@ -863,6 +899,16 @@ public sealed class ArtifactUploadModel : OmpPortalPageModel
                 preserved.Count,
                 carryForwardResult.SourceVersion,
                 string.Join(", ", preserved));
+        }
+
+        var withoutBaseline = carryForwardResult.PathsWithOutcome(ArtifactConfigurationCarryForwardOutcome.PreservedWithoutBaseline);
+        if (withoutBaseline.Count > 0)
+        {
+            message += " " + string.Format(
+                T("Carried forward {0} configuration file(s) without a package baseline from version {1}: {2}. Compare them with the package files."),
+                withoutBaseline.Count,
+                carryForwardResult.SourceVersion,
+                string.Join(", ", withoutBaseline));
         }
 
         var conflicts = carryForwardResult.PathsWithOutcome(ArtifactConfigurationCarryForwardOutcome.Conflict);
@@ -949,30 +995,27 @@ public sealed class ArtifactUploadModel : OmpPortalPageModel
         }
     }
 
-    private static void RestoreExistingArtifactBackup(string backupPath, string finalPath)
+    /// <summary>
+    /// Puts the previous payload back. Returns false when that is not possible; the backup
+    /// then stays where it is.
+    /// </summary>
+    private static bool TryRestoreExistingArtifactBackup(string backupPath, string finalPath)
     {
         try
         {
-            if (!Directory.Exists(backupPath) && !System.IO.File.Exists(backupPath))
+            TryDelete(finalPath);
+            if (Directory.Exists(finalPath) || System.IO.File.Exists(finalPath))
             {
-                return;
+                // Files of the new payload are still in place and must not be mixed with the previous ones.
+                return false;
             }
 
-            TryDelete(finalPath);
-            Directory.CreateDirectory(Path.GetDirectoryName(finalPath)!);
-            // The existence check above already proved the backup is a directory or a file;
-            // MoveFileOrDirectory handles both.
             MoveFileOrDirectory(backupPath, finalPath);
+            return true;
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // The database row is only updated after the new folder has been
-            // moved into place. Backup restoration is best effort if a later
-            // filesystem failure leaves the original content in staging.
-        }
-        catch (UnauthorizedAccessException)
-        {
-            // Best effort restoration after a failed replacement.
+            return false;
         }
     }
 

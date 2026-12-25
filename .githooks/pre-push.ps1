@@ -92,7 +92,8 @@ if (-not (Test-Path $localCi)) {
 # skipped. The baseline leg mirrors local-ci's baseline resolution through
 # stdin: the remote sha is what origin/main pointed at before the push (what
 # local-ci resolved as upstream), and an all-zero remote sha (brand-new ref)
-# maps to local-ci's no-upstream fallback of HEAD^. Every case where the two
+# maps to local-ci's no-upstream baseline: the merge base with origin/main, or
+# HEAD^ when there is none. Every case where the two
 # resolutions could disagree - a run with an explicit -BaseCommit override
 # (local-ci.ps1 never stamps those), a push to a ref that is not the branch
 # upstream, any failing git command - deliberately fails OPEN to a miss and
@@ -116,6 +117,11 @@ try {
                 $baselineSha = $parts[3]
                 if ($baselineSha -match '^0+$') {
                     $baselineSha = (git -C $repoRoot rev-parse "$localSha^" 2>$null)
+                    $mainSha = (git -C $repoRoot for-each-ref '--format=%(objectname)' refs/remotes/origin/main | Out-String).Trim()
+                    if ($mainSha) {
+                        $branchPoint = (git -C $repoRoot merge-base $mainSha $localSha | Out-String).Trim()
+                        if ($branchPoint -and $branchPoint -ne $localSha) { $baselineSha = $branchPoint }
+                    }
                 }
                 $treeSha = (git -C $repoRoot rev-parse "$localSha^{tree}" 2>$null)
                 $gitCommonDir = (git -C $repoRoot rev-parse --git-common-dir 2>$null)

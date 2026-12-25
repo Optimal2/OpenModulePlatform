@@ -55,6 +55,10 @@ BEGIN
     WHERE PermissionId = @ContentViewPermissionId;
 END
 
+-- This script runs again for every new module definition version. Enablement,
+-- desired state and host binding belong to the operator once a row exists, so
+-- only the INSERT branches set them. Route path and installation name are filled
+-- only when they are missing; descriptive columns follow this seed.
 IF EXISTS (SELECT 1 FROM omp.Modules WHERE ModuleKey = N'content_webapp')
 BEGIN
     UPDATE omp.Modules
@@ -62,7 +66,6 @@ BEGIN
         ModuleType = N'WebAppModule',
         SchemaName = N'omp_content',
         Description = N'First-party OMP module for database-backed HTML, Markdown, and server report content pages',
-        IsEnabled = 1,
         SortOrder = 330,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleKey = N'content_webapp';
@@ -95,7 +98,6 @@ BEGIN
     SET DisplayName = N'Content',
         AppType = N'WebApp',
         Description = N'Web app definition for database-backed OMP content pages',
-        IsEnabled = 1,
         SortOrder = 330,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleId = @ContentModuleId AND AppKey = N'content_webapp_webapp';
@@ -168,7 +170,6 @@ BEGIN
         ModuleInstanceKey = N'content_webapp',
         DisplayName = N'Content Web App',
         Description = N'Database-backed content page module instance for the default OMP instance',
-        IsEnabled = 1,
         SortOrder = 330,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleInstanceId = @ContentModuleInstanceId;
@@ -248,16 +249,12 @@ ELSE
 BEGIN
     UPDATE omp.AppInstances
     SET ModuleInstanceId = @ContentModuleInstanceId,
-        HostId = NULL,
         AppId = @ContentAppId,
         AppInstanceKey = N'content_webapp_webapp',
         DisplayName = N'Content',
         Description = N'Primary web app instance for database-backed OMP content pages',
-        RoutePath = N'content',
-        InstallationName = N'content-webapp',
-        IsEnabled = 1,
-        IsAllowed = 1,
-        DesiredState = 1,
+        RoutePath = COALESCE(NULLIF(RoutePath, N''), N'content'),
+        InstallationName = COALESCE(NULLIF(InstallationName, N''), N'content-webapp'),
         SortOrder = 330,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE AppInstanceId = @ContentAppInstanceId;
@@ -297,13 +294,11 @@ END
 ELSE
 BEGIN
     UPDATE omp.InstanceTemplateAppInstances
-    SET InstanceTemplateHostId = NULL,
-        AppId = @ContentAppId,
+    SET AppId = @ContentAppId,
         DisplayName = N'Content',
         Description = N'Primary web app instance for database-backed OMP content pages',
-        RoutePath = N'content',
-        InstallationName = N'content-webapp',
-        DesiredState = 1,
+        RoutePath = COALESCE(NULLIF(RoutePath, N''), N'content'),
+        InstallationName = COALESCE(NULLIF(InstallationName, N''), N'content-webapp'),
         SortOrder = 330
     WHERE InstanceTemplateModuleInstanceId = @ContentTemplateModuleInstanceId
       AND AppInstanceKey = N'content_webapp_webapp';

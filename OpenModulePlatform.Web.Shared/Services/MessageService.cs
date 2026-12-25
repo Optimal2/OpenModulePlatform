@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using OpenModulePlatform.EventPublisher;
 using OpenModulePlatform.Web.Shared.Security;
 using Microsoft.AspNetCore.Http;
@@ -37,6 +38,8 @@ public sealed class MessageService
     {
         "application/pdf",
         "application/zip",
+        // Browsers on Windows take the type from the registry, which has this name for zip.
+        "application/x-zip-compressed",
         "text/plain"
     };
 
@@ -326,7 +329,7 @@ ORDER BY COALESCE(c.last_message_at, c.updated_at, c.created_at) DESC,
                 otherProfileImageStorageKey,
                 displayTitle,
                 BuildLastMessagePreview(senderDisplayName, content),
-                rdr.IsDBNull(3) ? null : rdr.GetDateTime(3),
+                rdr.IsDBNull(3) ? null : ReadUtc(rdr, 3),
                 Convert.ToInt32(rdr.GetInt64(10), CultureInfo.InvariantCulture)));
         }
 
@@ -442,7 +445,7 @@ ORDER BY cp.joined_at, cp.user_id;";
         while (await rdr.ReadAsync(ct))
         {
             var participantUserId = rdr.GetInt32(0);
-            rows.Add(new MessageParticipant(participantUserId, rdr.GetString(1), rdr.GetDateTime(2), participantUserId == createdByUserId));
+            rows.Add(new MessageParticipant(participantUserId, rdr.GetString(1), ReadUtc(rdr, 2), participantUserId == createdByUserId));
         }
 
         return rows;
@@ -960,7 +963,7 @@ END";
 
                     joined = rdr.GetBoolean(0);
                     displayName = rdr.GetString(1);
-                    joinedAt = rdr.GetDateTime(2);
+                    joinedAt = ReadUtc(rdr, 2);
                 }
 
                 if (!joined)
@@ -1360,11 +1363,11 @@ ORDER BY m.message_id DESC;";
                     rdr.IsDBNull(3) ? null : rdr.GetString(3),
                     rdr.IsDBNull(4) ? null : rdr.GetString(4),
                     rdr.GetString(5),
-                    rdr.GetDateTime(6),
+                    ReadUtc(rdr, 6),
                     rdr.GetInt32(1) == userId,
                     [],
-                    rdr.IsDBNull(7) ? null : rdr.GetDateTime(7),
-                    rdr.IsDBNull(8) ? null : rdr.GetDateTime(8)));
+                    rdr.IsDBNull(7) ? null : ReadUtc(rdr, 7),
+                    rdr.IsDBNull(8) ? null : ReadUtc(rdr, 8)));
             }
         }
 
@@ -1965,12 +1968,14 @@ WHERE a.attachment_id = @attachment_id
     // and stop re-running these OBJECT_ID checks on every message call (R5-E8, same
     // pattern as R4-E11). Only "true" is cached: a "false" from an early-boot or
     // not-yet-installed probe keeps retrying instead of disabling messages for the
-    // whole process lifetime.
-    private static bool _messagesTablesExist;
+    // whole process lifetime. The key names the database, because a positive answer says
+    // nothing about another database that the same process also connects to.
+    private static readonly ConcurrentDictionary<string, bool> DatabasesWithMessages = new(StringComparer.OrdinalIgnoreCase);
 
     private static async Task<bool> MessagesTablesExistAsync(SqlConnection conn, CancellationToken ct)
     {
-        if (_messagesTablesExist)
+        var databaseKey = $"{conn.DataSource}|{conn.Database}";
+        if (DatabasesWithMessages.ContainsKey(databaseKey))
         {
             return true;
         }
@@ -1988,7 +1993,7 @@ SELECT CAST(CASE
         var exists = Convert.ToBoolean(await cmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
         if (exists)
         {
-            _messagesTablesExist = true;
+            DatabasesWithMessages.TryAdd(databaseKey, true);
         }
 
         return exists;
@@ -2427,6 +2432,11 @@ ORDER BY a.message_id, a.attachment_id;";
     private static bool IsImageContentType(string? contentType)
         => !string.IsNullOrWhiteSpace(contentType)
            && contentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase);
+
+    // The columns hold UTC but datetime2 carries no kind, and ToUniversalTime() treats
+    // an unspecified value as server-local time.
+    private static DateTime ReadUtc(SqlDataReader rdr, int ordinal)
+        => DateTime.SpecifyKind(rdr.GetDateTime(ordinal), DateTimeKind.Utc);
 
     private static object ToDbValue(string? value)
         => string.IsNullOrWhiteSpace(value) ? DBNull.Value : value;

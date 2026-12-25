@@ -121,7 +121,18 @@ SELECT COUNT(1)
 FROM omp.HostAgentRuntimeStates AS rs
 JOIN omp.Hosts AS h ON h.HostId = rs.HostId
 WHERE h.HostKey = @hostKey
-  AND rs.ServiceName = @serviceName
+  AND (rs.ServiceName = @serviceName
+       OR EXISTS
+       (
+           -- The host can already want a newer version than the installed one.
+           SELECT 1
+           FROM omp.HostAgentDesiredStates AS desired
+           JOIN omp.Artifacts AS artifact ON artifact.ArtifactId = desired.ArtifactId
+           WHERE desired.HostId = rs.HostId
+             AND desired.IsEnabled = 1
+             AND artifact.IsEnabled = 1
+             AND artifact.Version = rs.Version
+       ))
   AND rs.IsActive = 1
   AND rs.LastSeenUtc >= @notBefore;";
 

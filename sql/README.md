@@ -16,7 +16,7 @@ Use these scripts for the neutral OMP core installation flow:
 
 2. `2-initialize-openmoduleplatform.sql`
    - Seeds the default OMP instance, host/template baseline, RBAC baseline, built-in baseline roles, and bootstrap administrator principal.
-   - Reseed-safe by default: repair/heal reruns against an operational install never re-enable rows an operator has retired, never rewrite operator-edited host fields, and never (re)create the packaged baseline artifact rows once other registered versions exist for the same artifact target. Set `@AllowBootstrapReseed = 1` in a manually edited copy only for a deliberate reseed; the override is announced with a loud `PRINT` in the execution log.
+   - Reseed-safe by default: repair/heal reruns against an operational install never re-enable rows an operator has retired and never rewrite operator-edited host fields. They also keep the placement, routes, paths, and desired state of the core app rows in the instance template, and the name, description, and template of the default instance. They do not add the bootstrap administrator when `PortalAdmins` already has a real principal. The script does not create artifact rows; the installer, HostAgent, and Portal register those. Set `@AllowBootstrapReseed = 1` in a manually edited copy only for a deliberate reseed; the override is announced with a loud `PRINT` in the execution log.
 
 The HostAgent-first package also includes the module repository's
 `sql/3-initialize-opendocviewer.sql`, read from `OpenDocViewerRoot`. It registers
@@ -62,9 +62,10 @@ mirrors the root flow above, numbered prefix included:
    - Registers module/app definitions and seeds optional local/default data for that module.
 
 Higher-numbered scripts are additive migrations applied in numeric order after
-`2-initialize-*`. The Portal module is the one that currently has them:
-`3-sync-omp-portal-entries.sql`, `4-ensure-topbar-hover-user-setting.sql`,
-`5-ensure-dashboard-widgets.sql`.
+`2-initialize-*`. The Portal module has
+`3-sync-omp-portal-entries.sql`, `4-ensure-topbar-hover-user-setting.sql`, and
+`5-ensure-dashboard-widgets.sql`; the content module has
+`3-add-server-report-support.sql`.
 
 First-party modules in the repository root and examples under `examples` follow
 the same pattern under each module's own SQL folder. The folder name is not
@@ -151,7 +152,8 @@ for the same setting. `ConfigId` is the deterministic final tie-breaker.
 Portal user preferences are intentionally row-based. The Portal schema uses:
 
 - `omp_portal.user_setting_definitions` for allowed setting keys and defaults
-- `omp_portal.user_setting_int_values` for high-volume numeric/boolean values
+- `omp_portal.user_setting_int_values` for high-volume numeric values
+- `omp_portal.user_setting_bit_values` for boolean (on/off) values
 - `omp_portal.user_setting_string_values` for string values
 
 Default values should normally live on the definition row. User value tables

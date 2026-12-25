@@ -5,13 +5,17 @@ using OpenModulePlatform.Web.Shared.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Filters;
 using Microsoft.AspNetCore.Mvc.RazorPages;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Options;
+using System.Globalization;
 
 namespace OpenModulePlatform.Web.Shared.Pages;
 
 [AllowAnonymous]
+[IgnoreAntiforgeryToken]
 public abstract class OmpStatusPageModelBase : PageModel
 {
     private const int MaxHttpErrorStatusCode = 599;
@@ -28,6 +32,25 @@ public abstract class OmpStatusPageModelBase : PageModel
     }
 
     public OmpErrorDisplayModel Error { get; private set; } = new();
+
+    /// <summary>
+    /// The status code middleware re-executes the pipeline with the failed request's own
+    /// method, so a failed POST reaches this page without a matching handler.
+    /// </summary>
+    public override void OnPageHandlerExecuting(PageHandlerExecutingContext context)
+    {
+        base.OnPageHandlerExecuting(context);
+        if (context.HandlerMethod is null)
+        {
+            // A missing or malformed value leaves zero, which OnGet shows as a server error.
+            _ = int.TryParse(
+                Convert.ToString(context.RouteData.Values["statusCode"], CultureInfo.InvariantCulture),
+                NumberStyles.Integer,
+                CultureInfo.InvariantCulture,
+                out var statusCode);
+            OnGet(statusCode);
+        }
+    }
 
     public virtual void OnGet(int statusCode)
     {

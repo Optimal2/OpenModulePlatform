@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Runtime.Loader;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -26,12 +27,16 @@ public sealed class WebAppDeploymentService
     private readonly ILogger<WebAppDeploymentService> _logger;
     private readonly Func<HostAgentSettings, WebAppDeploymentDescriptor, string?, CancellationToken, Task> _deploymentHealthCheck;
 
+    private static readonly TimeSpan CancelledAppOfflineCleanupDeadline = TimeSpan.FromSeconds(10);
+
     // Artifacts already warned about for a replaced literal ConnectionStrings:OmpDb. The
     // replacement runs every deployment cycle; warn again for each artifact version.
     private readonly ConcurrentDictionary<(int ArtifactId, string Version), byte> _replacedOmpConnectionStringArtifacts = new();
     // The artifact version each app instance last logged a host-owned key carry-over
     // for. One entry per app instance at most: a new version replaces it.
     private readonly ConcurrentDictionary<Guid, (int ArtifactId, string Version)> _carriedHostOwnedKeyArtifacts = new();
+    // The content each app instance has in place without a confirmed readiness answer.
+    private readonly ConcurrentDictionary<Guid, (int ArtifactId, string SourceLocalPath, string? ContentSha256, string TargetPath, string? RuntimeName)> _unconfirmedReadiness = new();
 
     public WebAppDeploymentService(
         IOptionsMonitor<HostAgentSettings> settings,
@@ -368,7 +373,8 @@ public sealed class WebAppDeploymentService
                 targetPath,
                 deployment,
                 desiredInventoryFiles,
-                payload);
+                payload,
+                configurationFiles);
             var overlayRemovalWarning = overlayRemovalPlan.Warning;
 
             var alreadyApplied = IsAlreadyApplied(settings, deployment, targetPath, iisAppName, runtimeName)
@@ -451,7 +457,24 @@ public sealed class WebAppDeploymentService
 
             await using var deploymentLockLease = deploymentLock.Lease!;
 
-            if (settings.EnsureIisSite)
+            // When only readiness was missing last cycle, probe the running app once more
+            // instead of taking it offline again, which would restart the slow start. The
+            // entry is spent here, so an app that stays unready is redeployed, and thereby
+            // restarted, on the cycle after.
+            var deployedContent = (deployment.ArtifactId, deployment.SourceLocalPath, deployment.ContentSha256, targetPath, runtimeName);
+            var confirmReadinessOnly = _unconfirmedReadiness.TryRemove(deployment.AppInstanceId, out var unconfirmedContent)
+                && unconfirmedContent == deployedContent
+                && deploymentCycle.IsCoordinated
+                && !alreadyApplied
+                && deployment.DeploymentState != HostDeploymentStatuses.Succeeded
+                && Directory.Exists(targetPath)
+                && !overlayRemovalPlan.HasRemovals
+                && !overlayRemovalPlan.HasRestores
+                && IisApplicationIsPresentOrNotManaged(settings, iisAppName)
+                && ArtifactConfigurationFileWriter.AreApplied(targetPath, configurationFiles, configurationVariables);
+
+            // Rewriting the app pool identity can recycle the pool, so it is skipped too.
+            if (settings.EnsureIisSite && !confirmReadinessOnly)
             {
                 await EnsureIisApplicationAsync(settings, deployment, targetPath, iisAppName, runtimeName, cancellationToken);
             }
@@ -485,6 +508,18 @@ public sealed class WebAppDeploymentService
                     deployment.ArtifactId,
                     removal.RemovedCount,
                     restoration.RestoredCount);
+            }
+            else if (confirmReadinessOnly)
+            {
+                await _deploymentHealthCheck(settings, deployment, runtimeName, cancellationToken);
+
+                overlayRemovalWarning = CombineWarnings(
+                    overlayRemovalWarning,
+                    AppliedOverlayFileReconciler.TryWriteInventory(
+                        overlayStateRoot,
+                        targetPath,
+                        deployment,
+                        AppliedOverlayFileReconciler.ResolveInventoryForWrite(targetPath, desiredInventoryFiles, overlayRemovalPlan)));
             }
             else
             {
@@ -559,7 +594,11 @@ public sealed class WebAppDeploymentService
                 }
 
                 if (deploymentCycle.IsCoordinated)
+                {
+                    _unconfirmedReadiness[deployment.AppInstanceId] = deployedContent;
                     await _deploymentHealthCheck(settings, deployment, runtimeName, cancellationToken);
+                    _unconfirmedReadiness.TryRemove(deployment.AppInstanceId, out _);
+                }
 
                 var inventoryWriteWarning = AppliedOverlayFileReconciler.TryWriteInventory(
                     overlayStateRoot,
@@ -636,13 +675,13 @@ public sealed class WebAppDeploymentService
         {
             if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
                 throw new InvalidOperationException("Deployment readiness URL must be absolute.");
-            await WebAppHealthMonitor.ProbeDeploymentAsync(uri,
+            await WebAppHealthMonitor.WaitForDeploymentReadinessAsync(uri,
                 settings.PortalHealthCheck.TimeoutSeconds, ct);
             return;
         }
         if (settings.PortalHealthCheck.Enabled && string.Equals(deployment.RoutePath, "/", StringComparison.Ordinal))
         {
-            await WebAppHealthMonitor.ProbeDeploymentAsync(WebAppHealthMonitor.BuildPortalHealthUrl(settings),
+            await WebAppHealthMonitor.WaitForDeploymentReadinessAsync(WebAppHealthMonitor.BuildPortalHealthUrl(settings),
                 settings.PortalHealthCheck.TimeoutSeconds, ct, hostHeader: settings.PortalHealthCheck.HostHeader);
             return;
         }
@@ -700,7 +739,17 @@ public sealed class WebAppDeploymentService
         {
             if (!string.IsNullOrWhiteSpace(appOfflinePath))
             {
-                ArtifactDirectoryMirror.DeleteFileIfExistsWithRetry(appOfflinePath, cancellationToken);
+                // Must also run when the deployment was cancelled: a file left here keeps the
+                // app on the maintenance page until a HostAgent completes a new deployment.
+                // A stopping service gets a short deadline, so that a held file cannot use up
+                // the time Windows gives it to stop.
+                using var cleanupDeadline = new CancellationTokenSource();
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    cleanupDeadline.CancelAfter(CancelledAppOfflineCleanupDeadline);
+                }
+
+                ArtifactDirectoryMirror.DeleteFileIfExistsWithRetry(appOfflinePath, cleanupDeadline.Token);
             }
         }
     }
@@ -1418,6 +1467,21 @@ public sealed class WebAppDeploymentService
     private static IEnumerable<string> ResolveWindowsAccountNameCandidates(string configuredAccountName)
     {
         var trimmed = configuredAccountName.Trim();
+
+        // A bare or '.\' name is a local account. icacls does not resolve '.\', so the
+        // machine name is tried first.
+        var localName = trimmed.StartsWith(@".\", StringComparison.Ordinal)
+            ? trimmed[2..]
+            : trimmed.Contains('\\', StringComparison.Ordinal) || trimmed.Contains('@', StringComparison.Ordinal)
+                ? string.Empty
+                : trimmed;
+        if (localName.Length > 0)
+        {
+            yield return Environment.MachineName + "\\" + localName;
+            yield return trimmed;
+            yield break;
+        }
+
         var normalized = TryNormalizeDomainAccountName(trimmed);
         if (!string.IsNullOrWhiteSpace(normalized))
         {
@@ -1526,7 +1590,18 @@ public sealed class WebAppDeploymentService
             return result;
         }
 
-        var credential = await _credentialStore.TryReadCredentialAsync(result.PasswordCredentialKey, cancellationToken);
+        HostAgentPlainTextCredential? credential;
+        try
+        {
+            credential = await _credentialStore.TryReadCredentialAsync(result.PasswordCredentialKey, cancellationToken);
+        }
+        catch (Exception ex) when (ex is CryptographicException or FormatException or ArgumentException or JsonException)
+        {
+            throw new InvalidOperationException(
+                $"IIS app pool credential '{result.PasswordCredentialKey}' could not be read or decrypted from the HostAgent credential store. Store it again on this host with an account and protection scope the HostAgent service can decrypt.",
+                ex);
+        }
+
         if (credential is null)
         {
             throw new InvalidOperationException(
@@ -1616,8 +1691,14 @@ public sealed class WebAppDeploymentService
         return $"*:{settings.IisBindingPort}:{hostHeader}";
     }
 
-    private static void EnsureIisBindingCertificate(HostAgentSettings settings)
+    internal static void EnsureIisBindingCertificate(
+        HostAgentSettings settings,
+        Func<string, IReadOnlyList<string>, HostAgentProcessResult>? runProcess = null,
+        Func<string, string, bool>? isCertificateInstalled = null)
     {
+        runProcess ??= static (fileName, arguments) => HostAgentProcessRunner.Run(fileName, arguments);
+        isCertificateInstalled ??= IsBindingCertificateInstalled;
+
         if (!string.Equals(settings.IisBindingProtocol.Trim(), "https", StringComparison.OrdinalIgnoreCase))
         {
             return;
@@ -1639,15 +1720,116 @@ public sealed class WebAppDeploymentService
         // HTTP.sys SSL binding is the authoritative backend binding and works
         // for layered TLS termination where the public certificate lives on a
         // load balancer and IIS uses a node/server certificate.
-        RunNetsh("http", "delete", "sslcert", bindingTarget);
-        RunNetsh(
-            "http",
-            "add",
-            "sslcert",
-            bindingTarget,
-            $"certhash={thumbprint}",
-            $"appid={IisSslBindingAppId}",
-            $"certstorename={storeName}");
+        //
+        // The binding is shared by every app on the port and netsh cannot replace it in
+        // place, so it is left alone unless it has to change and the new one can work.
+        if (!isCertificateInstalled(storeName, thumbprint))
+        {
+            throw new InvalidOperationException(
+                $"IIS binding certificate '{thumbprint}' was not found with a private key in LocalMachine/{storeName}. The current HTTPS binding was not changed.");
+        }
+
+        var shown = runProcess("netsh.exe", ["http", "show", "sslcert", bindingTarget]);
+        var current = shown.ExitCode == 0 ? ParseSslCertificateBinding(shown.StdOut) : null;
+        if (current is not null
+            && string.Equals(current.CertificateHash, thumbprint, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(current.StoreName, storeName, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        var deleted = runProcess("netsh.exe", ["http", "delete", "sslcert", bindingTarget]);
+        if (current is not null)
+        {
+            ThrowIfNetshFailed(deleted);
+        }
+
+        try
+        {
+            AddSslCertificateBinding(bindingTarget, new(thumbprint, IisSslBindingAppId, storeName), runProcess);
+        }
+        catch (Exception ex) when (current is not null && IsExpectedDeploymentFailure(ex))
+        {
+            try
+            {
+                AddSslCertificateBinding(bindingTarget, current, runProcess);
+            }
+            catch (Exception restoreFailure) when (IsExpectedDeploymentFailure(restoreFailure))
+            {
+                throw new InvalidOperationException(
+                    $"{ex.Message} The previous HTTPS binding (certificate hash {current.CertificateHash}) could not be restored: {restoreFailure.Message}",
+                    ex);
+            }
+
+            throw;
+        }
+    }
+
+    private sealed record SslCertificateBinding(string CertificateHash, string AppId, string StoreName);
+
+    private static void AddSslCertificateBinding(
+        string bindingTarget,
+        SslCertificateBinding binding,
+        Func<string, IReadOnlyList<string>, HostAgentProcessResult> runProcess)
+        => ThrowIfNetshFailed(runProcess(
+            "netsh.exe",
+            [
+                "http",
+                "add",
+                "sslcert",
+                bindingTarget,
+                $"certhash={binding.CertificateHash}",
+                $"appid={binding.AppId}",
+                $"certstorename={binding.StoreName}"
+            ]));
+
+    // netsh translates its labels, so the values are found by the application id's shape
+    // and their fixed order: certificate hash, application id, certificate store name.
+    private static SslCertificateBinding? ParseSslCertificateBinding(string output)
+    {
+        var values = output
+            .Split('\n')
+            .Select(static line => line.Split(" : ", 2))
+            .Where(static parts => parts.Length == 2)
+            .Select(static parts => parts[1].Trim())
+            .ToList();
+        var appIdIndex = values.FindIndex(static value => value.StartsWith('{') && Guid.TryParse(value, out _));
+        if (appIdIndex < 1 || values[appIdIndex - 1].Length == 0 || !values[appIdIndex - 1].All(Uri.IsHexDigit))
+        {
+            return null;
+        }
+
+        var storeName = appIdIndex + 1 < values.Count ? values[appIdIndex + 1] : string.Empty;
+        return new SslCertificateBinding(
+            values[appIdIndex - 1],
+            values[appIdIndex],
+            storeName.Length == 0 || storeName.StartsWith('(') ? "My" : storeName);
+    }
+
+    private static bool IsBindingCertificateInstalled(string storeName, string thumbprint)
+    {
+        using var store = OpenBindingCertificateStore(storeName);
+        return store.Certificates
+            .Find(X509FindType.FindByThumbprint, thumbprint, validOnly: false)
+            .OfType<X509Certificate2>()
+            .Any(static certificate => certificate.HasPrivateKey);
+    }
+
+    private static X509Store OpenBindingCertificateStore(string storeName)
+    {
+        var store = new X509Store(storeName, StoreLocation.LocalMachine);
+        try
+        {
+            store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly);
+            return store;
+        }
+        catch (CryptographicException ex)
+        {
+            store.Dispose();
+            throw new InvalidOperationException(
+                $"IIS binding certificate store LocalMachine/{storeName} could not be opened: {ex.Message}",
+                ex);
+        }
     }
 
     private static string ResolveCertificateThumbprint(HostAgentSettings settings)
@@ -1667,8 +1849,7 @@ public sealed class WebAppDeploymentService
             : settings.IisBindingCertificateStoreName.Trim();
         var expectedSerialNumber = NormalizeCertificateHex(settings.IisBindingCertificateSerialNumber);
 
-        using var store = new X509Store(storeName, StoreLocation.LocalMachine);
-        store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly);
+        using var store = OpenBindingCertificateStore(storeName);
         var certificate = store.Certificates.OfType<X509Certificate2>().FirstOrDefault(certificate =>
             string.Equals(
                 NormalizeCertificateHex(certificate.SerialNumber),
@@ -1697,22 +1878,15 @@ public sealed class WebAppDeploymentService
             .Select(static ch => char.ToUpperInvariant(ch))
             .ToArray());
 
-    private static void RunNetsh(params string[] arguments)
+    private static void ThrowIfNetshFailed(HostAgentProcessResult result)
     {
-        var result = RunProcess("netsh.exe", arguments);
-        if (result.ExitCode != 0 && !IsExpectedNetshSslDeleteFailure(arguments))
+        if (result.ExitCode != 0)
         {
             var message = string.IsNullOrWhiteSpace(result.StdErr) ? result.StdOut : result.StdErr;
             throw new InvalidOperationException(
                 $"netsh.exe failed with exit code {result.ExitCode}: {message.Trim()}");
         }
     }
-
-    private static bool IsExpectedNetshSslDeleteFailure(IReadOnlyList<string> arguments)
-        => arguments.Count >= 3
-            && string.Equals(arguments[0], "http", StringComparison.OrdinalIgnoreCase)
-            && string.Equals(arguments[1], "delete", StringComparison.OrdinalIgnoreCase)
-            && string.Equals(arguments[2], "sslcert", StringComparison.OrdinalIgnoreCase);
 
     private static string CreateAppOfflineFile(
         string targetPath,
@@ -2051,12 +2225,6 @@ public sealed class WebAppDeploymentService
         method.Invoke(serverManager, null);
     }
 
-    private static ProcessResult RunProcess(string fileName, IReadOnlyList<string> arguments)
-    {
-        var result = HostAgentProcessRunner.Run(fileName, arguments);
-        return new ProcessResult(result.ExitCode, result.StdOut, result.StdErr);
-    }
-
     /// <summary>
     /// Deployment faults this service records against the deployment row instead of
     /// letting them abort the whole HostAgent cycle. See <see cref="DeploymentFaults"/>
@@ -2071,6 +2239,4 @@ public sealed class WebAppDeploymentService
     /// </summary>
     private static bool IsExpectedRecoveryStartFailure(Exception exception)
         => DeploymentFaults.IsRecordable(exception);
-
-    private sealed record ProcessResult(int ExitCode, string StdOut, string StdErr);
 }

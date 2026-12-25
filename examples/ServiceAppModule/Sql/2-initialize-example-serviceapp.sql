@@ -83,7 +83,8 @@ BEGIN
         ModuleType = N'HostAppModule',
         SchemaName = N'omp_example_serviceapp',
         Description = N'Combined web app and service app example for OpenModulePlatform',
-        IsEnabled = 1,
+        -- IsEnabled is seeded on INSERT only, here and in the updates below; a
+        -- re-run must not turn on what an operator has turned off.
         SortOrder = 400,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleKey = N'example_serviceapp';
@@ -116,7 +117,6 @@ BEGIN
     SET DisplayName = N'Example ServiceApp',
         AppType = N'WebApp',
         Description = N'Web app definition for the example HostAppModule',
-        IsEnabled = 1,
         SortOrder = 400,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleId = @ServiceModuleId AND AppKey = N'example_serviceapp_webapp';
@@ -140,7 +140,6 @@ BEGIN
     SET DisplayName = N'Example Service Worker',
         AppType = N'ServiceApp',
         Description = N'Service app definition for the example HostAppModule',
-        IsEnabled = 1,
         SortOrder = 401,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleId = @ServiceModuleId AND AppKey = N'example_serviceapp_service';
@@ -224,7 +223,6 @@ BEGIN
         ModuleInstanceKey = N'example_serviceapp',
         DisplayName = N'Example ServiceApp',
         Description = N'Example module instance with both web and service apps',
-        IsEnabled = 1,
         SortOrder = 400,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleInstanceId = @ServiceModuleInstanceId;
@@ -315,11 +313,10 @@ BEGIN
         AppInstanceKey = N'example_serviceapp_webapp',
         DisplayName = N'Example ServiceApp',
         Description = N'Primary web app instance for the example HostAppModule',
-        RoutePath = N'ExampleServiceAppModule',
-        InstallationName = N'webapp',
-        IsEnabled = 1,
-        IsAllowed = 1,
-        DesiredState = 1,
+        RoutePath = COALESCE(NULLIF(RoutePath, N''), N'ExampleServiceAppModule'),
+        InstallationName = COALESCE(NULLIF(InstallationName, N''), N'webapp'),
+        -- IsEnabled/IsAllowed/DesiredState are seeded on INSERT only; a re-run
+        -- must not start an app instance an operator has stopped.
         SortOrder = 400,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE AppInstanceId = @ServiceWebAppInstanceId;
@@ -422,13 +419,11 @@ BEGIN
         Description = N'Primary service app instance for the example HostAppModule',
         InstallPath = N'ExampleServiceAppModule',
         InstallationName = N'OMP.Service.ExampleServiceAppModule',
-        ConfigId = @InitialServiceConfigId,
         -- ExpectedLogin/ExpectedClientHostName/ExpectedClientIp are seeded as
         -- descriptive placeholders on INSERT only; a re-run must not overwrite
         -- identity values an operator has configured on a live installation.
-        IsEnabled = 1,
-        IsAllowed = 1,
-        DesiredState = 1,
+        -- ConfigId/IsEnabled/IsAllowed/DesiredState are seeded on INSERT only for
+        -- the same reason. NULL is a valid ConfigId choice (default options).
         SortOrder = 401,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE AppInstanceId = @ServiceAppInstanceId;

@@ -4,6 +4,9 @@ param(
     [string]$ConfigPath = '',
     [string]$RepositoryRoot = '',
     [string]$OpenDocViewerRoot = '',
+    # Semicolon-separated repositories to package in addition to the roots in
+    # DeveloperSource.SourceRoot of the package configuration.
+    [string]$AdditionalSourceRoots = '',
     [string]$OutputRoot = '',
     [string]$Version = '',
     [string]$Configuration = '',
@@ -27,6 +30,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 # Guard in front of every "delete a root and create it again" below.
 . (Join-Path $PSScriptRoot '..\omp\Assert-SafeToClean.ps1')
 . (Join-Path $PSScriptRoot 'component-release-signing.ps1')
+. (Join-Path $PSScriptRoot '..\bootstrap-secret-fields.ps1')
 
 # This fresh-install route has no target database and cannot check registered
 # artifact versions. Use it on nodes that have never imported these versions.
@@ -252,6 +256,21 @@ function Get-ContentWebAppFileMirrors {
     return $mirrors
 }
 
+function ConvertTo-RedistributableBootstrapJson {
+    param([Parameter(Mandatory = $true)][object]$Config)
+
+    # Work on the parsed JSON: the shared field list walks object properties, and
+    # the configured hashtables stay unchanged.
+    $document = $Config | ConvertTo-Json -Depth 18 | ConvertFrom-Json
+    foreach ($field in @(Get-BootstrapPortableSecretFields -Config $document)) {
+        $field.Property.Value = ''
+    }
+    $document.sql.password = ''
+    $document.security.portableEncryptionKey = ''
+
+    return ($document | ConvertTo-Json -Depth 18)
+}
+
 function Invoke-NativeChecked {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
@@ -322,6 +341,25 @@ function Test-ModuleDefinitionSources {
     }
 }
 
+function Copy-ModuleDefinitionFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+
+    # All source repositories share one destination library, so a name that two
+    # of them use must not silently replace the file copied first.
+    if ((Test-Path -LiteralPath $Source -PathType Leaf) -and (Test-Path -LiteralPath $Destination -PathType Leaf)) {
+        $sourceText = [System.IO.File]::ReadAllText($Source)
+        $packagedText = [System.IO.File]::ReadAllText($Destination)
+        if (-not [string]::Equals($sourceText, $packagedText, [StringComparison]::Ordinal)) {
+            throw "Two source repositories supply different content for '$Destination'. The second file is '$Source'. Keep one of the source roots, or rename the file."
+        }
+    }
+
+    Copy-RequiredFile -Source $Source -Destination $Destination
+}
+
 function Copy-ModuleDefinitionsFromManifest {
     param(
         [Parameter(Mandatory = $true)][string]$ManifestPath,
@@ -346,7 +384,7 @@ function Copy-ModuleDefinitionsFromManifest {
 
         $sourcePath = Resolve-DeploymentPath -Path $relativePath -BasePath $RepositoryRoot
         $destinationName = [System.IO.Path]::GetFileName($sourcePath)
-        Copy-RequiredFile -Source $sourcePath -Destination (Join-Path $Destination $destinationName)
+        Copy-ModuleDefinitionFile -Source $sourcePath -Destination (Join-Path $Destination $destinationName)
 
         $definitionJson = Get-Content -LiteralPath $sourcePath -Raw -Encoding UTF8 | ConvertFrom-Json
         foreach ($script in @($definitionJson.sqlScripts)) {
@@ -368,7 +406,7 @@ function Copy-ModuleDefinitionsFromManifest {
 
             $resolvedSqlPath = Resolve-DeploymentPath -Path $normalizedScriptPath -BasePath $RepositoryRoot
             if (Test-Path -LiteralPath $resolvedSqlPath -PathType Leaf) {
-                Copy-RequiredFile -Source $resolvedSqlPath -Destination (Join-Path $Destination $normalizedScriptPath)
+                Copy-ModuleDefinitionFile -Source $resolvedSqlPath -Destination (Join-Path $Destination $normalizedScriptPath)
                 continue
             }
 
@@ -418,14 +456,25 @@ function Get-DeveloperSourceRoots {
         Add-UniqueResolvedPath -Paths $roots -Path $entry.Trim() -BasePath $ConfigDirectory
     }
 
-    $workspaceRoot = Split-Path -Parent (Resolve-DeploymentPath -Path $RepositoryRoot -BasePath $ConfigDirectory)
-    if (-not [string]::IsNullOrWhiteSpace($workspaceRoot) -and (Test-Path -LiteralPath $workspaceRoot -PathType Container)) {
-        foreach ($candidate in Get-ChildItem -LiteralPath $workspaceRoot -Directory) {
-            Add-UniqueResolvedPath -Paths $roots -Path $candidate.FullName -BasePath $ConfigDirectory
+    # Two checkouts of one repository would overwrite each other's module
+    # definitions and SQL. The first root wins, so RepositoryRoot and
+    # OpenDocViewerRoot take precedence over the configured list.
+    $rootsByRepositoryKey = @{}
+    $selectedRoots = [System.Collections.Generic.List[string]]::new()
+    foreach ($root in $roots) {
+        $manifest = Get-Content -LiteralPath (Join-Path $root 'omp-components.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $repositoryKey = Get-ManifestPropertyValue -Object $manifest -Name 'repositoryKey'
+        if (-not [string]::IsNullOrWhiteSpace($repositoryKey)) {
+            if ($rootsByRepositoryKey.ContainsKey($repositoryKey)) {
+                Write-Warning "Skipping source root '$root': repository '$repositoryKey' is already packaged from '$($rootsByRepositoryKey[$repositoryKey])'."
+                continue
+            }
+            $rootsByRepositoryKey[$repositoryKey] = $root
         }
+        $selectedRoots.Add($root)
     }
 
-    return @($roots)
+    return @($selectedRoots)
 }
 
 function Get-ArtifactArchiveRoots {
@@ -1038,7 +1087,7 @@ $OpenDocViewerRoot = Resolve-DeploymentPath -Path $OpenDocViewerRoot -BasePath $
 
 $developerSourceRootText = [string](Get-NestedConfigValue -Config $config -Section 'DeveloperSource' -Name 'SourceRoot' -DefaultValue $RepositoryRoot)
 $developerSourceRoots = Get-DeveloperSourceRoots `
-    -ConfiguredRootsText $developerSourceRootText `
+    -ConfiguredRootsText "$developerSourceRootText;$AdditionalSourceRoots" `
     -ConfigDirectory $configDirectory `
     -RepositoryRoot $RepositoryRoot `
     -OpenDocViewerRoot $OpenDocViewerRoot
@@ -1936,15 +1985,11 @@ New-Item -ItemType Directory -Force -Path $configsRoot | Out-Null
 
 # R5S-G5: bootstrap.local.sample.json is a redistributed template. If the
 # packaging .psd1 filled in SqlPassword/RunAsPassword/ServiceApp/IisAppPool
-# secrets they would otherwise be baked in as plaintext and shipped to every
-# recipient. Leave the secret fields blank - the target operator supplies them
-# at install time and they are DPAPI-protected on the target.
-$bootstrapConfig.sql.password = ''
-$bootstrapConfig.hostAgent.serviceAccountPassword = ''
-$bootstrapConfig.hostAgent.serviceAppPassword = ''
-$bootstrapConfig.hostAgent.iisAppPoolPassword = ''
-
-$bootstrapConfigJson = $bootstrapConfig | ConvertTo-Json -Depth 18
+# secrets, per-app override passwords or the portable encryption key, they would
+# otherwise be baked in as plaintext and shipped to every recipient. Leave the
+# secret fields blank - the target operator supplies them at install time and
+# they are DPAPI-protected on the target.
+$bootstrapConfigJson = ConvertTo-RedistributableBootstrapJson -Config $bootstrapConfig
 $rootBootstrapConfigPath = Join-Path $packageRoot 'bootstrap.local.sample.json'
 $profileBootstrapConfigPath = Join-Path $configsRoot 'bootstrap.local.sample.json'
 $bootstrapConfigJson | Set-Content -LiteralPath $profileBootstrapConfigPath -Encoding UTF8
@@ -1981,9 +2026,6 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $scriptRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
-if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
-    $ConfigPath = Join-Path $scriptRoot 'bootstrap.local.sample.json'
-}
 
 function Write-Step {
     param([string]$Message)
@@ -2132,6 +2174,164 @@ function Remove-ConfiguredDirectory {
     Remove-Item -LiteralPath $resolved -Recurse -Force
 }
 
+function Test-NetworkPath {
+    param([string]$Path)
+
+    if ($Path.StartsWith('\\', [StringComparison]::Ordinal)) {
+        return $true
+    }
+
+    $pathRoot = [System.IO.Path]::GetPathRoot($Path)
+    if ($pathRoot -notmatch '^[A-Za-z]:') {
+        return $false
+    }
+
+    return ([System.IO.DriveInfo]::new($pathRoot)).DriveType -eq [System.IO.DriveType]::Network
+}
+
+# ArtifactStore, the Data Protection key ring and the import folders are network
+# shares in a multi-node installation, so removing one node must not empty them.
+function Get-RuntimeDirectories {
+    param($Config)
+
+    $hostAgentConfig = Get-PropertyValue -Object $Config -Name 'hostAgent' -DefaultValue $null
+    $hostAgentSettings = Get-PropertyValue -Object (Get-PropertyValue -Object $hostAgentConfig -Name 'appSettings' -DefaultValue $null) -Name 'HostAgent' -DefaultValue $null
+    $artifactZipImport = Get-PropertyValue -Object $hostAgentSettings -Name 'ArtifactZipImport' -DefaultValue $null
+    $configuredPaths = @(
+        (Get-PropertyValue -Object $hostAgentConfig -Name 'portalPhysicalPath'),
+        (Get-PropertyValue -Object $hostAgentConfig -Name 'webAppsRoot'),
+        (Get-PropertyValue -Object $hostAgentConfig -Name 'localArtifactCacheRoot'),
+        (Get-PropertyValue -Object $Config -Name 'artifactStoreRoot'),
+        (Get-PropertyValue -Object $hostAgentConfig -Name 'servicesRoot'),
+        (Get-PropertyValue -Object $hostAgentSettings -Name 'WebAppDataProtectionKeyPath'),
+        (Get-PropertyValue -Object $artifactZipImport -Name 'ImportPath'),
+        (Get-PropertyValue -Object $artifactZipImport -Name 'ProcessedPath'),
+        (Get-PropertyValue -Object $artifactZipImport -Name 'FailedPath')
+    )
+
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($configuredPath in $configuredPaths) {
+        $resolved = Resolve-ConfiguredPath -Path ([string]$configuredPath)
+        if ([string]::IsNullOrWhiteSpace($resolved) -or -not $seen.Add($resolved)) {
+            continue
+        }
+
+        [pscustomobject]@{
+            Path = $resolved
+            IsShared = [bool](Test-NetworkPath -Path $resolved)
+        }
+    }
+}
+
+function Get-LocalComputerNames {
+    foreach ($name in @([Environment]::MachineName, [System.Net.Dns]::GetHostName())) {
+        $name
+        $name.Split('.')[0]
+    }
+}
+
+# The same places as the graphical installer searches: configs\*.json,
+# hosts\<profile>\bootstrap.json and configs\hosts\<profile>\bootstrap.json in
+# the package folder and up to three parents.
+function Get-HostProfilePaths {
+    param([string]$PackageRoot)
+
+    $directory = $PackageRoot
+    for ($level = 0; $level -le 3 -and -not [string]::IsNullOrWhiteSpace($directory); $level++) {
+        $configDirectories = @(Join-Path $directory 'configs')
+        foreach ($hostsRoot in @((Join-Path $directory 'hosts'), (Join-Path $directory 'configs\hosts'))) {
+            if (-not (Test-Path -LiteralPath $hostsRoot -PathType Container)) {
+                continue
+            }
+
+            foreach ($profileDirectory in @(Get-ChildItem -LiteralPath $hostsRoot -Directory)) {
+                $bootstrapPath = Join-Path $profileDirectory.FullName 'bootstrap.json'
+                if (Test-Path -LiteralPath $bootstrapPath -PathType Leaf) {
+                    $bootstrapPath
+                }
+                else {
+                    $configDirectories += $profileDirectory.FullName
+                }
+            }
+        }
+
+        foreach ($configDirectory in $configDirectories) {
+            if (Test-Path -LiteralPath $configDirectory -PathType Container) {
+                Get-ChildItem -LiteralPath $configDirectory -File |
+                    Where-Object { $_.Extension -eq '.json' } |
+                    ForEach-Object { $_.FullName }
+            }
+        }
+
+        $directory = Split-Path -Parent $directory
+    }
+}
+
+function Test-ProfileMatchesComputer {
+    param(
+        [string]$Path,
+        [string[]]$ComputerNames
+    )
+
+    try {
+        $profileConfig = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+    }
+    catch {
+        # The parser message can quote file content, which may hold secrets.
+        throw "Host profile '$Path' could not be read as JSON. Fix the file, or run uninstall-hostagent-first.ps1 with -ConfigPath."
+    }
+
+    $hostAgentConfig = Get-PropertyValue -Object $profileConfig -Name 'hostAgent' -DefaultValue $null
+    $profileSection = Get-PropertyValue -Object $profileConfig -Name 'profile' -DefaultValue $null
+    $profileNames = @(Get-PropertyValue -Object $profileSection -Name 'machineNames' -DefaultValue @())
+    $profileNames += Get-PropertyValue -Object $hostAgentConfig -Name 'hostName'
+    $profileNames += Get-PropertyValue -Object $hostAgentConfig -Name 'hostKey'
+    foreach ($profileName in $profileNames) {
+        $nameText = ([string]$profileName).Trim()
+        if ($nameText.Length -gt 0 -and ($ComputerNames -contains $nameText -or $ComputerNames -contains $nameText.Split('.')[0])) {
+            return $true
+        }
+    }
+
+    return $false
+}
+
+function Resolve-UninstallConfigPath {
+    param(
+        [string]$PackageRoot,
+        [string[]]$ComputerNames
+    )
+
+    $profilePaths = @(Get-HostProfilePaths -PackageRoot $PackageRoot)
+    $samplePaths = @($profilePaths | Where-Object { $_.EndsWith('.sample.json', [StringComparison]::OrdinalIgnoreCase) })
+    $realPaths = @($profilePaths | Where-Object { $samplePaths -notcontains $_ })
+
+    # A sample counts only when no real profile matches this computer.
+    $matchingPaths = @($realPaths | Where-Object { Test-ProfileMatchesComputer -Path $_ -ComputerNames $ComputerNames })
+    if ($matchingPaths.Count -eq 0) {
+        $matchingPaths = @($samplePaths | Where-Object { Test-ProfileMatchesComputer -Path $_ -ComputerNames $ComputerNames })
+    }
+
+    if ($matchingPaths.Count -eq 1) {
+        return $matchingPaths[0]
+    }
+
+    if ($matchingPaths.Count -gt 1) {
+        throw "More than one host profile matches this computer: $($matchingPaths -join ', '). Nothing was removed. Run uninstall-hostagent-first.ps1 with -ConfigPath set to the profile this computer was installed from."
+    }
+
+    if ($realPaths.Count -gt 0) {
+        throw "No host profile matches this computer ($(@($ComputerNames | Select-Object -Unique) -join ', ')). Nothing was removed. Run uninstall-hostagent-first.ps1 with -ConfigPath set to the profile this computer was installed from."
+    }
+
+    # Without host profiles the package is installed from its own sample config.
+    return Join-Path $PackageRoot 'bootstrap.local.sample.json'
+}
+
+if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
+    $ConfigPath = Resolve-UninstallConfigPath -PackageRoot $scriptRoot -ComputerNames @(Get-LocalComputerNames)
+}
+
 if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
     throw "Bootstrap config was not found: $ConfigPath"
 }
@@ -2149,6 +2349,18 @@ Write-Host "Config:              $ConfigPath"
 Write-Host "HostAgent service:   $serviceName"
 Write-Host "IIS site:            $iisSiteName"
 Write-Host "Remove runtime files: $RemoveRuntimeFiles"
+
+$runtimeDirectories = @(if ($RemoveRuntimeFiles) { Get-RuntimeDirectories -Config $config })
+if ($RemoveRuntimeFiles) {
+    Write-Host 'Folders to delete with all content (no other node may use them):'
+    foreach ($directory in @($runtimeDirectories | Where-Object { -not $_.IsShared })) {
+        Write-Host "  $($directory.Path)"
+    }
+    foreach ($directory in @($runtimeDirectories | Where-Object { $_.IsShared })) {
+        Write-Host "Shared folder, kept: $($directory.Path)"
+        Write-Host '  Other nodes can depend on it. Delete it by hand after the last node is removed.'
+    }
+}
 
 if (-not (Confirm-Action -Prompt 'Continue with uninstall')) {
     Write-Host 'Uninstall cancelled.'
@@ -2182,7 +2394,11 @@ if (-not [string]::IsNullOrWhiteSpace($resolvedServicesRoot)) {
     }
 }
 
+$foundAnything = $false
 foreach ($name in @($serviceNames)) {
+    if ($null -ne (Get-Service -Name $name -ErrorAction SilentlyContinue)) {
+        $foundAnything = $true
+    }
     Stop-AndDeleteService -Name $name
 }
 
@@ -2192,6 +2408,7 @@ if (Test-Path -LiteralPath $appcmd -PathType Leaf) {
     if (-not [string]::IsNullOrWhiteSpace($iisSiteName)) {
         & $appcmd list site /name:$iisSiteName | Out-Null
         if ($LASTEXITCODE -eq 0) {
+            $foundAnything = $true
             Write-Host "Deleting IIS site $iisSiteName"
             & $appcmd delete site /site.name:$iisSiteName | Out-Host
             if ($LASTEXITCODE -ne 0) {
@@ -2205,6 +2422,7 @@ if (Test-Path -LiteralPath $appcmd -PathType Leaf) {
                 $_.StartsWith($appPoolPrefix, [StringComparison]::OrdinalIgnoreCase)
             })
         foreach ($appPool in $appPools) {
+            $foundAnything = $true
             Write-Host "Deleting IIS app pool $appPool"
             & $appcmd delete apppool /apppool.name:$appPool | Out-Host
             if ($LASTEXITCODE -ne 0) {
@@ -2219,21 +2437,24 @@ else {
 
 if ($RemoveRuntimeFiles) {
     Write-Step 'Removing runtime folders'
-    Remove-ConfiguredDirectory -Path ([string](Get-PropertyValue -Object $hostAgent -Name 'portalPhysicalPath'))
-    Remove-ConfiguredDirectory -Path ([string](Get-PropertyValue -Object $hostAgent -Name 'webAppsRoot'))
-    Remove-ConfiguredDirectory -Path ([string](Get-PropertyValue -Object $hostAgent -Name 'localArtifactCacheRoot'))
-    Remove-ConfiguredDirectory -Path ([string](Get-PropertyValue -Object $config -Name 'artifactStoreRoot'))
-    Remove-ConfiguredDirectory -Path ([string](Get-PropertyValue -Object $hostAgent -Name 'servicesRoot'))
+    foreach ($directory in $runtimeDirectories) {
+        if ($directory.IsShared) {
+            Write-Host "Keeping shared folder $($directory.Path)"
+            continue
+        }
 
-    $hostAgentSettings = Get-PropertyValue -Object (Get-PropertyValue -Object $hostAgent -Name 'appSettings') -Name 'HostAgent' -DefaultValue $null
-    Remove-ConfiguredDirectory -Path ([string](Get-PropertyValue -Object $hostAgentSettings -Name 'WebAppDataProtectionKeyPath'))
-    $artifactZipImport = Get-PropertyValue -Object $hostAgentSettings -Name 'ArtifactZipImport' -DefaultValue $null
-    Remove-ConfiguredDirectory -Path ([string](Get-PropertyValue -Object $artifactZipImport -Name 'ImportPath'))
-    Remove-ConfiguredDirectory -Path ([string](Get-PropertyValue -Object $artifactZipImport -Name 'ProcessedPath'))
-    Remove-ConfiguredDirectory -Path ([string](Get-PropertyValue -Object $artifactZipImport -Name 'FailedPath'))
+        if (Test-Path -LiteralPath $directory.Path) {
+            $foundAnything = $true
+        }
+        Remove-ConfiguredDirectory -Path $directory.Path
+    }
 }
 
 Write-Host ''
+if (-not $foundAnything) {
+    Write-Warning "Nothing was uninstalled: no service, IIS site, app pool or runtime folder from '$ConfigPath' was found on this computer. If OpenModulePlatform is installed here, run uninstall-hostagent-first.ps1 with -ConfigPath set to the host profile it was installed from."
+    exit 1
+}
 Write-Host 'OpenModulePlatform local runtime uninstall completed.' -ForegroundColor Green
 '@
 Set-Content -LiteralPath (Join-Path $packageRoot 'uninstall-hostagent-first.ps1') -Value $uninstallScript -Encoding UTF8
@@ -2242,7 +2463,7 @@ $uninstallCmd = @'
 @echo off
 setlocal
 set ROOT=%~dp0
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%ROOT%uninstall-hostagent-first.ps1" -ConfigPath "%ROOT%bootstrap.local.sample.json"
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%ROOT%uninstall-hostagent-first.ps1"
 endlocal
 '@
 Set-Content -LiteralPath (Join-Path $packageRoot 'uninstall-hostagent-first.cmd') -Value $uninstallCmd -Encoding ASCII
@@ -2251,7 +2472,7 @@ $uninstallCleanCmd = @'
 @echo off
 setlocal
 set ROOT=%~dp0
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%ROOT%uninstall-hostagent-first.ps1" -ConfigPath "%ROOT%bootstrap.local.sample.json" -RemoveRuntimeFiles
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%ROOT%uninstall-hostagent-first.ps1" -RemoveRuntimeFiles
 endlocal
 '@
 Set-Content -LiteralPath (Join-Path $packageRoot 'uninstall-hostagent-first-clean.cmd') -Value $uninstallCleanCmd -Encoding ASCII

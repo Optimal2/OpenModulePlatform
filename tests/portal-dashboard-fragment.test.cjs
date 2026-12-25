@@ -471,7 +471,7 @@ test('refresh: a loaded response replaces the fragment and stamps the widget', a
     assert.notEqual(dash.current, before);
     assert.equal(dash.requests.length, 1);
     // A refresh asks for a fresh result, past the Portal's cache.
-    assert.equal(new URL(dash.requests[0].url).searchParams.get('fresh'), '1');
+    assert.equal(new URL(dash.requests[0].url).searchParams.get('fresh'), 'true');
     assert.ok(parseFloat(dash.widgets[0].dataset.moduleFragmentRefreshedAt) > 0);
 });
 

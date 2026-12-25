@@ -7,6 +7,7 @@ using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Options;
+using OpenModulePlatform.Artifacts;
 using OpenModulePlatform.Portal.Models;
 using OpenModulePlatform.Portal.Services;
 using OpenModulePlatform.Web.Shared.Options;
@@ -76,24 +77,35 @@ public sealed class ModuleDefinitionUploadModel : OmpPortalPageModel
         try
         {
             var definition = await ReadDefinitionAsync(Input.JsonFile!, ct);
-            var saveResult = await _repo.SaveModuleDefinitionDocumentAsync(
-                definition,
-                Input.ReplaceExistingDefinition,
-                ct);
+            if (Input.ReplaceExistingDefinition && !await CanReplaceDefinitionAsync(definition, ct))
+            {
+                return Page();
+            }
 
             if (!Input.ApplyImmediately)
             {
-                StatusMessage = saveResult.WasIdentical
+                var storedResult = await _repo.SaveModuleDefinitionDocumentAsync(
+                    definition,
+                    Input.ReplaceExistingDefinition,
+                    ct);
+                StatusMessage = storedResult.WasIdentical
                     ? T("The same module definition already exists.")
                     : T("Module definition uploaded.");
 
-                return RedirectToPage("/Admin/ModuleDefinitionEdit", new { id = saveResult.ModuleDefinitionDocumentId });
+                return RedirectToPage("/Admin/ModuleDefinitionEdit", new { id = storedResult.ModuleDefinitionDocumentId });
             }
 
-            var applyResult = await _repo.ApplyModuleDefinitionDocumentAsync(
-                saveResult.ModuleDefinitionDocumentId,
+            var (saveResult, applyResult) = await _repo.SaveAndApplyModuleDefinitionDocumentAsync(
+                definition,
+                Input.ReplaceExistingDefinition,
                 Input.AllowTemporaryIncompatibleArtifacts,
                 ct);
+
+            if (saveResult is null)
+            {
+                AddIncompatibleArtifactsError();
+                return Page();
+            }
 
             if (!applyResult.Applied)
             {
@@ -130,6 +142,62 @@ public sealed class ModuleDefinitionUploadModel : OmpPortalPageModel
             return Page();
         }
     }
+
+    /// <summary>
+    /// Saving overwrites the stored row, and the row of the applied version is what the
+    /// installation runs on. Replacing it is therefore refused before the save when the new
+    /// content would not also be applied; otherwise the applied definition would describe
+    /// content that was never applied.
+    /// </summary>
+    private async Task<bool> CanReplaceDefinitionAsync(ModuleDefinitionDocumentEditData definition, CancellationToken ct)
+    {
+        var applied = await _repo.GetAppliedModuleDefinitionDocumentAsync(definition.ModuleKey, ct);
+        if (applied is null
+            || !string.Equals(applied.DefinitionVersion, definition.DefinitionVersion, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(applied.DefinitionSha256, definition.DefinitionSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!Input.ApplyImmediately)
+        {
+            ModelState.AddModelError(
+                nameof(Input.ApplyImmediately),
+                T("This module definition version is currently applied. Select Apply immediately to replace it, or use a new definition version."));
+            return false;
+        }
+
+        if (Input.AllowTemporaryIncompatibleArtifacts)
+        {
+            return true;
+        }
+
+        var references = await _repo.GetCurrentArtifactReferencesForModuleAsync(definition.ModuleKey, ct);
+        if (references.All(reference => definition.CompatibleArtifacts.Any(slot => IsCompatible(reference, slot))))
+        {
+            return true;
+        }
+
+        AddIncompatibleArtifactsError();
+        return false;
+    }
+
+    private void AddIncompatibleArtifactsError()
+        => ModelState.AddModelError(
+            nameof(Input.AllowTemporaryIncompatibleArtifacts),
+            T("The definition is not compatible with one or more currently selected artifacts. Confirm temporary incompatibility if the matching artifact update is the next step."));
+
+    // The same rule OmpAdminRepository uses when it applies a stored definition.
+    private static bool IsCompatible(
+        ModuleDefinitionArtifactReferenceRow reference,
+        ModuleDefinitionCompatibilityEditData slot)
+        => string.Equals(reference.AppKey, slot.AppKey, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(reference.PackageType, slot.PackageType, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(reference.TargetName ?? string.Empty, slot.TargetName ?? string.Empty, StringComparison.OrdinalIgnoreCase)
+            && (string.IsNullOrWhiteSpace(slot.MinArtifactVersion)
+                || ArtifactVersionComparer.Compare(reference.Version, slot.MinArtifactVersion) >= 0)
+            && (string.IsNullOrWhiteSpace(slot.MaxArtifactVersion)
+                || ArtifactVersionComparer.Compare(reference.Version, slot.MaxArtifactVersion) <= 0);
 
     private void ValidateInput()
     {

@@ -179,9 +179,10 @@ public sealed class PortalModuleFragmentService
             if (target is null)
             {
                 _logger.LogWarning(
-                    "Dashboard module fragment for widget {WidgetId} (app {AppKey}) has no usable request address.",
+                    "Dashboard module fragment for widget {WidgetId} (app {AppKey}) has no usable request address. A module registered with an HTTP address is not requested for an HTTPS page unless {AllowInsecureKey} is true.",
                     widget.WidgetId,
-                    config.AppKey);
+                    config.AppKey,
+                    ModuleFragmentEndpointCheck.AllowInsecureInternalBaseUrlKey);
                 results[widget.WidgetId] = ModuleFragmentResult.Unavailable;
                 continue;
             }
@@ -366,7 +367,8 @@ public sealed class PortalModuleFragmentService
 
     /// <summary>
     /// Builds the fragment request target. Returns null with a non-None
-    /// <paramref name="endpointIssue"/> when the configured InternalBaseUrl blocks the request.
+    /// <paramref name="endpointIssue"/> when the configured InternalBaseUrl blocks the request,
+    /// and null with None when the module has no address that may be requested.
     /// </summary>
     internal static FragmentRequestTarget? ResolveTarget(
         HttpContext httpContext,
@@ -428,6 +430,15 @@ public sealed class PortalModuleFragmentService
 
         if (registeredOrigin is not null)
         {
+            // The request carries the user's auth cookie, so a registered HTTP address needs
+            // the same explicit opt-in as an HTTP InternalBaseUrl.
+            if (request.IsHttps
+                && registeredOrigin.Scheme == Uri.UriSchemeHttp
+                && !options.AllowInsecureInternalBaseUrl)
+            {
+                return null;
+            }
+
             return new FragmentRequestTarget(new Uri(registeredOrigin, relative), HostHeader: null);
         }
 

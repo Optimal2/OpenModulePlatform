@@ -105,13 +105,172 @@ function Get-ProvenanceChangedPaths {
     return $changed.ToArray()
 }
 
+function ConvertTo-OmpRepositoryRelativePath {
+    <#
+    .SYNOPSIS
+        Returns a full path relative to the repository root with forward
+        slashes, '.' for the root itself, or '' for a path outside it.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot,
+        [Parameter(Mandatory = $true)][string]$FullPath
+    )
+
+    $rootPrefix = $RepositoryRoot.TrimEnd('\', '/').Replace('\', '/') + '/'
+    $candidate = $FullPath.TrimEnd('\', '/').Replace('\', '/') + '/'
+    if (-not $candidate.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return ''
+    }
+
+    $relative = $candidate.Substring($rootPrefix.Length).TrimEnd('/')
+    if ($relative -eq '') {
+        return '.'
+    }
+
+    return $relative
+}
+
+function Get-OmpBuildInputPaths {
+    <#
+    .SYNOPSIS
+        Expands project paths to every repository-relative path that shapes
+        their build output: the paths themselves, the files MSBuild and NuGet
+        pick up by location (Directory.Build.props and the like, in every
+        folder from the project up to the repository root) and the folders
+        those files import from, the files the projects link from outside
+        their own folder, and the projects they reference, recursively.
+
+    .DESCRIPTION
+        Files picked up by location are returned even when they do not exist,
+        so a new untracked one is seen. Values that use an MSBuild property
+        other than MSBuildThisFileDirectory are not evaluated. The analyzer
+        project that Directory.Build.targets references is left out on
+        purpose: it reports diagnostics and adds no bytes to a package.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot,
+        [Parameter(Mandatory = $true)][string[]]$Paths
+    )
+
+    $locatedFileNames = @(
+        'Directory.Build.props', 'Directory.Build.targets', 'Directory.Build.rsp', 'Directory.Packages.props',
+        'global.json', 'NuGet.config', 'NuGet.Config', 'nuget.config')
+    $wildcards = [char[]]@('*', '?')
+    $separators = [char[]]@('\', '/')
+
+    $root = [System.IO.Path]::GetFullPath($RepositoryRoot).TrimEnd('\', '/')
+    $result = [System.Collections.Generic.List[string]]::new()
+    $derived = [System.Collections.Generic.List[string]]::new()
+    $pending = [System.Collections.Generic.Queue[string]]::new()
+    $seenProjects = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $scannedFiles = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($path in $Paths) {
+        # The caller's own paths always reach git, which rejects an invalid one.
+        $result.Add($path)
+        $pending.Enqueue([System.IO.Path]::GetFullPath((Join-Path $root $path.Trim())))
+    }
+
+    while ($pending.Count -gt 0) {
+        $project = $pending.Dequeue().TrimEnd('\', '/')
+        if (-not $seenProjects.Add($project)) {
+            continue
+        }
+        if ((ConvertTo-OmpRepositoryRelativePath -RepositoryRoot $root -FullPath $project) -eq '') {
+            continue
+        }
+
+        $projectFolder = $project
+        $projectFiles = @()
+        if (Test-Path -LiteralPath $project -PathType Leaf) {
+            $projectFolder = Split-Path -Parent $project
+            $projectFiles = @($project)
+        }
+        elseif (Test-Path -LiteralPath $project -PathType Container) {
+            $projectFiles = @(Get-ChildItem -LiteralPath $project -Filter '*.csproj' -File | ForEach-Object { $_.FullName })
+        }
+        $derived.Add($projectFolder)
+
+        $buildFiles = [System.Collections.Generic.List[string]]::new()
+        foreach ($projectFile in $projectFiles) {
+            $buildFiles.Add($projectFile)
+        }
+        $folder = $projectFolder
+        while ($true) {
+            foreach ($name in $locatedFileNames) {
+                $locatedFile = Join-Path $folder $name
+                $derived.Add($locatedFile)
+                if ($name -like '*.props' -or $name -like '*.targets') {
+                    $buildFiles.Add($locatedFile)
+                }
+            }
+            if ($folder.Length -le $root.Length) {
+                break
+            }
+            $folder = Split-Path -Parent $folder
+        }
+
+        foreach ($buildFile in $buildFiles) {
+            if (-not (Test-Path -LiteralPath $buildFile -PathType Leaf) -or -not $scannedFiles.Add($buildFile)) {
+                continue
+            }
+
+            $buildFolder = Split-Path -Parent $buildFile
+            $text = [string](Get-Content -LiteralPath $buildFile -Raw -Encoding UTF8)
+
+            foreach ($match in [regex]::Matches($text, '<Import\s+[^>]*?Project="(?:\$\(MSBuildThisFileDirectory\))?([^"$*?]+)"')) {
+                # An imported file can use others next to it, so its folder counts,
+                # except for the repository root, which holds unrelated files.
+                $imported = [System.IO.Path]::GetFullPath((Join-Path $buildFolder $match.Groups[1].Value))
+                $derived.Add($imported)
+                $importedFolder = Split-Path -Parent $imported
+                if ((ConvertTo-OmpRepositoryRelativePath -RepositoryRoot $root -FullPath $importedFolder) -ne '.') {
+                    $derived.Add($importedFolder)
+                }
+            }
+
+            foreach ($match in [regex]::Matches($text, '<(ProjectReference|Content|None|Compile|EmbeddedResource)\s+[^>]*?Include="([^"]+)"')) {
+                foreach ($value in ($match.Groups[2].Value -split ';')) {
+                    $include = $value.Trim()
+                    if ($include -eq '' -or $include.Contains('$') -or $include.Contains('@(') -or $include.Contains('%(')) {
+                        continue
+                    }
+
+                    $wildcardAt = $include.IndexOfAny($wildcards)
+                    if ($wildcardAt -ge 0) {
+                        $include = $include.Substring(0, $include.LastIndexOfAny($separators, $wildcardAt) + 1)
+                    }
+
+                    $target = [System.IO.Path]::GetFullPath((Join-Path $buildFolder $include))
+                    if ($match.Groups[1].Value -eq 'ProjectReference' -and $wildcardAt -lt 0) {
+                        $pending.Enqueue($target)
+                    }
+                    elseif ($include.StartsWith('..', [System.StringComparison]::Ordinal)) {
+                        $derived.Add($target)
+                    }
+                }
+            }
+        }
+    }
+
+    foreach ($fullPath in $derived) {
+        $relative = ConvertTo-OmpRepositoryRelativePath -RepositoryRoot $root -FullPath $fullPath
+        if ($relative -ne '' -and -not $result.Contains($relative)) {
+            $result.Add($relative)
+        }
+    }
+
+    return $result.ToArray()
+}
+
 function Get-OmpSourceProvenance {
     <#
     .SYNOPSIS
         Returns the source provenance of a repository checkout: HEAD commit SHA
         and whether the working tree is clean. Throws when git cannot answer,
         so a build never stamps an unknown state as clean. -Paths limits the
-        clean-tree verdict to those repository-relative paths.
+        clean-tree verdict to those repository-relative project paths and
+        everything else their build reads (Get-OmpBuildInputPaths).
     #>
     param(
         [Parameter(Mandatory = $true)][string]$RepositoryRoot,
@@ -124,7 +283,11 @@ function Get-OmpSourceProvenance {
         throw "Could not determine the source commit of '$root': $(($head.Lines -join "`n")). Refusing to stamp an unknown provenance."
     }
 
-    $changedPaths = @(Get-ProvenanceChangedPaths -RepositoryRoot $root -Paths $Paths)
+    $judgedPaths = @($Paths | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($judgedPaths.Count -gt 0 -and -not ($judgedPaths -contains '.')) {
+        $judgedPaths = @(Get-OmpBuildInputPaths -RepositoryRoot $root -Paths $judgedPaths)
+    }
+    $changedPaths = @(Get-ProvenanceChangedPaths -RepositoryRoot $root -Paths $judgedPaths)
 
     return [pscustomobject]@{
         RepositoryRoot = $root
@@ -162,7 +325,8 @@ function Assert-OmpSourceTreeClean {
         Fails a package build on a dirty source tree unless -AllowDirtySource
         is passed for local troubleshooting. Returns the provenance either way
         so the caller can stamp it into the package manifests. -Paths limits
-        the verdict to those repository-relative paths.
+        the verdict to those repository-relative project paths and their
+        build inputs.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$RepositoryRoot,
@@ -340,9 +504,11 @@ function Assert-OmpSharedSourcesClean {
         compiles against. Callers pass only the shared sources consumed by the
         components this invocation actually publishes; a sibling that
         contributes no package bytes is none of the package's business. When
-        an entry carries ProjectPaths, only those folders are judged, like
-        Check 14: an untracked file elsewhere in the sibling is not part of
-        what the component compiles against.
+        an entry carries ProjectPaths, only those folders and the files their
+        build reads from elsewhere in the sibling are judged: linked source,
+        referenced projects, and repository-wide MSBuild and NuGet files. An
+        unrelated untracked file is not part of what the component compiles
+        against.
         Check 14 only warns about a dirty sibling -- the verification itself
         still succeeds there -- but a package build from one ships the
         uncommitted shared code under the consumer's unchanged version, so the

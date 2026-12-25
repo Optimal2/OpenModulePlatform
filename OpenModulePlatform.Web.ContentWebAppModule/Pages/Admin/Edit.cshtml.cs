@@ -10,6 +10,7 @@ using OpenModulePlatform.Web.Shared.ActivityLog;
 using OpenModulePlatform.Web.Shared.Options;
 using OpenModulePlatform.Web.Shared.Services;
 using System.ComponentModel.DataAnnotations;
+using System.Globalization;
 
 namespace OpenModulePlatform.Web.ContentWebAppModule.Pages.Admin;
 
@@ -18,6 +19,7 @@ public sealed class EditModel : ContentWebAppModulePageModel
     private readonly ContentPageRepository _repo;
     private readonly HtmlContentFileLoader _htmlFileLoader;
     private readonly ServerReportDefinitionLoader _serverReportLoader;
+    private readonly ContentRenderer _renderer;
     private readonly ActivityLogWriter _activityLog;
 
     public EditModel(
@@ -27,12 +29,14 @@ public sealed class EditModel : ContentWebAppModulePageModel
         ContentPageRepository repo,
         HtmlContentFileLoader htmlFileLoader,
         ServerReportDefinitionLoader serverReportLoader,
+        ContentRenderer renderer,
         ActivityLogWriter activityLog)
         : base(options, contentOptions, rbac)
     {
         _repo = repo;
         _htmlFileLoader = htmlFileLoader;
         _serverReportLoader = serverReportLoader;
+        _renderer = renderer;
         _activityLog = activityLog;
     }
 
@@ -84,6 +88,7 @@ public sealed class EditModel : ContentWebAppModulePageModel
                 : NotFound();
         }
 
+        IncludeStoredReportKey(row);
         Input = FromRow(row);
         Input.RoleAccesses = await LoadRoleAccessInputsAsync(row.ContentId, ct);
         StatusMessage = saved switch
@@ -109,31 +114,46 @@ public sealed class EditModel : ContentWebAppModulePageModel
             return Forbid();
         }
 
+        ContentPageEditRow? storedPage = null;
         if (Input.ContentId != Guid.Empty)
         {
             var accessContext = await GetContentAccessContextAsync(ct);
-            var editableRow = await _repo.GetPageForEditAsync(
+            storedPage = await _repo.GetPageForEditAsync(
                 AppInstanceId,
                 Input.ContentId,
                 accessContext.RoleIds,
                 accessContext.CanManageAll,
                 ct);
 
-            if (editableRow is null)
+            if (storedPage is null)
             {
                 return Forbid();
             }
 
-            Input.ContentType = editableRow.ContentType;
+            IncludeStoredReportKey(storedPage);
+            Input.ContentType = storedPage.ContentType;
             if (!CanManageAll)
             {
-                Input.IsEnabled = editableRow.IsEnabled;
+                Input.IsEnabled = storedPage.IsEnabled;
                 Input.RoleAccesses = ToRoleAccessInputs(await _repo.ListRoleAccessAsync(Input.ContentId, ct));
             }
         }
 
         NormalizeInput();
         ValidateInput();
+
+        if (storedPage is not null && Input.UpdatedAtUtc is null)
+        {
+            // Without the timestamp nothing shows which version was edited.
+            ModelState.AddModelError(
+                string.Empty,
+                ContentWebAppTextLocalizer.Display(Localizer, new ContentPageConcurrencyException().Message));
+        }
+
+        if (!CanManageAll && storedPage is not null && ModelState.IsValid)
+        {
+            await ValidateReportAccessAsync(storedPage, ct);
+        }
 
         if (!ModelState.IsValid)
         {
@@ -148,7 +168,12 @@ public sealed class EditModel : ContentWebAppModulePageModel
         var isCreate = Input.ContentId == Guid.Empty;
         try
         {
-            var contentId = await _repo.SavePageAsync(AppInstanceId, ToSaveRequest(), CurrentUserName(), ct);
+            var contentId = await _repo.SavePageAsync(
+                AppInstanceId,
+                ToSaveRequest(),
+                CurrentUserName(),
+                isCreate ? null : Input.UpdatedAtUtc,
+                ct);
             await WritePageEntryAsync(
                 isCreate ? "content_page.created" : "content_page.updated",
                 isCreate ? $"Created content page \"{Input.Title}\"" : $"Updated content page \"{Input.Title}\"",
@@ -169,7 +194,11 @@ public sealed class EditModel : ContentWebAppModulePageModel
                 Input.Title,
                 Input.Slug,
                 ActivityOutcomes.Failed);
-            ModelState.AddModelError("Input.Slug", ContentWebAppTextLocalizer.Display(Localizer, ex.Message));
+
+            // A page changed by someone else concerns the whole form. The form keeps the
+            // timestamp it was opened with, so saving it again is refused again.
+            var errorKey = ex is ContentPageConcurrencyException ? string.Empty : "Input.Slug";
+            ModelState.AddModelError(errorKey, ContentWebAppTextLocalizer.Display(Localizer, ex.Message));
             return Page();
         }
     }
@@ -278,10 +307,50 @@ public sealed class EditModel : ContentWebAppModulePageModel
         var accessContext = await GetContentAccessContextAsync(ct);
         CanManageAll = accessContext.CanManageAll;
         AvailableHtmlFileKeys = _htmlFileLoader.ListHtmlFileKeys();
-        AvailableServerReportKeys = _serverReportLoader.ListReportKeys();
+        AvailableServerReportKeys = await ListUsableReportKeysAsync(ct);
 
         await SetContentTitlesAsync(title, ct);
         return null;
+    }
+
+    /// <summary>The reports the user may put on a page: all of them for a manager, otherwise the readable ones.</summary>
+    private async Task<IReadOnlyList<string>> ListUsableReportKeysAsync(CancellationToken ct)
+    {
+        var reportKeys = _serverReportLoader.ListReportKeys();
+        if (CanManageAll)
+        {
+            return reportKeys;
+        }
+
+        var accessContext = await GetContentAccessContextAsync(ct);
+        var usableKeys = new List<string>();
+        foreach (var reportKey in reportKeys)
+        {
+            if (await _repo.CanReadServerReportAsync(AppInstanceId, reportKey, accessContext.RoleIds, ct))
+            {
+                usableKeys.Add(reportKey);
+            }
+        }
+
+        return usableKeys;
+    }
+
+    /// <summary>Keeps the page's own report selectable, since it may stay on the page.</summary>
+    private void IncludeStoredReportKey(ContentPageEditRow page)
+    {
+        var reportKey = page.ServerReportKey;
+        if (page.ContentType != ContentTypes.ServerReport
+            || string.IsNullOrWhiteSpace(reportKey)
+            || !_serverReportLoader.ReportExists(reportKey)
+            || AvailableServerReportKeys.Contains(reportKey, StringComparer.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        AvailableServerReportKeys = AvailableServerReportKeys
+            .Append(reportKey)
+            .Order(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
     }
 
     private async Task<IActionResult?> PrepareStateMutationAsync(CancellationToken ct)
@@ -403,6 +472,36 @@ public sealed class EditModel : ContentWebAppModulePageModel
         else if (string.IsNullOrWhiteSpace(Input.Body))
         {
             ModelState.AddModelError("Input.Body", T("The Content field is required."));
+        }
+    }
+
+    /// <summary>
+    /// Adds an error for each report the edit puts on the page that the user cannot read on a
+    /// server report page. Reports the stored page already shows may stay.
+    /// </summary>
+    private async Task ValidateReportAccessAsync(ContentPageEditRow storedPage, CancellationToken ct)
+    {
+        var requestedKeys = await _renderer.GetReferencedReportKeysAsync(
+            Input.Body, Input.ContentType, Input.ServerReportKey ?? Input.HtmlFileKey, ct);
+        var storedKeys = await _renderer.GetReferencedReportKeysAsync(
+            storedPage.Body, storedPage.ContentType, storedPage.ServerReportKey, ct);
+        var accessContext = await GetContentAccessContextAsync(ct);
+        var field = Input.ContentType switch
+        {
+            ContentTypes.ServerReport => "Input.ServerReportKey",
+            ContentTypes.HtmlFile => "Input.HtmlFileKey",
+            _ => "Input.Body"
+        };
+
+        foreach (var reportKey in requestedKeys.Except(storedKeys, StringComparer.OrdinalIgnoreCase))
+        {
+            if (!await _repo.CanReadServerReportAsync(AppInstanceId, reportKey, accessContext.RoleIds, ct))
+            {
+                ModelState.AddModelError(field, string.Format(
+                    CultureInfo.CurrentCulture,
+                    T("You cannot use the report {0} because you do not have access to it."),
+                    reportKey));
+            }
         }
     }
 

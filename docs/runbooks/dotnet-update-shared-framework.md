@@ -99,7 +99,7 @@ Normal HostAgent file logging is under the HostAgent installation directory:
 logs\OpenModulePlatform.HostAgent.WindowsService-<yyyy-MM-dd>.log
 ```
 
-For web apps, HostAgent also parses the `/health/ready` 503 reason. The normal
+For the Portal, HostAgent also parses the `/health/ready` 503 reason. The normal
 Portal health row on **Host deployments** contains the HTTP failure and framework
 reason. Recycle and refusal actions are recorded in the same health view.
 
@@ -107,10 +107,16 @@ reason. Recycle and refusal actions are recorded in the same health view.
 
 ### Web application pool
 
-When a web readiness response contains a runtime-integrity failure, HostAgent
-uses the existing IIS application-pool recycle path. This integrity response is
-separate from the general `AutoRecycleAppPool` setting for other readiness
-failures.
+When the **Portal's** readiness response contains a runtime-integrity failure,
+HostAgent uses the existing IIS application-pool recycle path. This integrity
+response is separate from the general `AutoRecycleAppPool` setting for other
+readiness failures. The health round probes only the Portal, and only when
+`HostAgent:DeployWebApps` and `HostAgent:PortalHealthCheck:Enabled` are on.
+
+Auth and other web apps are not probed in the health round and are never
+recycled automatically for this fault; a URL in `HostAgent:DeploymentHealthUrls`
+is only checked when that app is deployed. Check their `/health/ready` directly
+and recycle their application pools manually.
 
 The recycle is bounded by all of these rules:
 
@@ -163,9 +169,10 @@ restart**. Only these existing recovery paths apply:
   existing owning-process/service recovery procedure.
 
 Consequently, manual intervention is still required when an existing path does
-not apply: for example, an incomplete managed-service framework whose
-`coreclr.dll` remains present, a worker-only fault, a suppressed reconcile start,
-or a service that has exhausted its restart ledger.
+not apply: for example, a fault in Auth or another web app than the Portal, an
+incomplete managed-service framework whose `coreclr.dll` remains present, a
+worker-only fault, a suppressed reconcile start, or a service that has exhausted
+its restart ledger.
 
 ## Step-by-step checks after the update
 
@@ -212,20 +219,25 @@ or a service that has exhausted its restart ledger.
    restart processes while the refusal persists.
 
 6. **Use the existing recovery path, or restart manually when required.** Allow
-   the bounded app-pool recycle, HostAgent watchdog/SCM recovery, or managed
-   service missing-runtime reconcile to complete. For cases listed above as
-   manual, use the normal service/worker restart procedure only after confirming
-   that a compatible complete runtime is installed. Do not change runtime
-   roll-forward settings as a workaround.
+   the bounded Portal app-pool recycle, HostAgent watchdog/SCM recovery, or
+   managed service missing-runtime reconcile to complete. For cases listed above
+   as manual, use the normal app-pool recycle or service/worker restart procedure
+   only after confirming that a compatible complete runtime is installed. Do not
+   change runtime roll-forward settings as a workaround.
 
 ## Verify recovery
 
 - `/health/ready` returns HTTP 200 and `isHealthy: true` for each affected web
   app on every node. `/health/live` alone is not sufficient.
 - The affected Host deployments rows become `Healthy`; the framework reason no
-  longer appears as the current error. If the previous state was unhealthy, the
-  HostAgent log contains one recovery event.
-- The app pool has at most one recorded recycle for the unhealthy episode, and a
+  longer appears as the current error. `Runtime integrity recovered` is logged
+  only when the *same* process becomes healthy again, for example after the
+  files were restored. A restarted HostAgent, service or worker has a new
+  process ID and logs no recovery event, so use the health row as the proof.
+  For the Portal, the event is `Web app readiness recovered after a .NET shared
+  framework integrity failure`; HostAgent logs it only if it has not itself
+  restarted since it saw the failure.
+- The Portal app pool has at most one recorded recycle for the unhealthy episode, and a
   later failure inside the cooldown has not caused another recycle.
 - HostAgent completes subsequent convergence/deployment rounds without new
   assembly-load errors. Managed services remain `Running`, and workers resume

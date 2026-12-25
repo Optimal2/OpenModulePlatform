@@ -19,6 +19,9 @@ SET ARITHABORT ON;
 SET NUMERIC_ROUNDABORT OFF;
 
 -- Seed default iframe targets and sets
+--
+-- This script runs again on live installations. Targets, sets and set memberships are
+-- administrator configuration once they exist, so they are only inserted when missing.
 -------------------------------------------------------------------------------
 SET IDENTITY_INSERT omp_iframe.urls ON;
 GO
@@ -28,118 +31,84 @@ BEGIN
     INSERT INTO omp_iframe.urls([id], [url], [displayname], [allowed_roles], [enabled])
     VALUES(1, N'/', N'Portal', NULL, 1);
 END
-ELSE
-BEGIN
-    UPDATE omp_iframe.urls
-    SET [url] = N'/',
-        [displayname] = N'Portal',
-        [allowed_roles] = NULL,
-        [enabled] = 1
-    WHERE [id] = 1;
-END
 GO
 
-IF NOT EXISTS (SELECT 1 FROM omp_iframe.urls WHERE [id] = 2)
+-- The example targets are optional: they are seeded together with the 'examples' set and
+-- are not recreated after an administrator has removed them.
+IF NOT EXISTS (SELECT 1 FROM omp_iframe.url_sets WHERE [set_key] = N'examples')
+   AND NOT EXISTS (SELECT 1 FROM omp_iframe.urls WHERE [id] = 2)
 BEGIN
     INSERT INTO omp_iframe.urls([id], [url], [displayname], [allowed_roles], [enabled])
     VALUES(2, N'/ExampleWebAppModule', N'Example Web App Module', NULL, 1);
 END
-ELSE
-BEGIN
-    UPDATE omp_iframe.urls
-    SET [url] = N'/ExampleWebAppModule',
-        [displayname] = N'Example Web App Module',
-        [allowed_roles] = NULL,
-        [enabled] = 1
-    WHERE [id] = 2;
-END
 GO
 
-IF NOT EXISTS (SELECT 1 FROM omp_iframe.urls WHERE [id] = 3)
+IF NOT EXISTS (SELECT 1 FROM omp_iframe.url_sets WHERE [set_key] = N'examples')
+   AND NOT EXISTS (SELECT 1 FROM omp_iframe.urls WHERE [id] = 3)
 BEGIN
     INSERT INTO omp_iframe.urls([id], [url], [displayname], [allowed_roles], [enabled])
     VALUES(3, N'/ExampleServiceAppModule', N'Example Service App Module', NULL, 1);
-END
-ELSE
-BEGIN
-    UPDATE omp_iframe.urls
-    SET [url] = N'/ExampleServiceAppModule',
-        [displayname] = N'Example Service App Module',
-        [allowed_roles] = NULL,
-        [enabled] = 1
-    WHERE [id] = 3;
 END
 GO
 
 SET IDENTITY_INSERT omp_iframe.urls OFF;
 GO
 
-DECLARE @IFrameDefaultUrlSetId int;
-DECLARE @IFramePortalUrlSetId int;
-DECLARE @IFrameExamplesUrlSetId int;
+-- Default memberships belong to the creation of a set; an existing set keeps its own.
+DECLARE @IFrameCreatedUrlSets TABLE
+(
+    [set_key] nvarchar(100) NOT NULL PRIMARY KEY
+);
 
-IF EXISTS (SELECT 1 FROM omp_iframe.url_sets WHERE [set_key] = N'default')
-BEGIN
-    UPDATE omp_iframe.url_sets
-    SET [displayname] = N'Default',
-        [enabled] = 1
-    WHERE [set_key] = N'default';
-END
-ELSE
+IF NOT EXISTS (SELECT 1 FROM omp_iframe.url_sets WHERE [set_key] = N'default')
 BEGIN
     INSERT INTO omp_iframe.url_sets([set_key], [displayname], [enabled])
     VALUES(N'default', N'Default', 1);
+
+    INSERT INTO @IFrameCreatedUrlSets([set_key]) VALUES(N'default');
 END
 
-SELECT @IFrameDefaultUrlSetId = [id]
-FROM omp_iframe.url_sets
-WHERE [set_key] = N'default';
-
-IF EXISTS (SELECT 1 FROM omp_iframe.url_sets WHERE [set_key] = N'portal')
-BEGIN
-    UPDATE omp_iframe.url_sets
-    SET [displayname] = N'Portal',
-        [enabled] = 1
-    WHERE [set_key] = N'portal';
-END
-ELSE
+IF NOT EXISTS (SELECT 1 FROM omp_iframe.url_sets WHERE [set_key] = N'portal')
 BEGIN
     INSERT INTO omp_iframe.url_sets([set_key], [displayname], [enabled])
     VALUES(N'portal', N'Portal', 1);
+
+    INSERT INTO @IFrameCreatedUrlSets([set_key]) VALUES(N'portal');
 END
 
-SELECT @IFramePortalUrlSetId = [id]
-FROM omp_iframe.url_sets
-WHERE [set_key] = N'portal';
-
-IF EXISTS (SELECT 1 FROM omp_iframe.url_sets WHERE [set_key] = N'examples')
-BEGIN
-    UPDATE omp_iframe.url_sets
-    SET [displayname] = N'Examples',
-        [enabled] = 1
-    WHERE [set_key] = N'examples';
-END
-ELSE
+IF NOT EXISTS (SELECT 1 FROM omp_iframe.url_sets WHERE [set_key] = N'examples')
 BEGIN
     INSERT INTO omp_iframe.url_sets([set_key], [displayname], [enabled])
     VALUES(N'examples', N'Examples', 1);
+
+    INSERT INTO @IFrameCreatedUrlSets([set_key]) VALUES(N'examples');
 END
 
-SELECT @IFrameExamplesUrlSetId = [id]
-FROM omp_iframe.url_sets
-WHERE [set_key] = N'examples';
-
-DELETE FROM omp_iframe.url_set_urls
-WHERE [url_set_id] IN (@IFrameDefaultUrlSetId, @IFramePortalUrlSetId, @IFrameExamplesUrlSetId);
-
 INSERT INTO omp_iframe.url_set_urls([url_set_id], [url_id], [sort_order])
-VALUES
-    (@IFrameDefaultUrlSetId, 1, 10),
-    (@IFrameDefaultUrlSetId, 2, 20),
-    (@IFrameDefaultUrlSetId, 3, 30),
-    (@IFramePortalUrlSetId, 1, 10),
-    (@IFrameExamplesUrlSetId, 2, 10),
-    (@IFrameExamplesUrlSetId, 3, 20);
+SELECT url_set.[id], target.[id], seed.[sort_order]
+FROM
+(
+    VALUES
+        (N'default', 1, 10),
+        (N'default', 2, 20),
+        (N'default', 3, 30),
+        (N'portal', 1, 10),
+        (N'examples', 2, 10),
+        (N'examples', 3, 20)
+) AS seed([set_key], [url_id], [sort_order])
+INNER JOIN @IFrameCreatedUrlSets AS created
+    ON created.[set_key] = seed.[set_key]
+INNER JOIN omp_iframe.url_sets AS url_set
+    ON url_set.[set_key] = seed.[set_key]
+INNER JOIN omp_iframe.urls AS target
+    ON target.[id] = seed.[url_id]
+WHERE NOT EXISTS
+(
+    SELECT 1
+    FROM omp_iframe.url_set_urls AS existing
+    WHERE existing.[url_set_id] = url_set.[id]
+      AND existing.[url_id] = target.[id]
+);
 
 -------------------------------------------------------------------------------
 -- Register built-in iframe web app module
@@ -165,6 +134,9 @@ IF @InstanceId IS NULL
 SELECT @PortalAdminsRoleId = RoleId FROM omp.Roles WHERE Name = N'PortalAdmins';
 
 -- iFrame Web App registration
+--
+-- IsEnabled, IsAllowed, DesiredState and host placement are seeded on INSERT only; a
+-- re-run must not start or move an app that an administrator has stopped or placed.
 -------------------------------------------------------------------------------
 IF NOT EXISTS (SELECT 1 FROM omp.Permissions WHERE Name = N'IFrameWebAppModule.View')
     INSERT INTO omp.Permissions(Name, Description) VALUES(N'IFrameWebAppModule.View', N'Read access to the iFrame Web App');
@@ -185,7 +157,6 @@ BEGIN
         ModuleType = N'WebAppModule',
         SchemaName = N'omp_iframe',
         Description = N'Razor wrapper app that renders database-backed iframe targets inside an OMP shell',
-        IsEnabled = 1,
         SortOrder = 320,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleKey = N'iframe_webapp';
@@ -218,7 +189,6 @@ BEGIN
     SET DisplayName = N'iFrame Web App',
         AppType = N'WebApp',
         Description = N'Web app definition for the first-party iFrame wrapper module',
-        IsEnabled = 1,
         SortOrder = 320,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleId = @IFrameModuleId AND AppKey = N'iframe_webapp_webapp';
@@ -299,7 +269,6 @@ BEGIN
         ModuleInstanceKey = N'iframe_webapp',
         DisplayName = N'iFrame Web App',
         Description = N'First-party iframe wrapper app instance',
-        IsEnabled = 1,
         SortOrder = 320,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE ModuleInstanceId = @IFrameModuleInstanceId;
@@ -369,16 +338,12 @@ ELSE
 BEGIN
     UPDATE omp.AppInstances
     SET ModuleInstanceId = @IFrameModuleInstanceId,
-        HostId = NULL,
         AppId = @IFrameAppId,
         AppInstanceKey = N'iframe_webapp_webapp',
         DisplayName = N'iFrame Web App',
         Description = N'Primary web app instance for the first-party iFrame module',
         RoutePath = N'iFrameWebAppModule',
         InstallationName = N'iframe-webapp',
-        IsEnabled = 1,
-        IsAllowed = 1,
-        DesiredState = 1,
         SortOrder = 320,
         UpdatedUtc = SYSUTCDATETIME()
     WHERE AppInstanceId = @IFrameAppInstanceId;
@@ -415,10 +380,4 @@ BEGIN
         1,
         320);
 END
-
-UPDATE omp.InstanceTemplateAppInstances
-SET InstanceTemplateHostId = NULL
-WHERE InstanceTemplateModuleInstanceId = @IFrameTemplateModuleInstanceId
-  AND AppInstanceKey = N'iframe_webapp_webapp';
-
 GO

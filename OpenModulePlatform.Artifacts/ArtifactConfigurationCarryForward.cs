@@ -44,7 +44,8 @@ public enum ArtifactConfigurationCarryForwardOutcome
 
     /// <summary>
     /// The previous artifact has an operator-edited row whose relative path is
-    /// not part of the new package, so nothing was carried forward for it.
+    /// not part of the new package, so nothing was carried forward for it. When the
+    /// same artifact version is imported again, the operator's row is kept instead.
     /// </summary>
     MissingInPackage
 }
@@ -67,13 +68,19 @@ public sealed record ArtifactConfigurationCarryForwardResult(
 
     /// <summary>
     /// Builds the operator-facing import message for this carry-forward pass, or
-    /// null when there is nothing worth reporting.
+    /// null when there is nothing worth reporting. Without a source version the items
+    /// come from re-importing the same artifact version.
     /// </summary>
     public string? BuildImportMessage()
     {
-        if (Items.Count == 0 || string.IsNullOrWhiteSpace(SourceVersion))
+        if (Items.Count == 0)
         {
             return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(SourceVersion))
+        {
+            return BuildReimportMessage();
         }
 
         var parts = new List<string>();
@@ -111,6 +118,36 @@ public sealed record ArtifactConfigurationCarryForwardResult(
         {
             parts.Add(
                 $"Warning: operator-edited configuration file(s) from version {SourceVersion} are not part of this package and were not carried forward: {string.Join(", ", missing)}.");
+        }
+
+        return parts.Count == 0 ? null : string.Join(" ", parts);
+    }
+
+    private string? BuildReimportMessage()
+    {
+        var parts = new List<string>();
+        var kept = PathsWithOutcome(ArtifactConfigurationCarryForwardOutcome.PreservedWithoutBaseline);
+        if (kept.Count > 0)
+        {
+            parts.Add(
+                $"Kept {kept.Count} configuration file(s) that have no package baseline: {string.Join(", ", kept)}. " +
+                "Compare them with the package file; the package text is now their baseline.");
+        }
+
+        var overwritten = PathsWithOutcome(ArtifactConfigurationCarryForwardOutcome.Conflict);
+        if (overwritten.Count > 0)
+        {
+            parts.Add(
+                "Warning: the package changed configuration file(s) that had operator edits, and the package text was used: " +
+                $"{string.Join(", ", overwritten)}. Review them for lost edits.");
+        }
+
+        var missing = PathsWithOutcome(ArtifactConfigurationCarryForwardOutcome.MissingInPackage);
+        if (missing.Count > 0)
+        {
+            parts.Add(
+                $"Kept {missing.Count} operator-edited or disabled configuration file(s) that the package no longer contains: " +
+                $"{string.Join(", ", missing)}. Delete them if they are no longer needed.");
         }
 
         return parts.Count == 0 ? null : string.Join(" ", parts);

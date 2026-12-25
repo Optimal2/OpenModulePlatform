@@ -61,6 +61,39 @@ public sealed class PushEventTests
     }
 
     [Fact]
+    public void Normalize_RejectsSeveralUserTargets()
+    {
+        var pushEvent = new PushEvent(
+            PushEventCategory.TopBarNotificationStateChanged,
+            new PushTarget(PushTargetKind.User, ["42", "43"]));
+
+        Assert.Throws<ArgumentException>(() => pushEvent.Normalize());
+    }
+
+    [Fact]
+    public void Normalize_AllowsRepeatedUserTarget()
+    {
+        var pushEvent = new PushEvent(
+            PushEventCategory.TopBarNotificationStateChanged,
+            new PushTarget(PushTargetKind.User, ["42", " 42 "]));
+
+        var normalized = pushEvent.Normalize();
+
+        Assert.Equal(42, normalized.TargetUserId);
+        Assert.Equal("""{"kind":"user","ids":["42"]}""", normalized.TargetJson);
+    }
+
+    [Fact]
+    public void Normalize_AllowsSeveralRoleTargets()
+    {
+        var pushEvent = new PushEvent(
+            PushEventCategory.TopBarBannerStateChanged,
+            new PushTarget(PushTargetKind.Role, ["7", "8"]));
+
+        Assert.Equal("""{"kind":"role","ids":["7","8"]}""", pushEvent.Normalize().TargetJson);
+    }
+
+    [Fact]
     public void Normalize_RejectsInvalidRetryCount()
     {
         var pushEvent = PushEvent.ForBroadcast(

@@ -167,10 +167,13 @@ ORDER BY u.display_name, u.user_id;";
                 sql.Append("    UNION ALL\n");
             }
 
-            sql.Append("    SELECT TOP (@Take) a.ActivityLogId, @Module").Append(i).Append(" AS ModuleKey, a.LoggedUtc, a.OmpUserId, a.Entry\n");
-            sql.Append("    FROM [").Append(module.SchemaName).Append("].[").Append(ActivityLogSql.TableName).Append("] a\n");
-            sql.Append("    WHERE 1 = 1").Append(where).Append('\n');
-            sql.Append("    ORDER BY a.LoggedUtc DESC, a.ActivityLogId DESC\n");
+            // T-SQL allows ORDER BY in a UNION branch only inside a derived table.
+            sql.Append("    SELECT b.ActivityLogId, b.ModuleKey, b.LoggedUtc, b.OmpUserId, b.Entry\n    FROM (\n");
+            sql.Append("        SELECT TOP (@Take) a.ActivityLogId, @Module").Append(i).Append(" AS ModuleKey, a.LoggedUtc, a.OmpUserId, a.Entry\n");
+            sql.Append("        FROM [").Append(module.SchemaName).Append("].[").Append(ActivityLogSql.TableName).Append("] a\n");
+            sql.Append("        WHERE 1 = 1").Append(where).Append('\n');
+            sql.Append("        ORDER BY a.LoggedUtc DESC, a.ActivityLogId DESC\n");
+            sql.Append("    ) b\n");
         }
 
         sql.Append(") x\nLEFT JOIN omp.users u ON u.user_id = x.OmpUserId\nORDER BY x.LoggedUtc DESC, x.ActivityLogId DESC;");

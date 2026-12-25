@@ -367,6 +367,28 @@ public sealed class OmpHostArtifactRepositoryConfigurationCarryForwardTests : ID
         Assert.Equal(newerOperatorContent, row.FileContent);
     }
 
+    [Theory]
+    [InlineData(
+        null,
+        "Kept 1 configuration file(s) that have no package baseline: kept.json. Compare them with the package file; the package text is now their baseline. " +
+        "Warning: the package changed configuration file(s) that had operator edits, and the package text was used: changed.json. Review them for lost edits.")]
+    [InlineData(
+        "2.4.59",
+        "Carried forward 1 configuration file(s) from version 2.4.59 that have no package baseline, so they could not be confirmed as operator edits: kept.json. " +
+        "If this package intended to change any of them, the change did NOT take effect - compare against the package file and re-save to adopt it. " +
+        "Warning: configuration file(s) differ from version 2.4.59 and were taken from the package; review them for lost operator edits: changed.json.")]
+    public void BuildImportMessage_NamesTheSourceVersionOnlyWhenThereIsOne(string? sourceVersion, string expectedMessage)
+    {
+        var result = new ArtifactConfigurationCarryForwardResult(
+            sourceVersion,
+            [
+                new ArtifactConfigurationCarryForwardItem("kept.json", ArtifactConfigurationCarryForwardOutcome.PreservedWithoutBaseline),
+                new ArtifactConfigurationCarryForwardItem("changed.json", ArtifactConfigurationCarryForwardOutcome.Conflict)
+            ]);
+
+        Assert.Equal(expectedMessage, result.BuildImportMessage());
+    }
+
     private void InsertNewArtifact()
         => _database.InsertArtifact(NewArtifactId, "web-app", "2.4.61", DateTime.UtcNow.AddMinutes(5));
 

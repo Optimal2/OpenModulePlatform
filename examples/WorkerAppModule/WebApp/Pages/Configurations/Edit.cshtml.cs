@@ -8,6 +8,7 @@ using OpenModulePlatform.Web.Shared.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using System.ComponentModel.DataAnnotations;
+using System.Text.Json;
 
 namespace OpenModulePlatform.Web.ExampleWorkerAppModule.Pages.Configurations;
 
@@ -56,6 +57,20 @@ public sealed class EditModel : ExampleWorkerAppModulePageModel
             return guard;
 
         SetTitles("Edit configuration");
+
+        // [Required] already reports a missing value.
+        if (!string.IsNullOrWhiteSpace(Input.ConfigJson) && !IsJsonObject(Input.ConfigJson))
+        {
+            ModelState.AddModelError(
+                $"{nameof(Input)}.{nameof(Input.ConfigJson)}",
+                T("Config JSON must be a valid JSON object."));
+        }
+
+        if (!ModelState.IsValid)
+        {
+            return Page();
+        }
+
         var updated = await _repo.UpdateConfigurationAsync(Input.ConfigId, Input.ConfigJson, Input.Comment, User?.Identity?.Name ?? "unknown", ct);
         if (!updated)
         {
@@ -80,6 +95,21 @@ public sealed class EditModel : ExampleWorkerAppModulePageModel
 
         StatusMessage = T("Configuration updated.");
         return Page();
+    }
+
+    // The worker app reads the configuration with the default rules, so comments and
+    // trailing commas are refused here too.
+    private static bool IsJsonObject(string json)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            return document.RootElement.ValueKind == JsonValueKind.Object;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     public sealed class EditInput

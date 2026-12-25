@@ -9,9 +9,17 @@ plain payload zip, an OMP artifact-package zip, or a universal-package zip.
 
 The script copies production settings and the DPAPI credential-store file from
 an existing HostAgent installation unless explicit source paths are supplied.
+The folder of the version being installed is used first, then the folder of the
+running HostAgent service. If neither exists and several version folders remain,
+-SettingsSourcePath is required.
+
 It configures the installed HostAgent in Normal runtime mode and disables
 HostAgent self-upgrade by default, so the service can be stabilized before
 automatic upgrades are re-enabled.
+
+A package whose artifact name states another version than -Version is rejected.
+If the installation or the requested start fails, the previous folder is restored
+and the HostAgent services that were running are started again.
 
 Run from an elevated PowerShell session on the target host.
 
@@ -79,6 +87,17 @@ function Ensure-Property {
     if ($null -eq $Object.PSObject.Properties[$Name]) {
         $Object | Add-Member -NotePropertyName $Name -NotePropertyValue $Value
     }
+}
+
+function Set-PropertyValue {
+    param(
+        [Parameter(Mandatory = $true)] [pscustomobject]$Object,
+        [Parameter(Mandatory = $true)] [string]$Name,
+        [object]$Value
+    )
+
+    # Assigning a property that the settings file lacks throws, so add or replace it.
+    $Object | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force
 }
 
 function ConvertFrom-SecureStringToPlainText {
@@ -248,6 +267,30 @@ function Resolve-ServiceAccountName {
     return [string]$service.StartName
 }
 
+function Get-HostAgentServiceInstallPath {
+    param(
+        [string]$Name,
+        [switch]$RunningOnly
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        return ''
+    }
+
+    $escaped = $Name.Replace("'", "''")
+    $service = Get-CimInstance Win32_Service -Filter "Name='$escaped'" -ErrorAction SilentlyContinue
+    if ($null -eq $service -or ($RunningOnly -and $service.State -ne 'Running')) {
+        return ''
+    }
+
+    # The account reference may be another OMP service, whose settings do not fit HostAgent.
+    if ([string]$service.PathName -match '^\s*"?(?<path>[^"]+\\OpenModulePlatform\.HostAgent\.WindowsService\.exe)(?:["\s]|$)') {
+        return Split-Path -Parent $Matches['path']
+    }
+
+    return ''
+}
+
 function Test-BuiltInServiceAccount {
     param([string]$AccountName)
 
@@ -318,6 +361,18 @@ function Find-HostAgentPayloadDirectory {
     return $match.DirectoryName
 }
 
+function Get-HostAgentArtifactVersion {
+    param([Parameter(Mandatory = $true)][string]$FileName)
+
+    # Artifact packages are named module__app__packageType__target__version.zip. The
+    # name is the only version statement: every HostAgent build has the same file version.
+    if ($FileName -match '(?:^|__)omp[_-]hostagent__(?:.*__)?(?<version>\d[0-9A-Za-z.+-]*)\.zip$') {
+        return $Matches['version']
+    }
+
+    return ''
+}
+
 function Expand-HostAgentSource {
     param(
         [Parameter(Mandatory = $true)][string]$InputPath,
@@ -339,15 +394,29 @@ function Expand-HostAgentSource {
             return
         }
 
-        $nested = @()
-        $preferredArtifactName = "*omp_hostagent*__$VersionText.zip"
-        $nested += Get-ChildItem -LiteralPath $fullInputPath -Recurse -File -Filter $preferredArtifactName -ErrorAction SilentlyContinue
-        $nested += Get-ChildItem -LiteralPath $fullInputPath -Recurse -File -Filter 'OpenModulePlatform.HostAgent.WindowsService.zip' -ErrorAction SilentlyContinue
-        $nested += Get-ChildItem -LiteralPath $fullInputPath -Recurse -File -Filter '*omp_hostagent*.zip' -ErrorAction SilentlyContinue
-        $nested += Get-ChildItem -LiteralPath $fullInputPath -Recurse -File -Filter '*HostAgent*.zip' -ErrorAction SilentlyContinue
-        $candidate = $nested |
-            Sort-Object @{ Expression = { if ($_.Name -like $preferredArtifactName) { 0 } else { 1 } } }, FullName |
-            Select-Object -First 1
+        $nested = @(Get-ChildItem -LiteralPath $fullInputPath -Recurse -File -Filter '*HostAgent*.zip' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notlike '*Sentinel*' } |
+            Sort-Object FullName)
+        $versions = @($nested |
+            ForEach-Object { Get-HostAgentArtifactVersion -FileName $_.Name } |
+            Where-Object { $_ -ne '' } |
+            Select-Object -Unique)
+        if ($versions.Count -gt 0) {
+            $candidate = $nested |
+                Where-Object { (Get-HostAgentArtifactVersion -FileName $_.Name) -eq $VersionText } |
+                Select-Object -First 1
+            if ($null -eq $candidate) {
+                throw "HostAgent $VersionText was not found below '$fullInputPath'. Versions found: $($versions -join ', ')."
+            }
+        }
+        else {
+            $candidate = $nested |
+                Sort-Object @{ Expression = { if ($_.Name -eq 'OpenModulePlatform.HostAgent.WindowsService.zip') { 0 } else { 1 } } }, FullName |
+                Select-Object -First 1
+            if ($null -ne $candidate) {
+                Write-Warning "The name '$($candidate.Name)' does not state a version. Verify that the package holds HostAgent $VersionText."
+            }
+        }
 
         if ($null -ne $candidate) {
             Expand-HostAgentSource `
@@ -370,6 +439,11 @@ function Expand-HostAgentSource {
         throw "Source path must be a folder or zip file: $fullInputPath"
     }
 
+    $artifactVersion = Get-HostAgentArtifactVersion -FileName ([IO.Path]::GetFileName($fullInputPath))
+    if ($artifactVersion -ne '' -and $artifactVersion -ne $VersionText) {
+        throw "Artifact package '$fullInputPath' contains HostAgent $artifactVersion, not the requested version $VersionText."
+    }
+
     $unpack = Join-Path $WorkRoot ('unpack-' + [Guid]::NewGuid().ToString('N'))
     Expand-ZipToDirectory -ZipPath $fullInputPath -DestinationDirectory $unpack
     Expand-HostAgentSource `
@@ -384,7 +458,8 @@ function Resolve-SettingsSourceFile {
     param(
         [string]$ExplicitPath,
         [string]$Root,
-        [string]$TargetInstallPath
+        [string]$TargetInstallPath,
+        [string]$ReferenceInstallPath
     )
 
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
@@ -400,16 +475,30 @@ function Resolve-SettingsSourceFile {
         return $full
     }
 
-    $candidates = @()
-    if (Test-Path -LiteralPath $Root -PathType Container) {
-        $candidates += Get-ChildItem -LiteralPath $Root -Directory -Filter 'HostAgent-*' -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -ne $TargetInstallPath } |
-            Sort-Object LastWriteTimeUtc -Descending |
-            ForEach-Object { Join-Path $_.FullName 'appsettings.Production.json' }
-        $candidates += Join-Path (Join-Path $Root 'HostAgent') 'appsettings.Production.json'
+    foreach ($installPath in @($TargetInstallPath, $ReferenceInstallPath)) {
+        if (-not [string]::IsNullOrWhiteSpace($installPath)) {
+            $candidate = Join-Path $installPath 'appsettings.Production.json'
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                return $candidate
+            }
+        }
     }
 
-    foreach ($candidate in $candidates) {
+    if (Test-Path -LiteralPath $Root -PathType Container) {
+        $candidates = @(Get-ChildItem -LiteralPath $Root -Directory -Filter 'HostAgent-*' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch '\.(?:backup-\d{14}|staging-[0-9a-f]{32})$' } |
+            Sort-Object FullName |
+            ForEach-Object { Join-Path $_.FullName 'appsettings.Production.json' } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+        if ($candidates.Count -gt 1) {
+            throw "Several HostAgent settings files were found and no running service shows which one is current. Pass -SettingsSourcePath explicitly. Found: $($candidates -join ', ')"
+        }
+
+        if ($candidates.Count -eq 1) {
+            return $candidates[0]
+        }
+
+        $candidate = Join-Path (Join-Path $Root 'HostAgent') 'appsettings.Production.json'
         if (Test-Path -LiteralPath $candidate -PathType Leaf) {
             return $candidate
         }
@@ -448,6 +537,80 @@ function Resolve-ConfiguredCredentialStorePath {
     }
 
     return [IO.Path]::GetFullPath((Join-Path $SettingsDirectory $path))
+}
+
+function Resolve-AccountSid {
+    param([Parameter(Mandatory = $true)][string]$AccountName)
+
+    $name = $AccountName.Trim()
+
+    # sc.exe spellings of the built-in accounts do not all translate as NTAccount.
+    switch (($name -replace '^(?:\.|NT AUTHORITY)\\', '') -replace ' ', '') {
+        'LocalSystem' { return [Security.Principal.SecurityIdentifier]::new('S-1-5-18') }
+        'SYSTEM' { return [Security.Principal.SecurityIdentifier]::new('S-1-5-18') }
+        'LocalService' { return [Security.Principal.SecurityIdentifier]::new('S-1-5-19') }
+        'NetworkService' { return [Security.Principal.SecurityIdentifier]::new('S-1-5-20') }
+    }
+
+    # Windows cannot look up a virtual account before its service exists. Its SID
+    # is defined as the SHA-1 hash of the upper-case service name.
+    if ($name -match '^NT SERVICE\\(?<service>[^\\]+)$') {
+        $serviceNameBytes = [Text.Encoding]::Unicode.GetBytes($Matches['service'].ToUpperInvariant())
+        $sha1 = [Security.Cryptography.SHA1]::Create()
+        try {
+            $hash = $sha1.ComputeHash($serviceNameBytes)
+        }
+        finally {
+            $sha1.Dispose()
+        }
+
+        $subAuthorities = @(0, 4, 8, 12, 16 | ForEach-Object { [BitConverter]::ToUInt32($hash, $_) })
+        return [Security.Principal.SecurityIdentifier]::new('S-1-5-80-' + ($subAuthorities -join '-'))
+    }
+
+    if ($name.StartsWith('.\', [StringComparison]::Ordinal)) {
+        $name = $env:COMPUTERNAME + $name.Substring(1)
+    }
+
+    try {
+        return [Security.Principal.NTAccount]::new($name).Translate([Security.Principal.SecurityIdentifier])
+    }
+    catch {
+        throw "Service account '$name' could not be resolved to a Windows account, so the credential store cannot be protected."
+    }
+}
+
+function Set-RestrictedCredentialStoreAcl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [string]$ServiceAccountName
+    )
+
+    # The store uses machine-scope DPAPI, so the file ACL is the only thing that
+    # keeps other local accounts from decrypting it. A copy inherits the ACL of
+    # its folder. Unlike set-hostagent-credential-store.ps1, failure is fatal here.
+    $sids = @(
+        [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+        [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    )
+    if (-not [string]::IsNullOrWhiteSpace($ServiceAccountName)) {
+        $sids += Resolve-AccountSid -AccountName $ServiceAccountName
+    }
+
+    $acl = Get-Acl -LiteralPath $Path
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($rule in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) {
+        $acl.RemoveAccessRuleAll($rule)
+    }
+
+    foreach ($sid in $sids) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $sid,
+            [Security.AccessControl.FileSystemRights]::FullControl,
+            [Security.AccessControl.AccessControlType]::Allow))
+    }
+
+    Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
 function Update-HostAgentSettings {
@@ -494,19 +657,20 @@ function Update-HostAgentSettings {
         }
 
         Copy-Item -LiteralPath $sourceCredentialStorePath -Destination $stagedCredentialStorePath -Force
-        $hostAgent.CredentialStore.FilePath = $finalCredentialStorePath
+        Set-RestrictedCredentialStoreAcl -Path $stagedCredentialStorePath -ServiceAccountName $AccountName
+        Set-PropertyValue -Object $hostAgent.CredentialStore -Name 'FilePath' -Value $finalCredentialStorePath
     }
 
-    $hostAgent.ServiceName = $TargetServiceName
-    $hostAgent.Version = $TargetVersion
-    $hostAgent.RuntimeMode = 'Normal'
-    $hostAgent.TakeoverFromServiceName = ''
-    $hostAgent.SelfUpgrade.IsEnabled = $SelfUpgradeEnabled
-    $hostAgent.SelfUpgrade.ServiceNamePrefix = $Prefix
-    $hostAgent.SelfUpgrade.InstallRoot = $Root
+    Set-PropertyValue -Object $hostAgent -Name 'ServiceName' -Value $TargetServiceName
+    Set-PropertyValue -Object $hostAgent -Name 'Version' -Value $TargetVersion
+    Set-PropertyValue -Object $hostAgent -Name 'RuntimeMode' -Value 'Normal'
+    Set-PropertyValue -Object $hostAgent -Name 'TakeoverFromServiceName' -Value ''
+    Set-PropertyValue -Object $hostAgent.SelfUpgrade -Name 'IsEnabled' -Value $SelfUpgradeEnabled
+    Set-PropertyValue -Object $hostAgent.SelfUpgrade -Name 'ServiceNamePrefix' -Value $Prefix
+    Set-PropertyValue -Object $hostAgent.SelfUpgrade -Name 'InstallRoot' -Value $Root
 
     if (-not [string]::IsNullOrWhiteSpace($AccountName)) {
-        $hostAgent.SelfUpgrade.ServiceAccountName = $AccountName.Trim()
+        Set-PropertyValue -Object $hostAgent.SelfUpgrade -Name 'ServiceAccountName' -Value $AccountName.Trim()
     }
 
     $config | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $TargetSettingsPath -Encoding UTF8
@@ -647,6 +811,51 @@ function Wait-ServiceRunning {
     throw "Windows service '$Name' did not reach Running state within $TimeoutSeconds second(s)."
 }
 
+function Restore-PreviousHostAgent {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetName,
+        [Parameter(Mandatory = $true)][string]$TargetInstallPath,
+        [Parameter(Mandatory = $true)][string]$BackupPath,
+        [string[]]$RunningServiceNames = @()
+    )
+
+    # Every step reports its own failure as a warning, so the installation error
+    # still reaches the caller and the remaining steps still run.
+    try {
+        if (Test-ServiceExists -Name $TargetName) {
+            # The failed service must not compete at boot with the one restored below.
+            if ($RunningServiceNames.Count -gt 0 -and $RunningServiceNames -notcontains $TargetName) {
+                Invoke-ScChecked -Arguments @('config', $TargetName, 'start=', 'disabled') | Out-Null
+                Write-Warning "Disabled '$TargetName' because its installation did not complete."
+            }
+
+            Stop-ServiceIfRunning -Name $TargetName
+        }
+
+        if (Test-Path -LiteralPath $BackupPath -PathType Container) {
+            if (Test-Path -LiteralPath $TargetInstallPath) {
+                Remove-Item -LiteralPath $TargetInstallPath -Recurse -Force
+            }
+
+            Move-Item -LiteralPath $BackupPath -Destination $TargetInstallPath -Force
+            Write-Warning "Restored the previous installation in '$TargetInstallPath'."
+        }
+    }
+    catch {
+        Write-Warning "Could not restore the previous HostAgent installation. A backup may remain in '$BackupPath'. $($_.Exception.Message)"
+    }
+
+    foreach ($serviceName in $RunningServiceNames) {
+        try {
+            Start-Service -Name $serviceName
+            Wait-ServiceRunning -Name $serviceName
+        }
+        catch {
+            Write-Warning "Could not restart Windows service '$serviceName'. Start it manually. $($_.Exception.Message)"
+        }
+    }
+}
+
 if (-not (Test-IsAdministrator)) {
     throw 'This script must be run from an elevated PowerShell session.'
 }
@@ -675,6 +884,21 @@ if ([string]::IsNullOrWhiteSpace($resolvedServiceAccountName)) {
     throw 'Service account could not be resolved. Pass -ServiceAccountName explicitly.'
 }
 
+$settingsSourceFile = Resolve-SettingsSourceFile `
+    -ExplicitPath $SettingsSourcePath `
+    -Root $installRootFull `
+    -TargetInstallPath $targetInstallPath `
+    -ReferenceInstallPath (Get-HostAgentServiceInstallPath `
+        -Name $referenceService `
+        -RunningOnly:([string]::IsNullOrWhiteSpace($ReferenceServiceName)))
+Write-Host "Settings source: $settingsSourceFile"
+
+# Asked before anything is staged: -WhatIf is inherited by the file cmdlets, so
+# staging would be empty and its cleanup skipped.
+if (-not $PSCmdlet.ShouldProcess($targetInstallPath, "Install HostAgent $Version")) {
+    return
+}
+
 $workRoot = Join-Path ([IO.Path]::GetTempPath()) ('omp-hostagent-manual-' + [Guid]::NewGuid().ToString('N'))
 $stagingPath = $targetInstallPath + '.staging-' + [Guid]::NewGuid().ToString('N')
 $backupPath = $targetInstallPath + '.backup-' + [DateTimeOffset]::UtcNow.ToString('yyyyMMddHHmmss')
@@ -689,10 +913,6 @@ try {
         -VersionText $Version `
         -WorkRoot $workRoot
 
-    $settingsSourceFile = Resolve-SettingsSourceFile `
-        -ExplicitPath $SettingsSourcePath `
-        -Root $installRootFull `
-        -TargetInstallPath $targetInstallPath
     $targetSettingsPath = Join-Path $stagingPath 'appsettings.Production.json'
 
     Update-HostAgentSettings `
@@ -712,7 +932,12 @@ try {
         throw "HostAgent executable was not found after extraction: $executablePath"
     }
 
-    if ($PSCmdlet.ShouldProcess($targetInstallPath, "Install HostAgent $Version")) {
+    $runningServiceNames = @(Get-ExistingHostAgentServices -Prefix $servicePrefix |
+        Where-Object { $_.State -eq 'Running' } |
+        ForEach-Object { [string]$_.Name })
+    $switchCompleted = $false
+
+    try {
         if (Test-ServiceExists -Name $targetServiceName) {
             Stop-ServiceIfRunning -Name $targetServiceName
         }
@@ -734,19 +959,41 @@ try {
             -AccountPassword $ServiceAccountPassword `
             -NoDelayedAutoStartForCustomAccounts:$NoDelayedAutoStartForCustomAccounts
 
-        if ($DisableOtherHostAgentServices) {
-            Disable-OtherServices -Prefix $servicePrefix -TargetName $targetServiceName
-        }
-
         if ($StartService) {
+            if ($DisableOtherHostAgentServices) {
+                foreach ($runningServiceName in $runningServiceNames) {
+                    if ($runningServiceName -ne $targetServiceName) {
+                        Stop-ServiceIfRunning -Name $runningServiceName
+                    }
+                }
+            }
+
             Start-Service -Name $targetServiceName
             Wait-ServiceRunning -Name $targetServiceName
         }
+
+        $switchCompleted = $true
+    }
+    finally {
+        # Not a catch block: Ctrl+C during the password prompt or the start wait
+        # must also bring the previous service back.
+        if (-not $switchCompleted) {
+            Restore-PreviousHostAgent `
+                -TargetName $targetServiceName `
+                -TargetInstallPath $targetInstallPath `
+                -BackupPath $backupPath `
+                -RunningServiceNames $runningServiceNames
+        }
+    }
+
+    # Disabled last, so a failed start never leaves the host without a HostAgent
+    # that starts at boot.
+    if ($DisableOtherHostAgentServices) {
+        Disable-OtherServices -Prefix $servicePrefix -TargetName $targetServiceName
     }
 
     Write-Host "Installed HostAgent $Version as $targetServiceName"
     Write-Host "Install path: $targetInstallPath"
-    Write-Host "Settings source: $settingsSourceFile"
     Write-Host "Self-upgrade enabled: $([bool]$EnableSelfUpgrade)"
 }
 finally {

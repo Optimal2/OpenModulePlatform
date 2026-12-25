@@ -2,6 +2,7 @@
 using OpenModulePlatform.Service.ExampleServiceAppModule.Models;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Options;
+using System.Text.Json;
 
 namespace OpenModulePlatform.Service.ExampleServiceAppModule.Services;
 
@@ -73,7 +74,22 @@ public sealed class ExampleServiceAppModuleWorkerEngine
 
                 if (now >= _nextConfigRefreshUtc)
                 {
-                    var refresh = await _configService.RefreshAsync(appInstanceId, stoppingToken);
+                    ExampleServiceAppModuleConfigService.RefreshResult refresh;
+                    try
+                    {
+                        refresh = await _configService.RefreshAsync(appInstanceId, stoppingToken);
+                    }
+                    catch (JsonException ex)
+                    {
+                        // ConfigJson is free text edited by an administrator. Stay inactive and
+                        // read it again on the next refresh, so a correction needs no restart.
+                        _log.LogError(
+                            ex,
+                            "The assigned configuration is not valid JSON for this service app. AppInstanceId={AppInstanceId}",
+                            appInstanceId);
+                        refresh = new ExampleServiceAppModuleConfigService.RefreshResult(null, null, "config_invalid");
+                    }
+
                     _runtime = refresh.Runtime;
                     _config = refresh.Config;
                     _nextConfigRefreshUtc = now.AddSeconds(

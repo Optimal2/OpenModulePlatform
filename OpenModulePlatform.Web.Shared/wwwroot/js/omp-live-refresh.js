@@ -30,6 +30,9 @@
 //     listeners benefit too. It closes again when the top bar takes over.
 //   * Fallback polling per subscription runs only while no live transport is
 //     up, is visibility-aware, and stops the moment push comes back.
+//   * When a live transport comes (back) up after a period without one, every
+//     subscription gets one debounced refresh with source 'fallback', also
+//     when it has no fallback polling: missed events are not replayed.
 (() => {
     'use strict';
 
@@ -142,11 +145,11 @@
         return String(payloadModule || '').toLowerCase() === subscription.module;
     }
 
-    function scheduleSubscriptionRefresh(subscription, detail) {
+    function scheduleSubscriptionRefresh(subscription, source, detail) {
         window.clearTimeout(subscription.debounceTimer);
         subscription.debounceTimer = window.setTimeout(() => {
             subscription.debounceTimer = 0;
-            invokeRefresh(subscription, { source: 'push', detail: detail || null });
+            invokeRefresh(subscription, { source: source, detail: detail || null });
         }, subscription.debounceMs);
     }
 
@@ -164,7 +167,7 @@
         const detail = event && event.detail ? event.detail : {};
         subscriptions.forEach((subscription) => {
             if (subscriptionMatches(subscription, detail.category, detail.payload)) {
-                scheduleSubscriptionRefresh(subscription, detail);
+                scheduleSubscriptionRefresh(subscription, 'push', detail);
             }
         });
     }
@@ -242,6 +245,13 @@
 
         if (subscription.lastLive === state.live && subscription.lastTransport === state.transport) {
             return;
+        }
+
+        // Events dispatched while no transport was up are never replayed, and the
+        // fallback timer stops now, so catch up once. A push refresh that is
+        // already pending reads the same server state and is left alone.
+        if (state.live && subscription.lastLive === false && !subscription.debounceTimer) {
+            scheduleSubscriptionRefresh(subscription, 'fallback', null);
         }
 
         subscription.lastLive = state.live;

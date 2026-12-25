@@ -2,8 +2,9 @@
 
 ## Convenience Wrappers
 
-Every OMP-compatible repository exposes the same command files in
-`scripts\omp`:
+OMP-compatible repositories normally expose the same command files in
+`scripts\omp`; a repository that does not carry the shared bump and build
+scripts may expose only `export-universal-package.cmd`:
 
 ```text
 bump-version.cmd
@@ -94,7 +95,10 @@ troubleshooting; such a build is stamped `sourceDirty=true`. "Clean" means the
 release tooling's content questions (`git diff --name-only`, `--cached`, and
 `git ls-files --others --exclude-standard`) find nothing, in the repository
 itself and in every sibling repository behind `sharedDependencies` that a
-component published in this build compiles against.
+component published in this build compiles against. In a sibling, the check
+covers the shared project folder and what its build reads from elsewhere in that
+repository: linked source, referenced projects, and repository-wide MSBuild and
+NuGet files such as `Directory.Build.props` and `global.json`.
 
 Use `validate-module-definitions.ps1` before packaging or in CI to catch
 manifest/module-definition version drift and stale embedded SQL content. If you
@@ -124,16 +128,20 @@ $validatorIdentity.cacheKey
 ```
 
 The JSON object contains `platformRoot`, `headCommit`, `contentSha256` and
-`cacheKey`. The content hash covers both validator scripts and every source file
-under `tools/ModuleSqlGuard/`, including uncommitted and untracked changes;
-generated `bin/` and `obj/` content is excluded. `cacheKey` also binds the
-resolved checkout and HEAD. A missing input or unreadable git answer is an
+`cacheKey`. The content hash covers the validator, identity and support scripts,
+every source file of `tools/ModuleSqlGuard/` and of the projects it references,
+the files those projects include from elsewhere, and the root
+`Directory.Build.props`, `Directory.Build.targets`, `Directory.Packages.props`
+and `global.json`, including uncommitted and untracked changes. `bin/`, `obj/`
+and `artifacts/` directly below a project folder and all dot-folders are
+excluded. `cacheKey` also binds the resolved checkout and HEAD. A missing input or unreadable git answer is an
 error, never an empty identity.
 
 Use `validate-component-versions.ps1` in CI or before packaging to catch
 manifest drift that would produce mismatched or unbuildable artifacts. It
-validates the `omp-components.json` manifest only; it does **not** enforce
-assembly version because `Directory.Build.props` intentionally pins assembly
+validates the `omp-components.json` manifest and also runs repository checks such
+as embedded SQL freshness and line endings; `docs/VALIDATOR_CHECKS.md` has the
+full list of checks. It does **not** enforce assembly version because `Directory.Build.props` intentionally pins assembly
 version to `0.1.0` for all projects. OMP artifact identity comes from the
 manifest component version plus SHA-256 content hash, not from assembly
 version.
@@ -147,11 +155,12 @@ consumer-side "Check 14" cross-repository cascade guard. Consumer repositories
 (that build shared OMP projects such as `OpenModulePlatform.Web.Shared` from
 this sibling repository) declare `sharedDependencies` in their own
 `omp-components.json` and call this script from their
-`scripts/validate-component-versions.ps1`; the recorded `treeId` is git's tree
+`scripts/omp/validate-component-versions.ps1`; the recorded `treeId` is git's tree
 object id for the shared project directory and acts as a lockfile. When the
-shared tree moves, every listed consumer component must be bumped and the tree
-id re-recorded in the same change (`-UpdateSharedDependencies`), or the host
-rejects the consumer artifact at import.
+shared tree moves, first bump every listed consumer component and then re-record
+the tree id in the same change (`-UpdateSharedDependencies`), or the host rejects
+the consumer artifact at import. A tree id that is re-recorded without the bumps
+is an error.
 
 ```powershell
 # CI should pass -Strict so "could not be checked" fails instead of passing silently
@@ -172,7 +181,7 @@ rejects the consumer artifact at import.
   `build/OpenModulePlatform.DeterministicStaticWebAssets.targets` from its root
   `Directory.Build.targets`.
 
-The consumer's `scripts/validate-component-versions.ps1` calls Check 15 from the
+The consumer's `scripts/omp/validate-component-versions.ps1` calls Check 15 from the
 OpenModulePlatform checkout. The comparison uses SHA-256 over text with normalized
 line endings. A BOM or a missing or extra trailing newline still changes the hash.
 The resolver tries `-PlatformRepositoryRoot`, `$env:OMP_PLATFORM_ROOT`,
@@ -243,8 +252,8 @@ GitHub Actions checks out only the platform repository and runs the script tests
 with fixtures. Consumer propagation is not measured in CI because the workflow
 does not run `scripts/local-ci.ps1`.
 
-What `validate-component-versions.ps1` protects against (the list below describes
-that script, not the Check 14 guard above):
+What `validate-component-versions.ps1` protects against, among other things (the
+list below describes that script, not the Check 14 guard above):
 
 - A component `projectPath` that is missing or does not contain a `.csproj`
   file. This catches renamed/moved projects before packaging fails.
@@ -355,9 +364,16 @@ Examples:
   -OutputPath E:\Packages\opendocviewer__customer-test__20260525.zip
 ```
 
+The component key in `-ArtifactConfigurationFile` must exist in the manifest;
+otherwise the build fails. Configuration for a component that is not selected in
+the run gives a warning and is not used. Configuration cannot be added to an
+artifact package that is reused, so pass `-BuildArtifacts` when the package already
+exists.
+
 The optional host profile is JSON and can provide `targetHostProfile`,
 `artifactConfigurationFiles`, `hostConfigurationFiles`, `configOverlayFiles`,
-`widgetFiles`, `widgetDataFiles`, and `modules`.
+`widgetFiles`, `widgetDataFiles`, and `modules`. `targetHostProfile` is required
+unless you pass `-TargetHostProfile`.
 
 Use `modules.<moduleKey>` when one shared host profile contains values for many
 modules. The exporter applies only the segments that match module keys owned by
@@ -383,9 +399,9 @@ repository-local module cache `<repoRoot>/.psmodules` (gitignored):
 `pester-bootstrap.ps1` restores the exact version from PSGallery when the
 cache is empty and prepends the cache to the current process's `PSModulePath`
 only — a machine without any global Pester, or with a divergent one (Windows
-carries 3.4.0 inbox), runs the suites identically. The runner is invoked via
-`powershell.exe` because one suite spawns child `powershell.exe` processes as
-a Windows requirement; the pin concerns the Pester module, not the engine. Shared per-suite harness code lives in
+carries 3.4.0 inbox), runs the suites identically. The runner can be invoked
+with `powershell.exe` or `pwsh`, and its child processes run under the same engine
+as the caller; the pin concerns the Pester module, not the engine. Shared per-suite harness code lives in
 `tests/*.TestHelpers.ps1` and is dot-sourced from each `Describe` block's
 `BeforeAll` (Pester 6 runs containers in a separate session state, so
 file-scope functions and variables are not visible inside `It` blocks). Exit
@@ -548,7 +564,8 @@ their payloads. `compare-artifact-payload-files.ps1` is available for a focused
 artifact-to-artifact comparison when a single artifact identity is suspected.
 
 `merge-universal-package-objects.ps1`, `publish-all.ps1 -CleanOutput`,
-`scripts/dev/test-deterministic-web-publish.ps1` and
+`scripts/dev/test-deterministic-web-publish.ps1`,
+`scripts/deployment/build-fresh-install-package.ps1` and
 `scripts/deployment/package-hostagent-first.ps1` delete their output folder and
 create it again. Before the delete they call `Assert-SafeToClean.ps1`, which
 refuses a drive root, a git repository root, a folder containing this
@@ -584,11 +601,14 @@ the switch every version is included. That helper is intended for validation
 and developer packaging. Normal repository builds should still use
 `build-universal-package.cmd` or `export-universal-package.ps1`.
 
-Host scoping: without `-TargetHostProfile` both exporters produce a GLOBAL,
-host-agnostic package and exclude `host-configs/` and `config-overlays/` by
-policy. Host configurations are exact-host objects; config overlays can be
-exact-host or installation-wide (`AllHosts`), but global exporter mode omits both
-scopes. `export-universal-package.ps1` also fails the build when
-`-HostConfigurationFile`/`-ConfigOverlayFile` is passed without a target host
-profile. Pass `-TargetHostProfile` (and optionally `-HostProfilePath`) to build a
-host-specific package that includes that host's objects.
+Host scoping: `export-universal-object-root.ps1` without `-TargetHostProfile`, and
+`export-universal-package.ps1` with neither `-TargetHostProfile` nor
+`-HostProfilePath`, produce a GLOBAL, host-agnostic package and exclude
+`host-configs/` and `config-overlays/` by policy. Host configurations are
+exact-host objects; config overlays can be exact-host or installation-wide
+(`AllHosts`), but global exporter mode omits both scopes.
+`export-universal-package.ps1` also fails the build when
+`-HostConfigurationFile`/`-ConfigOverlayFile` is passed with neither of those
+parameters. To build a host-specific package that includes that host's objects,
+pass `-TargetHostProfile` to either exporter, or `-HostProfilePath` to
+`export-universal-package.ps1`.

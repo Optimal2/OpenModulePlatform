@@ -96,10 +96,11 @@ described below apply unchanged to those real consumers.
   module definitions. Overlay model documented in `docs/CONFIG_OVERLAYS.md`;
   applied at deploy by HostAgent (`ArtifactConfigurationFileWriter.cs`,
   `WebAppDeploymentService.cs`).
-- **Divergences:** every app binds section `"Portal"`
-  (`OpenModulePlatform.Portal/Program.cs:24`) although
+- **Divergences:** every web app in this repository except Auth binds section
+  `"Portal"` (`OpenModulePlatform.Portal/Program.cs`) although
   `WebAppOptions.DefaultSectionName = "WebApp"`
-  (`OpenModulePlatform.Web.Shared/Options/WebAppOptions.cs:75`); a second,
+  (`OpenModulePlatform.Web.Shared/Options/WebAppOptions.cs:75`); Auth binds the
+  default `"WebApp"` section (`OpenModulePlatform.Auth/Program.cs`); a second,
   parallel runtime-settings layer exists in the database (`omp.config_settings`
   via `OpenModulePlatform.Web.Shared/Services/OmpConfigurationService.cs:8`);
   the Bootstrapper keeps its own non-IConfiguration `BootstrapConfig` model.
@@ -226,13 +227,14 @@ described below apply unchanged to those real consumers.
   `RazorPages/appsettings.Development.json`; gitignored
   `appsettings.Local.json` (`.gitignore:14`). No env vars are read in repo
   code; no site-config JS.
-- **IOptions usage:** `services.Configure<AdventureWorksOptions>(GetSection("AdventureWorks"))`
-  (`RazorPages/Program.cs:39`); `WebAppOptions` via
-  `AddOmpWebDefaults("Portal")` (`RazorPages/Program.cs:11`).
-  `IOptions<T>` in most consumers but `IOptionsMonitor<AdventureWorksOptions>`
-  in a singleton (`Services/AdventureWorksPathMapper.cs:8-22`) — two
-  consumption patterns for one options type.
-- **Validation:** none for `AdventureWorksOptions`.
+- **IOptions usage:** `AddOptions<AdventureWorksOptions>().Bind(...).ValidateOnStart()`
+  (`RazorPages/Program.cs`); `WebAppOptions` via
+  `AddOmpWebDefaults("Portal")` (`RazorPages/Program.cs`).
+  `IOptions<T>` in most consumers; the singleton
+  `Services/AdventureWorksPathMapper.cs` deliberately uses
+  `IOptionsMonitor<AdventureWorksOptions>` to observe configuration reloads.
+- **Validation:** `IValidateOptions<AdventureWorksOptions>`
+  (`Services/AdventureWorksOptionsValidator.cs`) with `ValidateOnStart()`.
 - **Connection strings:** `ConnectionStrings:OmpDb` via the OMP shared
   `SqlConnectionFactory`; optional legacy `AdventureWorksDb` read directly
   with a fail-fast guard (`Services/AdventureWorksDataStore.cs:23-27`).
@@ -245,11 +247,11 @@ described below apply unchanged to those real consumers.
   configuration contract HostAgent overlays must satisfy
   (`adventure_works.module-definition.json:240-277`); AGENTS.md
   codifies that host-specific config comes from overlays, not hardcoded values.
-- **Divergences:** direct `IConfiguration` reads bypass the options class in
-  `Services/AdventureWorksImageService.cs:431-432` (`WebImageRootPrefix` is
-  not even declared on the options class); three-layer image-root resolution
-  (DB setting → config keys → hardcoded fallback `"Images"`,
-  `AdventureWorksImageService.cs:426-447`).
+- **Divergences:** `RazorPages/Program.cs` reads the upload limit directly from
+  configuration, because it is needed before the host is built; layered
+  image-root resolution in `Services/AdventureWorksImageService.cs` (DB settings
+  and the options `WebImageRootPrefix`/`ImageRootPrefix`, with the hardcoded
+  fallback `"Images"` in Development only).
 
 ### Tailwind (.NET 10, OMP module)
 
@@ -279,10 +281,8 @@ described below apply unchanged to those real consumers.
   (`tailwind.module-definition.json:33-50`) — the overlay replaces the
   whole file; module SQL disables legacy `appsettings.Production.json`
   overlays (`Sql/01_initialize_tailwind_metadata.sql:65-94`).
-- **Divergences:** orphaned keys — `ZebraConfig:BackupRetentionCount/Days`
-  (`appsettings.json:81-82`) have no matching properties on
-  `ZebraConfigOptions`; one direct `GetSection("Portal").Get<WebAppOptions>()`
-  for startup logging (`Program.cs:75`) bypasses DI.
+- **Divergences:** one direct `GetSection("Portal").Get<WebAppOptions>()`
+  for startup logging (`Program.cs`) bypasses DI.
 
 ### Globex (.NET 10, OMP module)
 
@@ -292,40 +292,32 @@ described below apply unchanged to those real consumers.
   (`scripts/deployment/install-globex.ps1:704-705`); committed sample psd1
   (`scripts/deployment/globex.config.sample.psd1`) + gitignored
   `*.local.psd1` (`.gitignore:29`).
-- **IOptions usage:** `services.Configure<T>` for `BackendOptions`
-  (`Globex.Backend/Program.cs:21`), `BackendClientOptions`
-  (`Globex.Web/Program.cs:32`), and `SqlServerOptions`/`WorkOrderOptions`/
-  `OmpDatabaseOptions` (`Globex.Application/DependencyInjection/GlobexApplicationServiceCollectionExtensions.cs:14-19`);
+- **IOptions usage:** `AddOptions<T>()` for `SqlServerOptions`,
+  `WorkOrderOptions`, `OmpDatabaseOptions` and `WorkerOptions`
+  (`Globex.Application/DependencyInjection/GlobexApplicationServiceCollectionExtensions.cs`)
+  and for `ServiceLogOptions` and `MLLPerformanceOptions`
+  (`Globex.Web/Program.cs`);
   `WebAppOptions` via `AddOmpWebDefaults("Portal")`
-  (`Globex.Web/Program.cs:17`). `IOptions<T>` only.
-- **Validation:** none — misconfiguration surfaces as
-  `InvalidOperationException` at first connection
-  (`Globex.Application/Services/SqlConnectionFactory.cs:25-33`).
+  (`Globex.Web/Program.cs`). `IOptions<T>` only.
+- **Validation:** `ValidateOnStart()` on all six options classes.
 - **Connection strings:** `ConnectionStrings:OmpDb` copied into
   `OmpDatabaseOptions` (`GlobexApplicationServiceCollectionExtensions.cs:18`);
   per-catalog strings composed from `SqlServer:HostConnectionString` via
   `SqlConnectionStringBuilder.InitialCatalog`
   (`Globex.Application/Services/SqlConnectionFactory.cs:23-41`); installer
   builds the production string from psd1 (`install-globex.ps1:214`).
-- **Secrets:** committed files clean; **risk on disk:** a gitignored local
-  deployment profile can hold a plaintext production service-account password,
-  and the same profile can set `IncludeConfigInPackage = $true`, which would
-  bundle that profile — password included — into a release zip. Keep the flag
-  false for any profile carrying credentials.
+- **Secrets:** committed files clean; a gitignored local deployment profile can
+  hold a plaintext production service-account password. The packaging script
+  refuses `IncludeConfigInPackage = $true` when the profile contains non-empty
+  secret values.
 - **Options classes:** `OmpDatabaseOptions`, `SqlServerOptions`,
-  `WorkOrderOptions`, `BackendOptions`, `BackendClientOptions` — consistent
-  `XxxOptions` naming, but section names do not mirror class names
-  (`"Backend"` binds two different classes in the two apps).
+  `WorkOrderOptions`, `WorkerOptions`, `MLLPerformanceOptions`,
+  `ServiceLogOptions` — consistent `XxxOptions` naming.
 - **Overlay relationship:** full OMP module (`omp-components.json:5-38`,
   `globex.module-definition.json`), but runtime config is delivered by the
   installer writing `appsettings.Production.json`, not by HostAgent overlays.
-- **Divergences:** stale HTTP config — the backend Kestrel API was removed but
-  `BackendClientOptions.BaseUrl = http://localhost:5088`
-  (`Globex.Web/Options/BackendClientOptions.cs:5`) and dependent health
-  checks remain; **hardcoded customer URLs and test data in C#**
-  (`Globex.Web/Pages/MLLPerformance/Index.cshtml.cs:23-28,41-49`);
-  `Configuration["key"]` read deep in a page model (`Index.cshtml.cs:118`);
-  dead DI overload (`GlobexApplicationServiceCollectionExtensions.cs:24-33`).
+- **Divergences:** runtime config is installer-written; the user-name resolver
+  reads one `configuration["key"]` directly, for a Development-only UI-test user.
 
 ### ODVGateway (.NET 10 minimal API, OMP module, no database)
 
@@ -420,7 +412,7 @@ described below apply unchanged to those real consumers.
 | Northwind | appsettings + Dev + Local.json | `XxxOptions` + `IOptions<T>` | Yes — `IValidateOptions` + `ValidateOnStart` | `OmpDb` via factory taking the resolved string | None committed | Consumer (overlays not committed) |
 | AdventureWorks | root-linked appsettings + Dev + Local.json | `XxxOptions`; mixed `IOptions<T>`/`IOptionsMonitor<T>` | ~~None~~ -> **Yes** - `IValidateOptions` + `ValidateOnStart` in `RazorPages/Program.cs` (2026-08-27) | `OmpDb` shared factory + legacy direct read | None committed | Consumer; contract documented in module definition |
 | Tailwind | appsettings template + Dev; HostAgent-generated production file | `XxxOptions` + `SectionName` consts + `IOptions<T>` | Yes — `Validate(...)` + `ValidateOnStart` | Named indirection (`ConnectionStringName`) | None committed | Full overlay replacement of appsettings.json |
-| Globex | appsettings + Dev, psd1, generated Production.json | `XxxOptions` + `IOptions<T>` | ~~None~~ -> **Yes** - four `ValidateOnStart` registrations in `Globex.Application/DependencyInjection/GlobexApplicationServiceCollectionExtensions.cs` (2026-08-27) | `OmpDb` → options; per-catalog composition | Plaintext password in gitignored prod psd1 that `IncludeConfigInPackage=$true` may bundle | None at runtime (installer-written config) |
+| Globex | appsettings + Dev, psd1, generated Production.json | `XxxOptions` + `IOptions<T>` | ~~None~~ -> **Yes** - four `ValidateOnStart` registrations in `Globex.Application/DependencyInjection/GlobexApplicationServiceCollectionExtensions.cs` (2026-08-27) | `OmpDb` → options; per-catalog composition | None committed; gitignored local psd1 can hold a plaintext password, and packaging refuses to bundle it | None at runtime (installer-written config) |
 | ODVGateway | appsettings + Dev + generated Smoke | Single root `XxxOptions` + nested; startup snapshot + `IOptionsMonitor<T>` | Manual (trusted roots only) | None (no DB) | None committed | Site-local appsettings via overlays |
 | OpenDocViewer | executable JS config + site config merge, dotenv (log servers), vite env, URL params | Central accessor + typed getters (JS analog) | Normalizing getters with clamps | None (endpoint URLs instead) | Placeholder token only; real token via service env | Receives `odv.site.config.js` as artifact config file |
 | AgentDocMap | CLI args only | Plain options object (JS) | Manual CLI validation | None | None | None |
@@ -443,12 +435,12 @@ Key divergences:
    (Fabrikam, Tailwind, AdventureWorks, Northwind) vs
    installer-written `appsettings.Production.json` (Contoso, Globex, OMP
    services via Bootstrapper).
-3. **Raw `IConfiguration` reads deep in services** bypass the options pattern
-   in AdventureWorks (`AdventureWorksImageService.cs:431-432`) and Globex
-   (`Pages/MLLPerformance/Index.cshtml.cs:118`).
-4. **Globex is the largest outlier:** stale backend HTTP config, hardcoded
-   customer URLs/test data in C#, and a password-bearing psd1 that may be
-   bundled into packages.
+3. **Raw `IConfiguration` reads in services** are few in AdventureWorks and
+   Globex: AdventureWorks reads its legacy connection string that way
+   (`Services/AdventureWorksDataStore.cs`), and the Globex user-name resolver
+   reads a Development-only UI-test user.
+4. **Globex still gets its runtime config from the installer**
+   (`appsettings.Production.json`), not from HostAgent overlays.
 5. **Naming split is deliberate in OMP** (`XxxOptions` web vs `XxxSettings`
    services) but accidental elsewhere (`ContosoRuntimeSettings` outlier).
 6. **The two JS repos use entirely different models** (executable merged JS
@@ -523,14 +515,15 @@ the pattern new OMP modules (examples, shared helpers) already teach.
 
 ### OpenModulePlatform (Medium)
 
-- Current: ~~only `WebAppOptions` validated;~~ `"Portal"` section used everywhere
-  although `DefaultSectionName = "WebApp"`; dual runtime-settings layer
+- Current: ~~only `WebAppOptions` validated;~~ `"Portal"` section used by every
+  web app in this repository except Auth (which binds `"WebApp"`) although
+  `DefaultSectionName = "WebApp"`; dual runtime-settings layer
   (`omp.config_settings`).
 - Migration: ~~extend `ValidateOnStart` coverage to `OmpAuthOptions`,
   `HostAgentSettings` and `WorkerManagerSettings`;~~ **done (2026-08-27), and
-  `WorkerProcessSettings` was added as well.** Remaining: document the
-  `"Portal"` section name as the de-facto standard (or align the default);
-  document when `omp.config_settings` should be preferred over appsettings.
+  `WorkerProcessSettings` was added as well.** Remaining: choose one
+  section name (Auth, Contoso, Fabrikam and Northwind use `"WebApp"`; the other
+  web apps use `"Portal"`); document when `omp.config_settings` should be preferred over appsettings.
 - Priority: Medium.
 
 ### Contoso (Medium)
@@ -566,36 +559,34 @@ the pattern new OMP modules (examples, shared helpers) already teach.
   or a generated overlay) so each host only carries host-specific overrides.
 - Priority: Low.
 
-### AdventureWorks (Medium)
+### AdventureWorks (Done)
 
 - Current: ~~no validation;~~ `RazorPages/Program.cs` validates on start
-  (2026-08-27); `WebImageRootPrefix` read via raw `IConfiguration`
-  and absent from the options class; mixed `IOptions`/`IOptionsMonitor`.
-- Migration: ~~add `ValidateOnStart()` for `AdventureWorksOptions`;~~ done. Move all
-  `AdventureWorks:*` keys onto the options class; standardize on
-  `IOptionsMonitor` for singletons or `IOptions` elsewhere.
-- Priority: Medium.
+  (2026-08-27); `WebImageRootPrefix` is on the options class and validated;
+  scoped services use `IOptions<T>` and the singleton path mapper deliberately
+  uses `IOptionsMonitor<T>`.
+- Migration: done.
+- Priority: Low.
 
 ### Tailwind (Low)
 
-- Current: near-exemplary; orphaned `ZebraConfig:BackupRetention*` keys;
-  one direct `GetSection(...).Get<WebAppOptions>()` for startup logging.
-- Migration: implement or remove the orphaned retention keys; route the
-  startup-log read through injected options.
+- Current: near-exemplary; the `ZebraConfig:BackupRetention*` keys are
+  implemented and validated; one direct `GetSection(...).Get<WebAppOptions>()`
+  for startup logging.
+- Migration: route the startup-log read through injected options.
 - Priority: Low.
 
-### Globex (High)
+### Globex (Low)
 
-- Current: stale backend HTTP client config; hardcoded customer URLs and test
-  data in C#; deep `Configuration["key"]` read; ~~no validation~~ (four
-  `ValidateOnStart` registrations landed, verified 2026-08-27); password-bearing
-  prod psd1 combined with `IncludeConfigInPackage = $true`.
-- Migration: remove the dead `BackendClientOptions`/health-check config; move
-  external-system links/credentials and patient data into config sections bound to options
-  and supplied by overlays (customer values out of C#); ~~add
-  `ValidateOnStart()`~~ (done); delete the dead DI overload; ensure secret-bearing
-  psd1 files are excluded from packages.
-- Priority: High (customer data in source + packaging password risk).
+- Done: the stale backend HTTP client config and the dead DI overload are
+  removed; the MLL page reads its links and patients from
+  `MLLPerformanceOptions` instead of C# constants; options are validated with
+  `ValidateOnStart`; the packaging script refuses
+  `IncludeConfigInPackage = $true` when the config contains secret values.
+- Remaining: runtime config is still installer-written
+  (`appsettings.Production.json`); the user-name resolver reads a
+  Development-only UI-test user directly from configuration.
+- Priority: Low.
 
 ### ODVGateway (Low)
 

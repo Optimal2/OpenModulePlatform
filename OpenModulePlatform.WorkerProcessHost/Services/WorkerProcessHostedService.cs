@@ -68,8 +68,9 @@ public sealed class WorkerProcessHostedService : BackgroundService
                 _settings.WorkerTypeKey);
         }
         // This is the worker process boundary: unexpected module startup or runtime
-        // failures must be logged and converted to a non-zero process exit code.
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        // failures must be logged and converted to a non-zero process exit code. That
+        // includes a cancellation nobody requested here, such as a module's own timeout.
+        catch (Exception ex)
         {
             Environment.ExitCode = 1;
 

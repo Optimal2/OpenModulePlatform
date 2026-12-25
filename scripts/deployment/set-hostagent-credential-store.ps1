@@ -98,49 +98,89 @@ function Protect-Password {
     }
 }
 
-function Set-RestrictedCredentialStoreAcl {
-    param(
-        [Parameter(Mandatory = $true)] [string]$Path,
-        [Parameter(Mandatory = $true)] [string]$ServiceAccountName
-    )
+function Resolve-ServiceAccountSid {
+    param([Parameter(Mandatory = $true)] [string]$AccountName)
 
-    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
-        return
+    $trimmed = $AccountName.Trim()
+    $wellKnownType = switch ($trimmed) {
+        'LocalSystem' { [Security.Principal.WellKnownSidType]::LocalSystemSid }
+        'LocalService' { [Security.Principal.WellKnownSidType]::LocalServiceSid }
+        'NetworkService' { [Security.Principal.WellKnownSidType]::NetworkServiceSid }
+    }
+    if ($null -ne $wellKnownType) {
+        return [Security.Principal.SecurityIdentifier]::new($wellKnownType, $null)
+    }
+
+    # Windows services accept .\name for a local account; name lookup does not.
+    if ($trimmed.StartsWith('.\', [StringComparison]::Ordinal)) {
+        $trimmed = [Environment]::MachineName + '\' + $trimmed.Substring(2)
     }
 
     try {
-        $item = Get-Item -LiteralPath $Path -ErrorAction Stop
-        $acl = Get-Acl -LiteralPath $item.FullName
+        return [Security.Principal.NTAccount]::new($trimmed).Translate([Security.Principal.SecurityIdentifier])
+    }
+    catch {
+        throw "Service account '$trimmed' could not be resolved to a Windows account. Nothing was changed. $($_.Exception.Message)"
+    }
+}
+
+function Set-RestrictedCredentialStoreAcl {
+    param(
+        [Parameter(Mandatory = $true)] [string]$Path,
+        [Parameter(Mandatory = $true)] [Security.Principal.SecurityIdentifier]$ServiceAccountSid
+    )
+
+    try {
+        # Read and write the access section only: writing the owner back fails
+        # when another account owns the path. .NET Framework has instance methods,
+        # .NET has them in an extension class.
+        $sections = [Security.AccessControl.AccessControlSections]::Access
+        $aclExtensions = 'System.IO.FileSystemAclExtensions' -as [type]
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        $acl = if ($null -eq $aclExtensions) {
+            $item.GetAccessControl($sections)
+        }
+        else {
+            $aclExtensions::GetAccessControl($item, $sections)
+        }
         $acl.SetAccessRuleProtection($true, $false)
 
         $inheritanceFlags = if ($item.PSIsContainer) {
             [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
         }
         else {
+            # The directory can be the HostAgent install folder with grants of its
+            # own; the store file must hold exactly the accounts below.
+            foreach ($existingRule in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) {
+                $acl.RemoveAccessRuleAll($existingRule)
+            }
             [Security.AccessControl.InheritanceFlags]::None
         }
-        $propagationFlags = [Security.AccessControl.PropagationFlags]::None
-        $accessControlType = [Security.AccessControl.AccessControlType]::Allow
-        $identities = @(
-            'BUILTIN\Administrators',
-            'NT AUTHORITY\SYSTEM',
-            $ServiceAccountName.Trim()
-        ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
 
+        $identities = @(
+            [Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null),
+            [Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::LocalSystemSid, $null),
+            $ServiceAccountSid
+        )
         foreach ($identity in $identities) {
             $rule = [Security.AccessControl.FileSystemAccessRule]::new(
                 $identity,
                 [Security.AccessControl.FileSystemRights]::FullControl,
                 $inheritanceFlags,
-                $propagationFlags,
-                $accessControlType)
+                [Security.AccessControl.PropagationFlags]::None,
+                [Security.AccessControl.AccessControlType]::Allow)
             $acl.SetAccessRule($rule)
         }
 
-        Set-Acl -LiteralPath $item.FullName -AclObject $acl
+        if ($null -eq $aclExtensions) {
+            $item.SetAccessControl($acl)
+        }
+        else {
+            $aclExtensions::SetAccessControl($item, $acl)
+        }
     }
     catch {
-        Write-Warning "Could not restrict ACLs on credential-store path '$Path'. Review permissions manually. $($_.Exception.Message)"
+        throw "Could not restrict access to credential-store path '$Path'. The credential was not written. $($_.Exception.Message)"
     }
 }
 
@@ -151,7 +191,7 @@ function Get-UtcTimestampText {
 function Resolve-PathText {
     param(
         [string]$Value,
-        [Parameter(Mandatory = $true)] [string]$Fallback
+        [Parameter(Mandatory = $true)] [AllowEmptyString()] [string]$Fallback
     )
 
     if ([string]::IsNullOrWhiteSpace($Value)) {
@@ -166,6 +206,8 @@ $settingsPath = Resolve-PathText -Value $AppSettingsPath -Fallback (Join-Path $i
 if (-not (Test-Path -LiteralPath $settingsPath -PathType Leaf)) {
     throw "HostAgent appsettings file was not found: $settingsPath"
 }
+
+$serviceAccountSid = Resolve-ServiceAccountSid -AccountName $UserName
 
 if ($null -eq $Password) {
     $Password = Read-Host -Prompt 'HostAgent service account password' -AsSecureString
@@ -253,10 +295,26 @@ try {
         $storeDirectory = Split-Path -Parent $storePath
         if (-not [string]::IsNullOrWhiteSpace($storeDirectory)) {
             New-Item -ItemType Directory -Path $storeDirectory -Force | Out-Null
-            Set-RestrictedCredentialStoreAcl -Path $storeDirectory -ServiceAccountName $UserName
+            Set-RestrictedCredentialStoreAcl -Path $storeDirectory -ServiceAccountSid $serviceAccountSid
         }
-        $document | ConvertTo-Json -Depth 50 | Set-Content -LiteralPath $storePath -Encoding UTF8
-        Set-RestrictedCredentialStoreAcl -Path $storePath -ServiceAccountName $UserName
+
+        # Any local account that can read a LocalMachine store can decrypt it, so
+        # the file is restricted before the credential is written to it.
+        $createdStore = -not (Test-Path -LiteralPath $storePath -PathType Leaf)
+        if ($createdStore) {
+            New-Item -ItemType File -Path $storePath | Out-Null
+        }
+        try {
+            Set-RestrictedCredentialStoreAcl -Path $storePath -ServiceAccountSid $serviceAccountSid
+            $document | ConvertTo-Json -Depth 50 | Set-Content -LiteralPath $storePath -Encoding UTF8
+        }
+        catch {
+            # An empty store is not valid JSON and would block the next run.
+            if ($createdStore) {
+                Remove-Item -LiteralPath $storePath -Force -ErrorAction SilentlyContinue
+            }
+            throw
+        }
     }
 
     if ($PSCmdlet.ShouldProcess($settingsPath, 'Update HostAgent credential-store settings')) {

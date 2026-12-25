@@ -29,10 +29,12 @@
   <ItemGroup>
     <!-- Shared test support, linked rather than copied (see tests/shared). -->
     <Compile Include="..\tests\shared\OmpRepositoryFiles.cs" Link="TestSupport\OmpRepositoryFiles.cs" />
+    <Compile Include="..\tests\shared\WindowsFactAttribute.cs" Link="TestSupport\WindowsFactAttribute.cs" />
   </ItemGroup>
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <Using Include="OpenModulePlatform.TestSupport" />
   </ItemGroup>
 
 </Project>

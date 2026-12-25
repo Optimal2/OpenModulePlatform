@@ -3,7 +3,7 @@
 Campaign: `github-fynd-standardfynd-publika-repon`
 Owned rule: `cs/linq/missed-where`
 Source base: `9a88513babab1019382d744ee8c5dd4c82aa3b84`
-Proposal status: **comment-only; not integrated or accepted**
+Status: **comment-only; integrated** (see "Final source integration and preservation proof")
 
 ## Finding characterization
 

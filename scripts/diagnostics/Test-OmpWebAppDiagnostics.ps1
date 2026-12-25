@@ -294,13 +294,15 @@ function Protect-ConnectionString {
 
     try {
         $builder = New-Object System.Data.Common.DbConnectionStringBuilder
-        $builder.ConnectionString = $ConnectionString
+        # PowerShell treats the builder as a dictionary, so .ConnectionString
+        # would address an entry with that name; call the property accessors.
+        $builder.set_ConnectionString($ConnectionString)
         foreach ($key in @('Password', 'Pwd', 'User ID', 'UserID', 'UID')) {
             if ($builder.ContainsKey($key)) {
                 $builder[$key] = '***'
             }
         }
-        return $builder.ConnectionString
+        return $builder.get_ConnectionString()
     }
     catch {
         return ($ConnectionString -replace '(?i)(password|pwd|user id|userid|uid)\s*=\s*[^;]*', '$1=***')

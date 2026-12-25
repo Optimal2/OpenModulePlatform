@@ -8,6 +8,16 @@ requirements. Contoso is the reference implementation, commit
 `7a2deecfe26872c455618c3355c54611c3efd447`, specifically
 `sql/1-setup-contoso.sql:229-332`.
 
+**Known gap in the pinned template.** Contoso has since changed the procedure.
+Channels with neither a concrete host nor a host template now expand to the hosts
+that run the channel's app as a worker, or, when there are none, to hosts with an
+enabled `channel-type:<target>:<version>` baseline requirement for the same
+package, and `MERGE` updates only rows that change. The template below creates no
+per-channel requirement for such channels, so their worker hosts can fail to load
+the channel-type assembly. Before a new module adopts the template, re-extract it
+from the current Contoso procedure and update every module pinned to it in the
+same change.
+
 All source `file:line` citations refer to that Contoso commit unless explicitly
 marked **OMP**. Paths are relative to the respective repository. The OMP inspection
 baseline is `8fd27ef2db2bd7f4695007b5ca1680f4e3f4d890`.

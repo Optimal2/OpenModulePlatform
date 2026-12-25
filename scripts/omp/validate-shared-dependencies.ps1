@@ -28,9 +28,10 @@
     The recorded treeId is a lockfile: git's tree object id for the shared project
     directory changes exactly when its contents change, and never otherwise. When
     the sibling has moved past what is recorded, the consumer repository must bump
-    every listed consumer component and re-record the tree id in the same change
-    (run the consumer's scripts/validate-component-versions.ps1 with
-    -UpdateSharedDependencies, which forwards to this script).
+    every listed consumer component first and then re-record the tree id in the same
+    change (run the consumer's scripts/omp/validate-component-versions.ps1 with
+    -UpdateSharedDependencies, which forwards to this script). A tree id that was
+    re-recorded since the baseline without the bumps is an error too.
 
     Consumer validators call this script instead of embedding their own copy:
     one consumer kept an inline copy for a while and it drifted from this
@@ -57,8 +58,8 @@
 
 .PARAMETER UpdateSharedDependencies
     Rewrites the recorded treeId of every drifted sharedDependencies entry to the
-    sibling repository's current state. Run this together with the consumer bump
-    that Check 14 asks for.
+    sibling repository's current state. Bump the listed consumers first: an entry
+    whose consumers are not bumped is reported as an error and left as it is.
 
 .PARAMETER Strict
     Treats "could not be checked" conditions as errors instead of warnings: a
@@ -305,33 +306,24 @@ else {
             Write-Check14Result -Message "Check 14: '$projectPath' has uncommitted changes in '$siblingRoot'. Commit them there before releasing here, or the recorded treeId will be stale. A package build refuses a dirty sibling unless -AllowDirtySource is passed." -IsWarning
         }
 
-        if ([string]::Equals($currentTreeId, $recordedTreeId, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $treeMoved = -not [string]::Equals($currentTreeId, $recordedTreeId, [System.StringComparison]::OrdinalIgnoreCase)
+
+        # A treeId that differs from the baseline was re-recorded in THIS change, and
+        # that needs the consumer bumps as much as a sibling that has moved. A
+        # dependency the baseline does not declare has nothing to compare with.
+        $reRecorded = $false
+        if ($base) {
+            $baseEntry = Get-OptionalPropertyValue -Object $base -Name 'sharedDependencies' |
+                Where-Object { $null -ne $_ -and [string]::Equals($_.projectPath, $projectPath, [StringComparison]::Ordinal) } |
+                Select-Object -First 1
+            if ($baseEntry) {
+                $reRecorded = -not [string]::Equals($baseEntry.treeId, $recordedTreeId, [StringComparison]::OrdinalIgnoreCase)
+            }
+        }
+
+        if (-not $treeMoved -and -not $reRecorded) {
             Write-Check14Result -Message "Check 14: '$projectPath' is unchanged since the recorded state ($($recordedTreeId.Substring(0, 8)))."
             continue
-        }
-
-        $sharedDependencyUpdates += [pscustomobject]@{
-            ProjectPath = $projectPath
-            TreeId      = $currentTreeId
-        }
-
-        # The sibling moved. Every consumer must be bumped in THIS change, and the
-        # recorded id must be updated in the same commit.
-        $recordedTreeIdChanged = $false
-        if ($base) {
-            $baseShared = Get-OptionalPropertyValue -Object $base -Name 'sharedDependencies'
-            if ($baseShared) {
-                $baseEntry = $baseShared | Where-Object { [string]::Equals($_.projectPath, $projectPath, [StringComparison]::Ordinal) } | Select-Object -First 1
-                if ($baseEntry) {
-                    $recordedTreeIdChanged = -not [string]::Equals($baseEntry.treeId, $recordedTreeId, [StringComparison]::OrdinalIgnoreCase)
-                }
-                else {
-                    $recordedTreeIdChanged = $true
-                }
-            }
-            else {
-                $recordedTreeIdChanged = $true
-            }
         }
 
         $missingConsumerBumps = @()
@@ -356,11 +348,33 @@ else {
             }
         }
 
-        if ($missingConsumerBumps.Count -eq 0 -and $recordedTreeIdChanged) {
-            Write-Check14Result -Message "Check 14: '$projectPath' moved in '$siblingRoot' and the consumers are bumped, but the recorded treeId is still '$recordedTreeId' (sibling is at '$currentTreeId'). Re-record with scripts/validate-component-versions.ps1 -UpdateSharedDependencies." -IsError
+        if ($missingConsumerBumps.Count -gt 0) {
+            # Not queued for -UpdateSharedDependencies: a treeId written ahead of the
+            # bump would match the sibling and hide the missing bump.
+            if ($treeMoved) {
+                Write-Check14Result -Message "Check 14: '$projectPath' changed in '$siblingRoot' (recorded '$recordedTreeId', now '$currentTreeId') but $($missingConsumerBumps -join '; '). Bump the consumers with scripts/omp/bump-version.ps1 first and then re-record with -UpdateSharedDependencies, or the host will reject the artifact at import." -IsError
+            }
+            else {
+                Write-Check14Result -Message "Check 14: the treeId of '$projectPath' was re-recorded since '$BaseCommit' (now '$recordedTreeId') but $($missingConsumerBumps -join '; '). Bump the consumers with scripts/omp/bump-version.ps1, or the host will reject the artifact at import." -IsError
+            }
+            continue
         }
-        elseif ($missingConsumerBumps.Count -gt 0) {
-            Write-Check14Result -Message "Check 14: '$projectPath' changed in '$siblingRoot' (recorded '$recordedTreeId', now '$currentTreeId') but $($missingConsumerBumps -join '; '). Bump the consumers with scripts/omp/bump-version.ps1 and re-record with -UpdateSharedDependencies, or the host will reject the artifact at import." -IsError
+
+        if (-not $treeMoved) {
+            Write-Check14Result -Message "Check 14: the treeId of '$projectPath' was re-recorded since '$BaseCommit' and the consumers are bumped ($($recordedTreeId.Substring(0, 8)))."
+            continue
+        }
+
+        $sharedDependencyUpdates += [pscustomobject]@{
+            ProjectPath = $projectPath
+            TreeId      = $currentTreeId
+        }
+
+        if ($base -and $UpdateSharedDependencies) {
+            Write-Check14Result -Message "Check 14: '$projectPath' moved in '$siblingRoot' and the consumers are bumped; re-recording its treeId as '$currentTreeId'."
+        }
+        elseif ($base) {
+            Write-Check14Result -Message "Check 14: '$projectPath' moved in '$siblingRoot' and the consumers are bumped, but the recorded treeId is still '$recordedTreeId' (sibling is at '$currentTreeId'). Re-record with scripts/omp/validate-component-versions.ps1 -UpdateSharedDependencies." -IsError
         }
         else {
             # No baseline: only the drift itself can be reported.

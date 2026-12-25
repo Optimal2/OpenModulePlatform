@@ -35,7 +35,7 @@ validators call it as **Check 14** rather than embedding a copy; one consumer di
 keep an inline copy for a while and it drifted from the canonical implementation,
 which is the failure mode the canonical script's header now warns about. To
 re-record after a legitimate cascade, run the consumer's
-`scripts/validate-component-versions.ps1 -UpdateSharedDependencies` **in the same
+`scripts/omp/validate-component-versions.ps1 -UpdateSharedDependencies` **in the same
 change as the consumer component bump**.
 
 What forced the move from WARN to FORCE: a missed bump does not fail the build.

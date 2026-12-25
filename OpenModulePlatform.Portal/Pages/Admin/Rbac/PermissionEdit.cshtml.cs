@@ -104,6 +104,13 @@ public sealed class PermissionEditModel : Pages.Admin.OmpPortalPageModel
             StatusMessage = IsCreate ? T("Permission created.") : T("Permission updated.");
             return RedirectToSecurityPermissionEdit(id);
         }
+        catch (InvalidOperationException)
+        {
+            await ReloadUsageCountAsync(ct);
+            SetTitles(IsCreate ? "Create permission" : "Edit permission");
+            ModelState.AddModelError(string.Empty, T("Built-in permissions cannot be renamed."));
+            return Page();
+        }
         catch (SqlException ex)
         {
             await ReloadUsageCountAsync(ct);
@@ -134,6 +141,11 @@ public sealed class PermissionEditModel : Pages.Admin.OmpPortalPageModel
             await _repo.DeletePermissionAsync(Input.PermissionId, ct);
             StatusMessage = T("Permission deleted.");
             return RedirectToSecurityPermissions();
+        }
+        catch (InvalidOperationException)
+        {
+            StatusMessage = T("Built-in permissions cannot be deleted.");
+            return RedirectToSecurityPermissionEdit(Input.PermissionId);
         }
         catch (SqlException ex)
         {

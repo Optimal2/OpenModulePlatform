@@ -42,8 +42,9 @@ login later from `/admin/users/edit/{userId}`. The edit page can remove AD links
 and local logins, and it can reset the password for an existing local login.
 The last enabled authentication link cannot be removed, so an administrator
 cannot accidentally leave a user with no way to sign in. A successful removal
-rotates the user's security stamp and ends existing sessions at their next
-request.
+rotates the user's security stamp and ends existing sessions at their first
+request after the cached account state expires
+(`auth/sessionRevocationCacheSeconds`, 60 seconds by default).
 
 The Portal role editor supports adding `OmpUser`, `ADUser`, and `ADGroup`
 principals. OMP users are ticked in a searchable list, while AD users and AD
@@ -120,9 +121,10 @@ fill. The next module import retries the sync. The table probe and insert run in
 one transaction, with target key-range locks held between counting and inserting.
 
 Install the updated HostAgent service and Portal web artifacts to enable it in
-both import paths; no new Portal definition is needed for the sync itself. Existing
-module initialization SQL and the explicit reset operation retain their own
-behaviour.
+both import paths; no new Portal definition is needed for the sync itself. The
+Portal's own setup scripts also add only missing entries and leave existing ones
+unchanged, apart from disabling the retired `portal:admin-dashboard-widgets`
+entry. Use **Reset default entries** to restore the default values.
 
 ### Portal dashboard
 
@@ -301,9 +303,12 @@ Definition rules, enforced on import. Both import paths apply the same rules
 through the shared `ModuleFragmentWidgetPayload` in `OpenModulePlatform.Artifacts`:
 the Portal widget import (Portal UI and full import) and the HostAgent
 universal-package import, which is how module packages are installed in
-operation. A definition that breaks a rule fails the import of that widget
-file with a message naming the widget; it is never stored with an empty
-payload:
+operation. A definition that breaks a rule is never stored. The Portal import
+then fails the whole widget file with an error message. HostAgent skips only the
+invalid widget and imports the valid ones in the same file. It reports
+`skipped (invalid): N` with each widget key and reason, and lists the widget
+under **Maintenance > Dashboard widget readiness**; a skipped widget does not
+move the package to `failed`. The rules:
 
 - `appKey` is required and names the module's web app. The Portal resolves the
   app's registered address exactly like the app links on the dashboard
@@ -360,7 +365,11 @@ The request target is chosen so that a client cannot steer it:
 
 1. `ModuleFragmentWidgets:InternalBaseUrl`, when configured (scheme and
    authority only; the path always comes from the module registration).
-2. The module's registered absolute address, when it is on another host.
+2. The module's registered absolute address, when it is on another host. For an
+   HTTPS request, an address registered with plain HTTP is not used unless
+   `ModuleFragmentWidgets:AllowInsecureInternalBaseUrl` is `true`: the widget
+   shows the placeholder, no later destination is tried, and a warning in the
+   Portal log names the setting.
 3. For an HTTPS request, the operator-configured
    `Portal:PortalTopBar:PortalBaseUrl`, when it is an absolute HTTPS URL without
    user information. Only its scheme and authority are used; the module's path
@@ -434,7 +443,7 @@ Portal settings (`appsettings.json`, all optional):
 Results, including failures other than timeouts, are cached per user, active
 role, culture, and widget for `CacheSeconds` (0 disables ordinary result caching),
 so the dashboard does not call a module on every page load. A dashboard
-refresh (the interval or "Refresh now", `fresh=1` on the fragment request)
+refresh (the interval or "Refresh now", `fresh=true` on the fragment request)
 asks the module past a cached result and renews the cache with what comes back;
 a cached timeout holds for a fresh request too. Timeouts use the same
 cache isolation for `TimeoutCacheSeconds` (default 1, clamped to 0–5; 0 disables
@@ -623,9 +632,16 @@ moduleKey__appKey__packageType__targetName__version.zip
 The separator is a double underscore because OMP keys commonly use single
 underscores. If the uploaded filename matches this format, the form uses it to
 pre-fill the app, package type, target, version, and default relative path. If
-the filename does not match, the admin must fill the same fields manually.
-Filename metadata is only a convenience; the form values are the values that
-are saved.
+the filename does not match the format, the upload is still accepted, but the
+admin must fill the same fields manually. When the filename follows the format,
+its module and app, package type, target, and version must match the form values;
+otherwise the upload is refused. Letter case is ignored, and characters that
+exported filenames replace with `-`, such as spaces, count as `-`. To upload under
+other values, rename the file first.
+
+Choosing another file replaces the values filled in from the previous file but
+keeps values you have edited. If the new filename does not match the format, the
+filled-in values are cleared.
 
 The default relative path keeps deployment packages grouped by product root and
 package-kind folder. Targets ending in `-web` or `-service` drop that suffix for
@@ -679,9 +695,14 @@ literal manifest key is `configurationFiles` in `omp-artifact-package.json`:
 is the file's path inside the package zip. The full
 envelope format is in [`ARTIFACT_PACKAGES.md`](ARTIFACT_PACKAGES.md).
 
-The upload page blocks duplicate artifact content by comparing the extracted
-directory-content SHA-256 with existing artifact rows. Zip metadata such as
-timestamps and compression settings is intentionally ignored; two zip files
+The upload page compares the extracted directory-content SHA-256 with existing
+artifact rows. Identical content is rejected when it is already registered for a
+different app or package type. The same content may be uploaded as a new version
+of the same app and package type. If the same app, package type, target, and
+version already exist with the same content, the page rejects the upload as
+unnecessary, unless the package carries configuration files (their rows are then
+updated) or an interrupted configuration copy can be resumed. Zip metadata such
+as timestamps and compression settings is intentionally ignored; two zip files
 with the same deployable files count as the same artifact content.
 
 If an uploaded zip targets the same app, package type, target, and version as
@@ -689,12 +710,17 @@ an existing artifact but the extracted content hash differs, the Portal upload
 page requires an explicit replacement confirmation. That path is intended for
 operator-controlled repair or correction of a bad artifact registration, not for
 normal version progression. The automatic HostAgent import folder remains
-stricter: invalid filenames, unknown app definitions, duplicate versions, and
-content conflicts are moved to `failed` instead of asking questions.
+stricter: a package with an invalid artifact filename, an unknown app definition,
+an existing version with different content, or content that is already registered
+for another app or package type is moved to `failed` instead of asking questions.
+An already registered version with identical content does not fail the package;
+its configuration file rows can still be updated from the package.
 
 When uploading a new version, the form can copy artifact-owned configuration
-file rows from the latest previous artifact with the same app, package type and
-target. This is intended for site-local runtime files such as ODV site config
+file rows from the artifact that the installation currently uses for the same
+app, package type and target. If no such artifact has configuration rows, each
+file is taken from the newest operator-edited row among all previous enabled
+versions, or from the newest row if no version has an edit. This is intended for site-local runtime files such as ODV site config
 that should normally follow the app across immutable artifact versions.
 If the uploaded artifact package declares configuration files, those packaged
 files are registered for the artifact and the previous-version copy is skipped.
@@ -722,6 +748,13 @@ so, and re-saving the file adopts the package version. When the new version's ro
 has already been edited by an operator, the previous row is ignored entirely and
 nothing is reported; the edit is kept.
 
+When the same version is imported again, a row without a baseline also keeps its
+content and enabled state. The packaged content becomes its baseline, so a
+difference counts as an operator edit from then on. If the packaged file has
+changed against a known baseline, the package file wins. The import message names
+both the rows that were kept without a baseline and the operator edits that the
+package replaced.
+
 ### Recovering configuration that was already lost
 
 The rule above only protects versions imported **from now on**. An installation
@@ -729,26 +762,30 @@ where the loss already happened does not heal by itself, and no import will fix
 it, so this needs a deliberate step.
 
 The shape of the damage: the operator content sits on some older artifact version,
-while every newer version carries the package default. Carry-forward only looks at
-the **most recent** previous version with configuration rows — and that one holds a
-default whose baseline matches it exactly, so it counts as unedited, nothing is
-carried forward and nothing is reported. The older version holding the real content
-is unreachable.
+while the version the installation uses carries the package default. Carry-forward
+takes its source from the enabled artifact that the app instances, the
+installation template rows, or the last successful deployment **point to**; if
+they point to several, the most recently created one with configuration rows is
+used. When that artifact holds a default whose baseline matches it exactly, it
+counts as unedited, nothing is carried forward and nothing is reported. Only when
+no enabled pointed-to artifact has configuration rows does the import search all
+previous enabled versions and take, per file, the newest row with an operator edit
+(or the newest row if no version has an edit).
 
 To check whether an installation is in that state, compare the configuration rows
 across the enabled versions of the same app and target: if an older version has
-content the newest one lacks, it is.
+content that the version in use lacks, it is.
 
 Two ways out, both manual:
 
-1. **Re-apply the content to the newest version** (preferred). Open the newest
+1. **Re-apply the content to the version in use** (preferred). Open that
    artifact's configuration file in Portal, paste the content from the older
    version, and save. It then has an operator edit against its own baseline and
    carries forward normally from there.
-2. **Disable the versions that carry the default**, so the version holding the real
-   content becomes the most recent enabled source again. Only do this when those
-   versions are genuinely not in use — disabling an artifact that an app instance
-   still references is its own outage.
+2. **Disable the pointed-to versions that carry the default**, so the next import
+   searches all previous enabled versions and finds the operator edit. Only do this
+   when those versions are genuinely not in use — disabling an artifact that an app
+   instance still references is its own outage.
 
 Check this before an upgrade rather than after: an import that succeeds while the
 configuration is already lost looks exactly like a healthy one.

@@ -98,7 +98,7 @@ that variant: the existing isolation guard correctly rejects roots underneath
 an OMP checkout. `-OutputRoot` selects a fresh evidence directory; publish logs
 and `hashes.json` are retained there on both success and failure.
 
-The default WorkerProcessHost/Portal check runs in local-ci. CI checks all eight
+The default WorkerProcessHost/Portal check runs in local-ci. CI checks all nine
 web apps, WorkerProcessHost and isolated roots under both Windows PowerShell 5.1
 and PowerShell 7, then compares every file and package hash between the two
 independent Windows runners. `-Project` can select a smaller project set.

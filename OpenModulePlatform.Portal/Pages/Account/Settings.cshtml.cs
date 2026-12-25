@@ -28,7 +28,8 @@ public sealed class SettingsModel : OmpSecurePageModel<PortalResource>
     {
         Manual,
         AutoIfRole,
-        AutoIfAuthenticated
+        AutoIfAuthenticated,
+        Unavailable
     }
 
     private readonly PortalUserSettingsService _settings;
@@ -36,6 +37,7 @@ public sealed class SettingsModel : OmpSecurePageModel<PortalResource>
     private readonly RbacService _rbac;
     private readonly UserProfileImageService _profileImages;
     private readonly OmpConfigurationService _configuration;
+    private readonly IOmpSessionRevocationStore _accountStates;
     private readonly ILogger<SettingsModel> _logger;
     private readonly WebAppOptions _webAppOptions;
     private readonly CultureSelectionService _cultures;
@@ -47,6 +49,7 @@ public sealed class SettingsModel : OmpSecurePageModel<PortalResource>
         PortalDashboardService dashboard,
         UserProfileImageService profileImages,
         OmpConfigurationService configuration,
+        IOmpSessionRevocationStore accountStates,
         CultureSelectionService cultures,
         ILogger<SettingsModel> logger)
         : base(options, rbac)
@@ -57,6 +60,7 @@ public sealed class SettingsModel : OmpSecurePageModel<PortalResource>
         _rbac = rbac;
         _profileImages = profileImages;
         _configuration = configuration;
+        _accountStates = accountStates;
         _logger = logger;
         _webAppOptions = options.Value;
     }
@@ -281,7 +285,8 @@ public sealed class SettingsModel : OmpSecurePageModel<PortalResource>
         switch (result.Status)
         {
             case CreateSelfServiceAdAccountStatus.Created when result.UserId is int userId:
-                await RefreshAccountClaimsAsync(UserInput.DisplayName, userId);
+                var accountState = await _accountStates.GetAccountStateAsync(userId, ct);
+                await RefreshAccountClaimsAsync(UserInput.DisplayName, userId, accountState?.SecurityStamp);
                 StatusMessage = await TWithBrandingAsync("OMP user account created.", ct);
                 return RedirectToSettings(UserTab);
 
@@ -582,12 +587,21 @@ public sealed class SettingsModel : OmpSecurePageModel<PortalResource>
 
     private async Task<ExternalUserProvisioningMode> GetExternalUserProvisioningModeAsync(CancellationToken ct)
     {
-        var value = await _configuration.GetGlobalStringAsync(
+        var read = await _configuration.ReadGlobalStringAsync(
             OmpAuthDefaults.ConfigurationCategory,
             OmpAuthDefaults.ExternalUserProvisioningModeSetting,
             ct);
 
-        var normalized = value?.Trim();
+        // An absent value means Manual, which lets the user create the account. A failed
+        // read says nothing about the configured mode, so it must not allow creation.
+        if (read.Failed)
+        {
+            _logger.LogError(
+                "The external user provisioning mode could not be read; refusing account creation for this request.");
+            return ExternalUserProvisioningMode.Unavailable;
+        }
+
+        var normalized = read.Value?.Trim();
         if (string.Equals(normalized, OmpAuthDefaults.ExternalUserProvisioningModeAutoIfRole, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(normalized, OmpAuthDefaults.ExternalUserProvisioningModeIfRole, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(normalized, OmpAuthDefaults.ExternalUserProvisioningModeAutomaticForAuthorizedUsers, StringComparison.OrdinalIgnoreCase))
@@ -667,9 +681,9 @@ public sealed class SettingsModel : OmpSecurePageModel<PortalResource>
     }
 
     private async Task RefreshDisplayNameClaimAsync(string displayName)
-        => await RefreshAccountClaimsAsync(displayName, userId: null);
+        => await RefreshAccountClaimsAsync(displayName, userId: null, securityStamp: null);
 
-    private async Task RefreshAccountClaimsAsync(string displayName, int? userId)
+    private async Task RefreshAccountClaimsAsync(string displayName, int? userId, Guid? securityStamp)
     {
         var sourceIdentity = User.Identities.FirstOrDefault(identity =>
             string.Equals(identity.AuthenticationType, OmpAuthDefaults.AuthenticationScheme, StringComparison.Ordinal));
@@ -679,26 +693,7 @@ public sealed class SettingsModel : OmpSecurePageModel<PortalResource>
             return;
         }
 
-        var claims = sourceIdentity.Claims
-            .Where(claim =>
-                claim.Type != ClaimTypes.Name &&
-                claim.Type != ActiveRoleCookie.ClaimType &&
-                (!userId.HasValue || claim.Type != OmpAuthDefaults.UserIdClaimType))
-            .ToList();
-
-        claims.Insert(0, new Claim(ClaimTypes.Name, displayName));
-        if (userId is int createdUserId)
-        {
-            claims.Add(new Claim(
-                OmpAuthDefaults.UserIdClaimType,
-                createdUserId.ToString(CultureInfo.InvariantCulture)));
-        }
-
-        var identity = new ClaimsIdentity(
-            claims,
-            OmpAuthDefaults.AuthenticationScheme,
-            ClaimTypes.Name,
-            ClaimTypes.Role);
+        var identity = BuildRefreshedIdentity(sourceIdentity, displayName, userId, securityStamp);
 
         // Re-signing in must not restart the session clock (R7-F10): reusing
         // the current ticket's properties keeps the original IssuedUtc and
@@ -710,6 +705,45 @@ public sealed class SettingsModel : OmpSecurePageModel<PortalResource>
             OmpAuthDefaults.AuthenticationScheme,
             new ClaimsPrincipal(identity),
             authenticateResult.Properties ?? new AuthenticationProperties());
+    }
+
+    /// <summary>
+    /// Copies the session identity with a new display name. A new user id replaces the
+    /// account claims together with the account's security stamp, because session validation
+    /// rejects a cookie that carries a user id without a matching stamp.
+    /// </summary>
+    internal static ClaimsIdentity BuildRefreshedIdentity(
+        ClaimsIdentity source,
+        string displayName,
+        int? userId,
+        Guid? securityStamp)
+    {
+        var claims = source.Claims
+            .Where(claim =>
+                claim.Type != ClaimTypes.Name &&
+                claim.Type != ActiveRoleCookie.ClaimType &&
+                (!userId.HasValue ||
+                    (claim.Type != OmpAuthDefaults.UserIdClaimType &&
+                     claim.Type != OmpAuthDefaults.SecurityStampClaimType)))
+            .ToList();
+
+        claims.Insert(0, new Claim(ClaimTypes.Name, displayName));
+        if (userId is int createdUserId)
+        {
+            claims.Add(new Claim(
+                OmpAuthDefaults.UserIdClaimType,
+                createdUserId.ToString(CultureInfo.InvariantCulture)));
+            if (securityStamp is Guid stamp)
+            {
+                claims.Add(new Claim(OmpAuthDefaults.SecurityStampClaimType, stamp.ToString()));
+            }
+        }
+
+        return new ClaimsIdentity(
+            claims,
+            OmpAuthDefaults.AuthenticationScheme,
+            ClaimTypes.Name,
+            ClaimTypes.Role);
     }
 
     private IReadOnlyList<string> GetCurrentAdProviderUserKeys()

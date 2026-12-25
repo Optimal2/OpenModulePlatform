@@ -178,11 +178,7 @@ internal static partial class Program
                 configPath,
                 payloadRoot,
                 ArtifactPreparationMode.InstallOrUpdate);
-            await RegisterPackageArtifactsAsync(config);
-            await RegisterPreparedArtifactConfigurationFilesAsync(config, preparedArtifactConfigurationFiles);
-            await CopyMissingArtifactConfigurationFilesFromPreviousVersionsAsync(
-                config,
-                preparedArtifactConfigurationFiles);
+            await RegisterPackageArtifactsWithConfigurationAsync(config, preparedArtifactConfigurationFiles);
             PublishAvailableDeploymentObjects(config, payloadRoot);
 
             if (config.HostAgent.Enabled)
@@ -246,13 +242,10 @@ internal static partial class Program
                 configPath,
                 payloadRoot,
                 ArtifactPreparationMode.AddMissingOnly);
-            await RegisterPackageArtifactsAsync(
+            await RegisterPackageArtifactsWithConfigurationAsync(
                 config,
+                preparedArtifactConfigurationFiles,
                 trustExistingArtifactVersions: trustVersionNumbers);
-            await RegisterPreparedArtifactConfigurationFilesAsync(config, preparedArtifactConfigurationFiles);
-            await CopyMissingArtifactConfigurationFilesFromPreviousVersionsAsync(
-                config,
-                preparedArtifactConfigurationFiles);
             PublishAvailableDeploymentObjects(config, payloadRoot, overwrite: false);
 
             if (!config.HostAgent.Enabled)
@@ -844,7 +837,7 @@ END;
         return File.Exists(appCmdPath) ? appCmdPath : string.Empty;
     }
 
-    private static void RemoveRuntimeDirectories(BootstrapConfig config)
+    internal static void RemoveRuntimeDirectories(BootstrapConfig config)
     {
         Console.WriteLine("> Remove runtime directories");
         var paths = GetRuntimeDirectories(config)
@@ -855,6 +848,12 @@ END;
 
         foreach (var path in paths)
         {
+            if (IsNetworkPath(path))
+            {
+                Console.WriteLine($"  keep {path}: a shared network folder may be used by other hosts. Delete it by hand after the last host is removed.");
+                continue;
+            }
+
             EnsureSafeRuntimeDeletePath(path);
             if (!Directory.Exists(path))
             {
@@ -891,7 +890,48 @@ END;
 
         return configuredPaths
             .Concat(string.IsNullOrWhiteSpace(dataProtectionPath) ? [] : [dataProtectionPath])
-            .Concat(importPaths);
+            .Concat(importPaths)
+            .Concat(GetHostAgentBackupDirectories(hostAgent));
+    }
+
+    /// <summary>
+    /// The HostAgent backups that installs left in the "&lt;parent&gt;Backups" folders. They hold
+    /// a copy of the settings and the credential store. The installer owns every "HostAgent-*" folder
+    /// there; a folder with another name is returned only when it holds the HostAgent files.
+    /// </summary>
+    private static IEnumerable<string> GetHostAgentBackupDirectories(HostAgentInstallOptions hostAgent)
+    {
+        var roots = new List<string>();
+        var installName = string.Empty;
+        AddRuntimeRoot(roots, hostAgent.ServicesRoot);
+        if (!string.IsNullOrWhiteSpace(hostAgent.InstallPath))
+        {
+            var installPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(hostAgent.InstallPath.Trim()));
+            installName = Path.GetFileName(installPath);
+            AddRuntimeRoot(roots, Path.GetDirectoryName(installPath) ?? string.Empty);
+        }
+
+        return roots
+            .Select(static root => Path.TrimEndingDirectorySeparator(root) + "Backups")
+            .Where(static backupRoot => !IsNetworkPath(backupRoot) && Directory.Exists(backupRoot))
+            .SelectMany(static backupRoot => Directory.EnumerateDirectories(backupRoot))
+            .Where(directory =>
+            {
+                // A backup is named after the folder it was taken from, so a custom install
+                // folder name is only accepted together with the HostAgent files.
+                var name = Path.GetFileName(directory);
+                return name.StartsWith("HostAgent-", StringComparison.OrdinalIgnoreCase)
+                    || (installName.Length > 0
+                        && name.StartsWith(installName + "-", StringComparison.OrdinalIgnoreCase)
+                        && InstallationEngine.IsHostAgentBackup(directory));
+            });
+    }
+
+    private static bool IsNetworkPath(string path)
+    {
+        var root = Path.GetPathRoot(path);
+        return path.StartsWith(@"\\", StringComparison.Ordinal)
+            || (!string.IsNullOrEmpty(root) && new DriveInfo(root).DriveType == DriveType.Network);
     }
 
     private static readonly Environment.SpecialFolder[] ProtectedRuntimeDeleteFolders =

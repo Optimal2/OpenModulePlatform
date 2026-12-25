@@ -400,9 +400,10 @@ function Merge-WebAppHealth {
 $identityProbeSql = "SELECT CASE WHEN COL_LENGTH('omp.HostAppDeploymentStates','IdentityCheckStatus') IS NULL THEN 0 ELSE 1 END"
 $lastWarningProbeSql = "SELECT CASE WHEN COL_LENGTH('omp.HostAppDeploymentStates','LastWarning') IS NULL THEN 0 ELSE 1 END"
 $workerStateProbeSql = "SELECT CASE WHEN OBJECT_ID('omp.WorkerInstanceRuntimeStates','U') IS NULL THEN 0 ELSE 1 END"
-# R12-F2. Probed on whichever table the worker join actually reads, so the answer
-# describes the columns this run will select and not a table it will not touch.
-$workerVersionProbeSqlPerInstance = "SELECT CASE WHEN COL_LENGTH('omp.WorkerInstanceRuntimeStates','RuntimeArtifactId') IS NULL OR COL_LENGTH('omp.WorkerInstanceRuntimeStates','RuntimeHostArtifactId') IS NULL THEN 0 ELSE 1 END"
+# R12-F2. Probed on every table the worker query reads, so the answer describes the
+# columns this run will select. Implicit default workers are always read from
+# omp.AppInstanceRuntimeStates, also when the per-instance table exists.
+$workerVersionProbeSqlPerInstance = "SELECT CASE WHEN COL_LENGTH('omp.WorkerInstanceRuntimeStates','RuntimeArtifactId') IS NULL OR COL_LENGTH('omp.WorkerInstanceRuntimeStates','RuntimeHostArtifactId') IS NULL OR COL_LENGTH('omp.AppInstanceRuntimeStates','RuntimeArtifactId') IS NULL OR COL_LENGTH('omp.AppInstanceRuntimeStates','RuntimeHostArtifactId') IS NULL THEN 0 ELSE 1 END"
 $workerVersionProbeSqlSummary = "SELECT CASE WHEN COL_LENGTH('omp.AppInstanceRuntimeStates','RuntimeArtifactId') IS NULL OR COL_LENGTH('omp.AppInstanceRuntimeStates','RuntimeHostArtifactId') IS NULL THEN 0 ELSE 1 END"
 
 function Get-DriftSnapshot {
@@ -689,9 +690,19 @@ ORDER BY h.HostKey, a.PackageType, a.TargetName;
         # scripts, 2 worker + 1 worker-host were not -- 3 of 24 desired app instances that
         # no check could see, one of them a module worker.
         #
-        # Placement is resolved the same way OmpWorkerRuntimeRepository resolves it:
-        # a direct HostId pin, an active HostDeploymentAssignment for the target host
-        # template, or no placement at all (which means every enabled host).
+        # DesiredWorkerApps answers where the app's own artifact belongs: a direct HostId
+        # pin, an active HostDeploymentAssignment for the target host template, or no
+        # placement at all (which means every enabled host). It drives the worker-host
+        # rows and the implicit default workers.
+        #
+        # Worker instances are resolved one by one, as OmpDatabaseWorkerInstanceCatalog
+        # does: WorkerInstances.HostId wins over the app instance's placement, and
+        # WorkerInstances.ArtifactId wins over the app instance's artifact. An instance
+        # with no placement at all is started by nobody, so it stays listed on every
+        # enabled host, where its missing runtime state fails the gate.
+        #
+        # A placed worker app without any WorkerInstances row runs one implicit default
+        # worker whose state exists only in omp.AppInstanceRuntimeStates.
         $workerSql = @"
 WITH EnabledHosts AS
 (
@@ -710,7 +721,8 @@ DesiredWorkerApps AS
 (
     SELECT eh.HostId, eh.HostKey, app.AppKey, ai.AppInstanceId, ai.AppInstanceKey,
            art.ArtifactId AS DesiredArtifactId, art.PackageType, art.Version AS DesiredVersion,
-           art.CreatedUtc AS DesiredArtifactCreatedUtc
+           art.CreatedUtc AS DesiredArtifactCreatedUtc,
+           CAST(1 AS bit) AS IsPlaced
     FROM omp.AppInstances ai
     INNER JOIN omp.Apps app ON app.AppId = ai.AppId AND app.IsEnabled = 1
     INNER JOIN omp.Artifacts art
@@ -722,7 +734,7 @@ DesiredWorkerApps AS
     UNION
 
     SELECT hr.HostId, hr.HostKey, app.AppKey, ai.AppInstanceId, ai.AppInstanceKey,
-           art.ArtifactId, art.PackageType, art.Version, art.CreatedUtc
+           art.ArtifactId, art.PackageType, art.Version, art.CreatedUtc, CAST(1 AS bit)
     FROM omp.AppInstances ai
     INNER JOIN omp.Apps app ON app.AppId = ai.AppId AND app.IsEnabled = 1
     INNER JOIN omp.Artifacts art
@@ -734,7 +746,7 @@ DesiredWorkerApps AS
     UNION
 
     SELECT eh.HostId, eh.HostKey, app.AppKey, ai.AppInstanceId, ai.AppInstanceKey,
-           art.ArtifactId, art.PackageType, art.Version, art.CreatedUtc
+           art.ArtifactId, art.PackageType, art.Version, art.CreatedUtc, CAST(0 AS bit)
     FROM omp.AppInstances ai
     INNER JOIN omp.Apps app ON app.AppId = ai.AppId AND app.IsEnabled = 1
     INNER JOIN omp.Artifacts art
@@ -744,26 +756,76 @@ DesiredWorkerApps AS
     WHERE ai.HostId IS NULL AND ai.TargetHostTemplateId IS NULL
       AND ai.IsEnabled = 1 AND ai.IsAllowed = 1 AND ai.DesiredState = 1
 ),
+WorkerInstanceRows AS
+(
+    SELECT eh.HostId, eh.HostKey, art.PackageType, app.AppKey, ai.AppInstanceId, ai.AppInstanceKey,
+           wi.WorkerInstanceKey, art.ArtifactId AS DesiredArtifactId, art.Version AS DesiredVersion,
+           art.CreatedUtc AS DesiredArtifactCreatedUtc,
+           wrs.ObservedState, wrs.LastSeenUtc, wrs.StartedUtc, wrs.LastExitCode, wrs.StatusMessage,
+           $workerRuntimeVersionColumns
+    FROM omp.WorkerInstances wi
+    INNER JOIN omp.AppInstances ai
+        ON ai.AppInstanceId = wi.AppInstanceId
+       AND ai.IsEnabled = 1 AND ai.IsAllowed = 1 AND ai.DesiredState = 1
+    INNER JOIN omp.Apps app ON app.AppId = ai.AppId AND app.IsEnabled = 1
+    INNER JOIN omp.Artifacts art
+        ON art.ArtifactId = COALESCE(wi.ArtifactId, ai.ArtifactId)
+       AND art.PackageType = N'worker'
+       -- WorkerManager does not start a worker whose own artifact is disabled. Such a
+       -- worker must stay listed as not running instead of vanishing from the picture.
+       AND (art.IsEnabled = 1 OR wi.ArtifactId IS NOT NULL)
+    INNER JOIN EnabledHosts eh
+        ON eh.HostId = COALESCE(wi.HostId, ai.HostId)
+        OR (wi.HostId IS NULL AND ai.HostId IS NULL
+            AND (ai.TargetHostTemplateId IS NULL
+                 OR EXISTS (SELECT 1 FROM HostRoles hr
+                            WHERE hr.HostId = eh.HostId AND hr.HostTemplateId = ai.TargetHostTemplateId)))
+    $workerRuntimeJoin
+    WHERE wi.IsEnabled = 1 AND wi.IsAllowed = 1 AND wi.DesiredState = 1
+
+    UNION ALL
+
+    -- Implicit default workers. The key stays NULL: there is no worker instance to name.
+    SELECT d.HostId, d.HostKey, d.PackageType, d.AppKey, d.AppInstanceId, d.AppInstanceKey,
+           CAST(NULL AS nvarchar(150)), d.DesiredArtifactId, d.DesiredVersion,
+           d.DesiredArtifactCreatedUtc,
+           wrs.ObservedState, wrs.LastSeenUtc, wrs.StartedUtc, wrs.LastExitCode, wrs.StatusMessage,
+           $workerRuntimeVersionColumns
+    FROM DesiredWorkerApps d
+    LEFT JOIN omp.AppInstanceRuntimeStates wrs ON wrs.AppInstanceId = d.AppInstanceId
+    WHERE d.PackageType = N'worker' AND d.IsPlaced = 1
+      AND NOT EXISTS (SELECT 1 FROM omp.WorkerInstances wi WHERE wi.AppInstanceId = d.AppInstanceId)
+),
 DesiredArtifactOnHost AS
 (
     SELECT d.HostId, d.DesiredArtifactId,
            has.ProvisioningState, has.LastError AS ArtifactLastError
-    FROM (SELECT DISTINCT HostId, DesiredArtifactId FROM DesiredWorkerApps) d
+    FROM (SELECT HostId, DesiredArtifactId FROM DesiredWorkerApps
+          UNION
+          SELECT HostId, DesiredArtifactId FROM WorkerInstanceRows) d
     LEFT JOIN omp.HostArtifactStates has
         ON has.HostId = d.HostId AND has.ArtifactId = d.DesiredArtifactId
 ),
-WorkerInstanceRows AS
+-- An upgrade in the Portal moves only the template row. Until a HostAgent cycle has
+-- materialized it, omp.AppInstances still names the old artifact, and a worker that
+-- runs the old build agrees with that row without being up to date.
+PendingTemplateApps AS
 (
-    SELECT d.HostId, d.HostKey, d.PackageType, d.AppKey, d.AppInstanceKey,
-           wi.WorkerInstanceKey, d.DesiredArtifactId, d.DesiredVersion, d.DesiredArtifactCreatedUtc,
-           wrs.ObservedState, wrs.LastSeenUtc, wrs.StartedUtc, wrs.LastExitCode, wrs.StatusMessage,
-           $workerRuntimeVersionColumns
-    FROM DesiredWorkerApps d
-    INNER JOIN omp.WorkerInstances wi
-        ON wi.AppInstanceId = d.AppInstanceId
-       AND wi.IsEnabled = 1 AND wi.IsAllowed = 1 AND wi.DesiredState = 1
-    $workerRuntimeJoin
-    WHERE d.PackageType = N'worker'
+    SELECT ai.AppInstanceId, art.Version AS TemplateVersion
+    FROM omp.AppInstances ai
+    INNER JOIN omp.ModuleInstances mi ON mi.ModuleInstanceId = ai.ModuleInstanceId
+    INNER JOIN omp.Instances i ON i.InstanceId = mi.InstanceId AND i.IsEnabled = 1
+    INNER JOIN omp.InstanceTemplates it
+        ON it.InstanceTemplateId = i.InstanceTemplateId AND it.IsEnabled = 1
+    INNER JOIN omp.InstanceTemplateModuleInstances tmi
+        ON tmi.InstanceTemplateId = it.InstanceTemplateId
+       AND tmi.ModuleInstanceKey = mi.ModuleInstanceKey AND tmi.IsEnabled = 1
+    INNER JOIN omp.InstanceTemplateAppInstances tai
+        ON tai.InstanceTemplateModuleInstanceId = tmi.InstanceTemplateModuleInstanceId
+       AND tai.AppInstanceKey = ai.AppInstanceKey
+       AND tai.IsEnabled = 1 AND tai.IsAllowed = 1 AND tai.DesiredState = 1
+    INNER JOIN omp.Artifacts art ON art.ArtifactId = tai.DesiredArtifactId
+    WHERE ai.ArtifactId IS NULL OR ai.ArtifactId <> tai.DesiredArtifactId
 ),
 -- A worker-host package is not a process of its own: it is the executable every
 -- worker process on the host runs. R12-F2 gave it a real witness -- each running
@@ -822,11 +884,15 @@ AllRows AS
                WHEN w.RuntimeArtifactId IS NULL
                    THEN N'No running artifact version was reported for this worker, so the running build cannot be verified. '
                         + N'The WorkerManager on this host predates the runtime version witness, or the omp_core migration has not been applied.'
+               WHEN p.AppInstanceId IS NOT NULL
+                   THEN N'The instance template desires artifact version ' + ISNULL(p.TemplateVersion, N'?')
+                        + N', which the HostAgent has not materialized to this app instance yet.'
                ELSE NULL
            END AS Issue
     FROM WorkerInstanceRows w
     INNER JOIN DesiredArtifactOnHost a
         ON a.HostId = w.HostId AND a.DesiredArtifactId = w.DesiredArtifactId
+    LEFT JOIN PendingTemplateApps p ON p.AppInstanceId = w.AppInstanceId
 
     UNION ALL
 
@@ -837,16 +903,18 @@ AllRows AS
            CASE WHEN d.PackageType = N'worker-host' AND ISNULL(s.RunningWorkerCount, 0) > 0
                      AND s.UnreportedHostArtifactCount = 0 AND s.DistinctHostArtifactCount = 1
                 THEN ISNULL(s.ReportedHostArtifactVersion, N'?')
-                WHEN d.PackageType = N'worker-host' AND a.ProvisioningState = 2
-                     AND ISNULL(s.RunningWorkerCount, 0) = 0
+                WHEN a.ProvisioningState = 2
+                     AND (d.PackageType = N'worker' OR ISNULL(s.RunningWorkerCount, 0) = 0)
                 THEN N'provisioned, not loaded'
                 ELSE N'unknown' END AS RuntimeVersion,
            CAST(a.ProvisioningState AS int),
            NULL,
            NULL,
-           s.OldestWorkerStartUtc,
+           CASE WHEN d.PackageType = N'worker-host' THEN s.OldestWorkerStartUtc END,
            NULL,
-           CASE WHEN ISNULL(s.RunningWorkerCount, 0) = 0
+           CASE WHEN d.PackageType = N'worker'
+                THEN N'no active worker instance'
+                WHEN ISNULL(s.RunningWorkerCount, 0) = 0
                 THEN N'no worker process running on this host'
                 ELSE CAST(s.RunningWorkerCount AS nvarchar(10)) + N' worker process(es) on this host' END,
            CASE
@@ -855,8 +923,12 @@ AllRows AS
                WHEN a.ProvisioningState <> 2 OR a.ArtifactLastError IS NOT NULL
                    THEN N'Desired artifact is not provisioned on this host (state '
                         + CAST(CAST(a.ProvisioningState AS int) AS nvarchar(10)) + N').'
-               -- A worker host build nothing loads is provisioned and idle, not wrong.
-               WHEN ISNULL(s.RunningWorkerCount, 0) = 0
+               WHEN p.AppInstanceId IS NOT NULL
+                   THEN N'The instance template desires artifact version ' + ISNULL(p.TemplateVersion, N'?')
+                        + N', which the HostAgent has not materialized to this app instance yet.'
+               -- A worker host build nothing loads is provisioned and idle, not wrong. The
+               -- same holds for a worker app that has nothing to start on this host.
+               WHEN d.PackageType = N'worker' OR ISNULL(s.RunningWorkerCount, 0) = 0
                    THEN NULL
                WHEN d.PackageType = N'worker-host' AND s.UnreportedHostArtifactCount = 0
                     AND s.DistinctHostArtifactCount > 1
@@ -881,10 +953,15 @@ AllRows AS
     INNER JOIN DesiredArtifactOnHost a
         ON a.HostId = d.HostId AND a.DesiredArtifactId = d.DesiredArtifactId
     LEFT JOIN HostWorkerStarts s ON s.HostId = d.HostId
+    LEFT JOIN PendingTemplateApps p ON p.AppInstanceId = d.AppInstanceId
+    -- A worker app is listed here only when it has nothing to start: every worker instance
+    -- is turned off, or it has neither instances nor a placement.
     WHERE d.PackageType = N'worker-host'
-       OR NOT EXISTS (SELECT 1 FROM omp.WorkerInstances wi
-                      WHERE wi.AppInstanceId = d.AppInstanceId
-                        AND wi.IsEnabled = 1 AND wi.IsAllowed = 1 AND wi.DesiredState = 1)
+       OR (NOT EXISTS (SELECT 1 FROM omp.WorkerInstances wi
+                       WHERE wi.AppInstanceId = d.AppInstanceId
+                         AND wi.IsEnabled = 1 AND wi.IsAllowed = 1 AND wi.DesiredState = 1)
+           AND (d.IsPlaced = 0
+                OR EXISTS (SELECT 1 FROM omp.WorkerInstances wi WHERE wi.AppInstanceId = d.AppInstanceId)))
 )
 SELECT HostKey, PackageType, AppKey, AppInstanceKey, WorkerInstanceKey, DesiredVersion,
        RuntimeVersion, ProvisioningState, ObservedState, StateAgeSeconds, StartedUtc,

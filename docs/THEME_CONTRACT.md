@@ -1,8 +1,9 @@
 # Theme contract (light / dark)
 
 Status: version 1, first slice. Implemented in the Portal, the Auth login page,
-the shared top bar (Razor and Blazor), the content and iFrame modules and the
-example modules' web apps (Razor, Blazor, service and worker). Consumer
+the shared top bar (Razor and Blazor), the content, iFrame and Context Guard
+modules and the example modules' web apps (Razor, Blazor, service and worker).
+The theme contract tests do not cover the Context Guard module. Consumer
 repositories can adopt it with the steps below. The contract is
 deliberately small so later steps can extend or change it; anything not listed
 here is not part of it yet.
@@ -128,7 +129,8 @@ Rules:
 
 Text must reach WCAG AA for normal text, **4.5:1**, in both palettes and on hover.
 The contrast test fails on anything below that, in the Portal, the Auth login page,
-the platform's module web apps and the example modules alike.
+the content and iFrame module web apps and the example modules alike. It does not
+measure the Context Guard module.
 
 The gate used to fail only below 3:1 (AA large text / non-text) and report the band
 between 3:1 and 4.5:1 as warnings while hard-coded colours were migrated. Once those

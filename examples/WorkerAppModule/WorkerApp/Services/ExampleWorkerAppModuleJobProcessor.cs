@@ -43,20 +43,23 @@ public sealed class ExampleWorkerAppModuleJobProcessor
             };
 
             var resultJson = JsonSerializer.Serialize(result);
-            await _jobs.CompleteAsync(job.JobId, appInstanceId, startedUtc, resultJson, ct);
+
+            // The final status is written without the stop token: a stop request must not
+            // leave a claimed job in the running state.
+            await _jobs.CompleteAsync(job.JobId, appInstanceId, startedUtc, resultJson, CancellationToken.None);
             _log.LogInformation("Completed example job {JobId} of type {RequestType}", job.JobId, job.RequestType);
         }
         catch (JsonException ex)
         {
-            await FailJobAsync(job, appInstanceId, startedUtc, ex, ct);
+            await FailJobAsync(job, appInstanceId, startedUtc, ex);
         }
         catch (SqlException ex)
         {
-            await FailJobAsync(job, appInstanceId, startedUtc, ex, ct);
+            await FailJobAsync(job, appInstanceId, startedUtc, ex);
         }
         catch (InvalidOperationException ex)
         {
-            await FailJobAsync(job, appInstanceId, startedUtc, ex, ct);
+            await FailJobAsync(job, appInstanceId, startedUtc, ex);
         }
     }
 
@@ -64,12 +67,11 @@ public sealed class ExampleWorkerAppModuleJobProcessor
         ExampleWorkerAppModuleJobWorkItem job,
         Guid appInstanceId,
         DateTime startedUtc,
-        Exception ex,
-        CancellationToken ct)
+        Exception ex)
     {
         try
         {
-            await _jobs.FailAsync(job.JobId, appInstanceId, startedUtc, ex.Message, ct);
+            await _jobs.FailAsync(job.JobId, appInstanceId, startedUtc, ex.Message, CancellationToken.None);
         }
         catch (SqlException failEx)
         {

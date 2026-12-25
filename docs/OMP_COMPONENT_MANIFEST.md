@@ -41,9 +41,10 @@ own `version`, and that value is the version that belongs in
 - `minModuleDefinitionVersion` is optional and is written into generated
   artifact package manifests as `moduleDefinition.minVersion`. Use it only when
   that component build requires SQL, OMP metadata, or another module contract
-  from a newer module definition. Leave it empty for normal code-only artifact
-  releases so the artifact can be imported and selected without bumping the
-  module definition.
+  from a newer module definition. Leave it unchanged for normal code-only artifact
+  releases. The bumped module definition must still be shipped with the artifact,
+  because `compatibleArtifacts.maxVersion` follows the component version and the
+  host rejects an artifact above the applied definition's `maxVersion`.
 - `minWorkerHostVersion` is optional and valid only for `worker` or
   `worker-plugin` components. Generated packages write it to both the artifact
   envelope and immutable `omp-worker-plugin.json` payload metadata as a
@@ -179,8 +180,11 @@ prepares ArtifactStore payloads and SQL artifact-version overrides.
 When a shared project is included in multiple publish outputs, bump every
 component whose artifact package will contain the changed binary. For example,
 changes in `OpenModulePlatform.Web.Shared` affect Portal, Auth, Content, iFrame,
-Context Guard, and the example web applications, even if the visible behavior
-changed in only one of those apps. Changes in shared package/import code should similarly bump
+Context Guard, the example web applications, and the example service and worker
+(the full list is `consumers` under `sharedProjects` in `omp-components.json`),
+even if the visible behavior changed in only one of those apps.
+`bump-version.ps1 -CascadeFrom <projectPath>` selects every declared consumer.
+Changes in shared package/import code should similarly bump
 each runtime artifact that publishes that assembly.
 
 Always bump from the current post-rebase manifest values. If another branch has

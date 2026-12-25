@@ -16,7 +16,7 @@ The module still follows the same OMP principles:
 
 - the module owns its schema and configuration table
 - Windows/integrated auth and OMP RBAC still gate the UI
-- the repository layer still talks directly to `omp_example_webapp_blazor_module.Configurations`
+- the repository layer still talks directly to `omp_example_webapp_blazor.Configurations`
 - the route structure still exposes overview, configuration list and configuration editing
 
 ## Component structure

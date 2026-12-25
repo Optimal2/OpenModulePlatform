@@ -15,7 +15,9 @@ The shared event contract lives in `OpenModulePlatform.EventPublisher.Abstractio
 - `PushEvent` is the normalized envelope.
 - `IPushEventPublisher` records a push event.
 - `PushTargetKind` defines `user`, `role`, `broadcast`, `authenticated`,
-  `app`, and `module` targets.
+  `app`, and `module` targets. A `user` target names exactly one user; an event
+  with several user ids is rejected. Publish one event per user, or use a `role`
+  target.
 - `PushEventCategory` defines common platform categories.
 
 The SQL implementation lives in `OpenModulePlatform.EventPublisher.Sql`. It
@@ -35,6 +37,9 @@ Platform producers that currently write push events:
   `PushEvents:Producers:UseOutboxForNotificationStateChanges` is `true`.
   When the flag is `false`, the same service uses the legacy direct SignalR
   path instead. The migration wrapper calls exactly one path per event.
+  Set the flag to `true` in every web app that creates notifications, not only in
+  the Portal: top bars connect to the Portal's hub, and the direct path reaches
+  only clients of the publishing app's own hub.
 - `MessageService` publishes `topbar.message-state-changed` after message
   sends and read-state updates.
 - `BannerService` publishes `topbar.banner-state-changed` after global or
@@ -100,9 +105,15 @@ The service app can then publish:
 
 ```csharp
 await publisher.PublishAsync(
-    PushEvent.ForAuthenticatedUsers(PushEventCategory.ModuleStateChanged),
+    PushEvent.ForAuthenticatedUsers(
+        PushEventCategory.ModuleStateChanged,
+        payloadJson: "{\"module\":\"<module-key>\"}"),
     ct);
 ```
+
+Include the `module` value for every target kind: `omp-live-refresh.js` filters
+`module.state-changed` events on `payload.module` and ignores events without it
+for subscriptions that set `module`.
 
 The service app writes only an outbox row. It does not host SignalR, map hubs,
 or send browser messages directly.
@@ -166,9 +177,10 @@ membership comes from the host app's own configured `ModuleKey`, so a
 per-module group for any other module key has no members and the event would
 be marked dispatched without reaching anyone. Module clients therefore scope
 `module` events by the payload's `module` discriminator (see
-`wwwroot/js/omp-live-refresh.js`); producers targeting a module must include a
-matching `"module"` value in the payload, and the dispatcher logs a warning
-when it is missing or mismatched.
+`wwwroot/js/omp-live-refresh.js`); producers of module events must include a
+matching `"module"` value in the payload whatever the target kind. The
+dispatcher logs a warning when it is missing or mismatched, but only for
+`module` targets.
 
 The browser treats push as a wake-up hint. The envelope contains `eventId`,
 `deduplicationKey`, `category`, `targetKind`, `targetValue`, and optional
@@ -194,11 +206,12 @@ polling.
 
 ## Multi-Node Delivery Boundary
 
-SignalR is registered without a Redis or other backplane dependency. In a
-multi-node IIS farm, enable sticky sessions for push mode or add a SignalR
-backplane in a later deployment design. The SQL outbox keeps events durable, but
-without sticky sessions or a backplane a browser connected to one node may not
-receive a SignalR send performed by another node immediately. The event is not
-lost; it remains in the outbox until a dispatcher claims it, and delivery to a
-browser connected to another node may be delayed until that node's dispatcher
-polls and sends the wake-up hint.
+SignalR is registered without a Redis or other backplane dependency. Each outbox
+row is claimed by one node at a time and marked `dispatched` after that node has
+sent it; no other node sends it again. In a multi-node IIS farm a browser
+connected to another node therefore does not receive that wake-up hint at all.
+Sticky sessions keep a browser's SignalR connection on one node but do not
+control which node's dispatcher claims a row, so they do not solve this. Add a
+SignalR backplane before relying on push mode in a farm, or use topbar update
+mode `poll`. The state itself is not lost: clients see it on the next page load,
+summary refresh or poll.

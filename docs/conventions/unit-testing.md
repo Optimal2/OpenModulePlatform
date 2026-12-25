@@ -192,16 +192,17 @@ gate.**
 - **Pins (in `Directory.Packages.props`, CPM):** `Microsoft.NET.Test.Sdk`, `xunit`,
   `xunit.runner.visualstudio` and `coverlet.collector`; read the current versions from that file, not from this
   page (numbers here drift with every dependency update). TargetFramework
-  `net10.0`, SDK pinned in `global.json`. Add `Microsoft.AspNetCore.Mvc.Testing` (currently 10.0.x)
-  for web-host tests, `Xunit.SkippableFact` **1.5.85** for DB-gated tests and `Microsoft.Playwright`
-  **1.62.0** for the UI tier.
+  `net10.0`, SDK pinned in `global.json`. Add `Microsoft.AspNetCore.Mvc.Testing` for web-host
+  tests, `Xunit.SkippableFact` for DB-gated tests and `Microsoft.Playwright` for the UI tier, all
+  at the versions in `OpenModulePlatform/Directory.Packages.props`.
 - **Runner baseline rationale (decided 2026-08-31):** the supported baseline is a runner-only
   upgrade. The adapter's package documentation states that `xunit.runner.visualstudio` 4.0.0 runs
   projects built with xUnit.net v2 and v3, and its `net8.0` asset has no dependency on an xUnit
   core package. The v2-to-v3 migration (renaming `xunit` to `xunit.v3`, executable test projects,
   v3 APIs) is a separate step and not a prerequisite for runner 4.0.0; it is outside this baseline.
-  Repositories that link `tests/shared/Ui/*.cs` apply the exact pins above; no shared fixture API
-  changes are required. References: the
+  Repositories that link `tests/shared/Ui/*.cs` apply the exact pins in
+  `OpenModulePlatform/Directory.Packages.props`; no shared fixture API changes are required.
+  References: the
   [Visual Studio adapter package](https://www.nuget.org/packages/xunit.runner.visualstudio/4.0.0),
   [xUnit.net runner package guidance](https://xunit.net/docs/nuget-packages-v3) and
   [the v2-to-v3 migration guide](https://xunit.net/docs/getting-started/v3/migration).
@@ -220,9 +221,9 @@ gate.**
   browser is available.
 - **Execution:** `dotnet test` in the repo's local pre-push gate (`scripts/local-ci.ps1` /
   `.githooks/pre-push.ps1`), followed by the OMP zero-execution gate
-  `scripts/omp/assert-tests-executed.ps1`. GitHub CI may stay build-only for consumer repos
-  (metered minutes, no SQL Server on runners); repos whose tests are all Tier D should consider a
-  CI `dotnet test` step.
+  `scripts/omp/assert-tests-executed.ps1`. GitHub CI also runs `dotnet test` in every .NET
+  repo, with `Category!=Ui` in the consumer repos; a repo whose Tier C tests must run in CI
+  provisions SQL Server LocalDB or Express on the runner.
 - **Coverage:** keep `coverlet.collector` in every test project (it is harmless) and document the
   manual invocation `dotnet test --collect:"XPlat Code Coverage"`. No CI coverage upload is
   required today.
@@ -251,13 +252,12 @@ done and recorded in the changelog.
 
 | Repo | Remaining | Priority |
 |---|---|---|
-| Tailwind (PrintConnect) | Add `coverlet.collector` 10.0.1 to `Directory.Packages.props`; add a `global.json` SDK pin (the only repo without one, so it floats to the build host's SDK). Keep the `tests/` folder layout - renaming is low-value churn. | Low |
+| Tailwind (PrintConnect) | Add `coverlet.collector` to `Directory.Packages.props` at the version in `OpenModulePlatform/Directory.Packages.props`. Keep the `tests/` folder layout - renaming is low-value churn. | Low |
 | ODVGateway | Introduce `Directory.Packages.props` (the only .NET repo without CPM) and a `.slnx` grouping `src/ODVGateway` and `tests/ODVGateway.Tests`; keep the smoke script as the e2e gate. | Low-Medium |
 | OpenModulePlatform | Adopt `[SkippableFact]` + env-var gating for Tier C tests so `dotnet test` passes on machines without SQL Server (CI currently sidesteps this with a `--filter`, tracked in `docs/TEST_DEBT.md`). `coverlet.collector` is referenced by every test project since 2026-09-21 (UiTests and Web.Shared.Analyzers.Tests were the two missing). | Low |
 | Globex | Replace the two test classes that reach private static production methods via reflection (`StatusCodeParsingTests.cs`, `CollisionSearchFilterQueryParserTests.cs`, noted in the 2026-07-15 audit; not re-measured) with public-API tests. | Low |
 | Contoso | Optionally rename `Contoso.Tests` to `Contoso.Runtime.Tests` to match the `<ProjectUnderTest>.Tests` convention (it tests `Contoso.Runtime`). | Very low |
 | AgentDocMap | Deduplicate the local `withTempDir` copy in `test/secretSafety.test.js` by importing `test/testUtils.js`. | Very low |
-| Consumer .NET repos | GitHub CI is build + validate only; tests run in the local gate. Consider a Tier D-only `dotnet test` step. | Low |
 
 ## 4. Changelog
 

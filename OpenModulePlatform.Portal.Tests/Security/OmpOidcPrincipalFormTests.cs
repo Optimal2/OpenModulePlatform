@@ -214,6 +214,60 @@ public sealed class OmpOidcPrincipalFormTests
         Assert.Contains("CONTOSO", domains);
     }
 
+    [Theory]
+    [InlineData("name", "Archive Admin")]
+    [InlineData("name", @"CONTOSO\anna")]
+    [InlineData("Name", @"CONTOSO\anna")]
+    [InlineData("", @"CONTOSO\anna")]
+    public void DisplayName_NeverBecomesAUserPrincipal(string nameClaimType, string displayName)
+    {
+        // A role row can hold exactly the text another person has as display name.
+        var principal = CreatePrincipal(
+            new Claim("sub", "pairwise-subject-1"),
+            new Claim("name", displayName));
+        var options = new OmpOidcOptions
+        {
+            ClaimTypes = new OmpOidcClaimTypeOptions { NameClaimType = nameClaimType }
+        };
+
+        var resolved = OmpOidcClaimResolver.Resolve(principal, options);
+        Assert.NotNull(resolved);
+
+        // The name is still what the account is shown as.
+        Assert.Equal(displayName, resolved.UserName);
+        Assert.True(resolved.UserNameIsDisplayName);
+
+        var rolePrincipals = OmpAuthRepository.BuildOidcRolePrincipals(resolved, resolved.Groups);
+
+        Assert.DoesNotContain(rolePrincipals, p => p.PrincipalType is "User" or "ADUser");
+        Assert.Contains(("OIDCSubject", "pairwise-subject-1"), rolePrincipals);
+    }
+
+    [Theory]
+    [InlineData("preferred_username")]
+    [InlineData("upn")]
+    public void AccountNameClaim_BecomesUserPrincipals(string claimType)
+    {
+        var principal = CreatePrincipal(
+            new Claim("sub", "pairwise-subject-1"),
+            new Claim(claimType, "anna@contoso.example"),
+            new Claim("name", "Archive Admin"));
+        var options = new OmpOidcOptions
+        {
+            ClaimTypes = new OmpOidcClaimTypeOptions { NameClaimType = claimType }
+        };
+
+        var resolved = OmpOidcClaimResolver.Resolve(principal, options);
+        Assert.NotNull(resolved);
+        Assert.False(resolved.UserNameIsDisplayName);
+
+        var rolePrincipals = OmpAuthRepository.BuildOidcRolePrincipals(resolved, resolved.Groups);
+
+        Assert.Contains(("User", "anna@contoso.example"), rolePrincipals);
+        Assert.Contains(("ADUser", "anna@contoso.example"), rolePrincipals);
+        Assert.DoesNotContain(rolePrincipals, p => p.Principal == "Archive Admin");
+    }
+
     [Fact]
     public void SignInPrincipals_CarryOnlyRoleMappedGroups()
     {

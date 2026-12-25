@@ -38,7 +38,7 @@ Excluded on purpose:
 
 ## What changed in this fixed version
 
-- Native `dotnet` commands are now executed with `$PSNativeCommandUseErrorActionPreference = $false` inside a local script block.
+- Native `dotnet` commands are now executed with `$PSNativeCommandUseErrorActionPreference = $false` in the function's own scope, not in a child script block, so the exit code and output are captured.
 - Restore and publish output are captured into log files instead of surfacing as `NativeCommandError` from stderr.
 - The script requires `OpenModulePlatform.slnx` in the repo root.
 - Restore now writes to `artifacts\publish\restore.log`.

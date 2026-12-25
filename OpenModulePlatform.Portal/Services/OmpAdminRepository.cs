@@ -15,6 +15,33 @@ public sealed partial class OmpAdminRepository
     private const int SysnameLength = 128;
     private const int ObjectNameParameterLength = 2 * SysnameLength + 1;
 
+    // Collects the artifacts that hosts reference directly. The HostAgent artifact is only
+    // referenced this way, because it has no app or worker instance. The tables are read
+    // conditionally since the queries also run before a core definition has added them.
+    private const string HostArtifactReferencesSql = @"
+DECLARE @HostArtifactReferences TABLE
+(
+    ReferenceKind nvarchar(50) NOT NULL,
+    ReferenceKey nvarchar(100) NOT NULL,
+    ArtifactId int NOT NULL
+);
+
+IF OBJECT_ID(N'omp.HostAgentDesiredStates', N'U') IS NOT NULL
+BEGIN
+    INSERT INTO @HostArtifactReferences(ReferenceKind, ReferenceKey, ArtifactId)
+    SELECT N'HostAgent desired state', CONVERT(nvarchar(100), desired.HostId), desired.ArtifactId
+    FROM omp.HostAgentDesiredStates desired;
+END;
+
+IF OBJECT_ID(N'omp.HostArtifactRequirements', N'U') IS NOT NULL
+BEGIN
+    INSERT INTO @HostArtifactReferences(ReferenceKind, ReferenceKey, ArtifactId)
+    SELECT N'Host requirement', CONVERT(nvarchar(100), requirement.HostArtifactRequirementId), requirement.ArtifactId
+    FROM omp.HostArtifactRequirements requirement
+    WHERE requirement.IsEnabled = 1;
+END;
+";
+
     private readonly SqlConnectionFactory _db;
 
     public OmpAdminRepository(SqlConnectionFactory db)
@@ -465,7 +492,7 @@ INNER JOIN omp.Apps a ON a.AppId = ar.AppId
 INNER JOIN omp.Modules m ON m.ModuleId = a.ModuleId
 WHERE m.ModuleKey = @ModuleKey
 ORDER BY a.AppKey, ar.PackageType, ar.TargetName, ar.CreatedUtc DESC, ar.ArtifactId DESC;"
-            : @"
+            : HostArtifactReferencesSql + @"
 WITH CurrentReferences AS
 (
     SELECT tai.DesiredArtifactId AS ArtifactId
@@ -483,6 +510,11 @@ WITH CurrentReferences AS
     SELECT wi.ArtifactId
     FROM omp.WorkerInstances wi
     WHERE wi.ArtifactId IS NOT NULL
+
+    UNION
+
+    SELECT hostReference.ArtifactId
+    FROM @HostArtifactReferences hostReference
 )
 SELECT DISTINCT ar.ArtifactId,
        m.ModuleKey,
@@ -649,7 +681,7 @@ ORDER BY AppKey, PackageType, TargetName, ModuleDefinitionArtifactCompatibilityI
         string moduleKey,
         CancellationToken ct)
     {
-        const string sql = @"
+        const string sql = HostArtifactReferencesSql + @"
 WITH CurrentReferences AS
 (
     SELECT N'Installation template' AS ReferenceKind,
@@ -673,6 +705,13 @@ WITH CurrentReferences AS
            wi.ArtifactId
     FROM omp.WorkerInstances wi
     WHERE wi.ArtifactId IS NOT NULL
+
+    UNION ALL
+
+    SELECT hostReference.ReferenceKind,
+           hostReference.ReferenceKey,
+           hostReference.ArtifactId
+    FROM @HostArtifactReferences hostReference
 )
 SELECT DISTINCT
        r.ReferenceKind,

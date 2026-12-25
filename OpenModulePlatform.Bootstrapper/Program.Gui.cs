@@ -1168,6 +1168,7 @@ internal static partial class Program
 
         private void RefreshInstallerState()
         {
+            var hadDeveloperSource = _hasDeveloperSource;
             _hasExistingInstallation = DetectExistingInstallation(out var installationDetails);
             _hasDeveloperSource = HasDeveloperSourceAvailable(out var developerSourceDetails);
 
@@ -1198,7 +1199,14 @@ internal static partial class Program
                 : "Developer source repositories are not available for this profile. Package refresh options are disabled.";
             _refreshPackageBeforePrimaryAction.Visible = _hasDeveloperSource;
             _refreshPackageBeforePrimaryAction.Enabled = _hasDeveloperSource;
-            _refreshPackageBeforePrimaryAction.Checked = _hasDeveloperSource;
+            if (_hasDeveloperSource != hadDeveloperSource)
+            {
+                // The primary action calls this method before it reads the option, so the default
+                // may only be applied when availability changes. Otherwise it replaces the
+                // operator's choice.
+                _refreshPackageBeforePrimaryAction.Checked = _hasDeveloperSource;
+            }
+
             _refreshObjectArchiveButton.Visible = _hasDeveloperSource;
             _refreshObjectArchiveButton.Enabled = _hasDeveloperSource;
             _refreshAndStageGlobalPackageButton.Visible = _hasDeveloperSource;
@@ -3673,6 +3681,13 @@ internal static partial class Program
                         lines,
                         existingPackagePath: libraryPath);
 
+                    if (sourcePackage is null && !string.IsNullOrWhiteSpace(component.ProjectPath))
+                    {
+                        lines.Add($"  WARN    {component.ComponentKey}: {packageName} could not be selectively built; the existing package library artifact was left in place and is NOT known to match the source.");
+                        warnings++;
+                        continue;
+                    }
+
                     if (TryRefreshPackageLibraryArtifactFromSource(
                             sourcePackage,
                             libraryPath,
@@ -5026,9 +5041,13 @@ internal static partial class Program
 
                 WarnWhenRebuildingUnbumpedVersion(component, existingPackagePath, lines);
 
-                builtPackage = TryBuildSourceArtifactPackage(component, packageName, lines, restores);
+                builtPackage = TryBuildSourceArtifactPackage(component, packageName, lines, restores, out var buildFailed);
                 builtPackages[packageName] = builtPackage;
-                if (builtPackage is not null)
+
+                // Only a component this installer cannot build may use an archive from the search
+                // roots. After a failed build, an archive with the same name is from an earlier
+                // build and must not be reported as the current source.
+                if (builtPackage is not null || buildFailed)
                 {
                     return builtPackage;
                 }
@@ -5042,8 +5061,10 @@ internal static partial class Program
             string packageName,
             List<string> lines,
             DotNetRestorePlan restores,
+            out bool buildFailed,
             ReleaseComponentSigning? signing = null)
         {
+            buildFailed = false;
             if (string.IsNullOrWhiteSpace(component.ProjectPath))
             {
                 lines.Add($"  BUILD   {component.ComponentKey}: skipped selective build because the component manifest has no projectPath.");
@@ -5119,6 +5140,7 @@ internal static partial class Program
             catch (Exception ex) when (signing is null && (ex is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception))
             {
                 lines.Add($"  BUILD   {component.ComponentKey}: selective build failed: {ex.Message}");
+                buildFailed = true;
                 return null;
             }
             finally
@@ -5194,7 +5216,7 @@ internal static partial class Program
                 return plan.ReusablePackagePath;
             }
 
-            return TryBuildSourceArtifactPackage(plan.Component, plan.PackageName, lines, restores, signing)
+            return TryBuildSourceArtifactPackage(plan.Component, plan.PackageName, lines, restores, out _, signing)
                 ?? throw new InvalidOperationException($"Could not build release artifact {plan.PackageName} from its declared project.");
         }
 
@@ -6660,6 +6682,10 @@ ORDER BY ar.ArtifactId DESC;
             Text = "Create"
         };
 
+        // Every offered object is selected unless the operator cleared it. Objects that a new host
+        // or filter adds to the list are therefore selected too.
+        private readonly HashSet<string> _clearedPackagePaths = new(StringComparer.OrdinalIgnoreCase);
+
         private bool _outputPathIsAutomatic = true;
         private bool _updatingOutputPath;
 
@@ -6874,22 +6900,22 @@ ORDER BY ar.ArtifactId DESC;
 
         private void UpdateHostObjectState()
         {
-            var hostChoice = SelectedHostChoice;
-            var hasHost = !string.IsNullOrWhiteSpace(hostChoice?.HostKey);
-            _includeHostObjects.Enabled = hasHost;
-            if (!hasHost)
-            {
-                _includeHostObjects.Checked = false;
-            }
+            // The option has no effect without a target host. Its value is kept, so that a host
+            // selected later gets its host-specific objects.
+            _includeHostObjects.Enabled = !string.IsNullOrWhiteSpace(SelectedHostChoice?.HostKey);
         }
 
         private void RefreshCandidateList()
         {
-            var previouslyChecked = _itemList.CheckedItems
+            var checkedPackagePaths = _itemList.CheckedItems
                 .OfType<UniversalPackageCandidateListItem>()
                 .Select(item => item.Candidate.PackagePath)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var hadSelection = _itemList.Items.Count > 0;
+            _clearedPackagePaths.ExceptWith(checkedPackagePaths);
+            _clearedPackagePaths.UnionWith(_itemList.Items
+                .OfType<UniversalPackageCandidateListItem>()
+                .Select(item => item.Candidate.PackagePath)
+                .Where(path => !checkedPackagePaths.Contains(path)));
 
             _itemList.BeginUpdate();
             _itemList.Items.Clear();
@@ -6906,12 +6932,10 @@ ORDER BY ar.ArtifactId DESC;
             foreach (var candidate in candidates)
             {
                 var item = new UniversalPackageCandidateListItem(candidate);
-                var isChecked = !hadSelection || previouslyChecked.Contains(candidate.PackagePath);
-                _itemList.Items.Add(item, isChecked);
+                _itemList.Items.Add(item, !_clearedPackagePaths.Contains(candidate.PackagePath));
             }
 
             _itemList.EndUpdate();
-            _itemSummaryLabel.Text = $"{candidates.Count} package object(s)";
             UpdateCreateButtonState();
         }
 
@@ -6986,6 +7010,7 @@ ORDER BY ar.ArtifactId DESC;
 
         private void UpdateCreateButtonState()
         {
+            _itemSummaryLabel.Text = $"{_itemList.CheckedItems.Count} of {_itemList.Items.Count} package object(s) selected";
             _createButton.Enabled =
                 !string.IsNullOrWhiteSpace(_packageKeyBox.Text)
                 && !string.IsNullOrWhiteSpace(_packageVersionBox.Text)
@@ -7465,11 +7490,22 @@ ORDER BY ar.ArtifactId DESC;
             {
                 try
                 {
-                    using var entryStream = entry.Open();
-                    using var memory = new MemoryStream();
-                    entryStream.CopyTo(memory);
-                    memory.Position = 0;
-                    using var nested = new ZipArchive(memory, ZipArchiveMode.Read);
+                    // A MemoryStream cannot hold a payload above 2 GB, and ZipArchive needs a
+                    // seekable stream, so the payload goes through a temporary file.
+                    using var payload = new FileStream(
+                        Path.Join(Path.GetTempPath(), "omp-artifact-payload-" + Guid.NewGuid().ToString("N") + ".zip"),
+                        FileMode.CreateNew,
+                        FileAccess.ReadWrite,
+                        FileShare.None,
+                        bufferSize: 81920,
+                        FileOptions.DeleteOnClose);
+                    using (var entryStream = entry.Open())
+                    {
+                        entryStream.CopyTo(payload);
+                    }
+
+                    payload.Position = 0;
+                    using var nested = new ZipArchive(payload, ZipArchiveMode.Read);
                     var nestedConfigEntries = nested.Entries.Where(nestedEntry =>
                         !string.IsNullOrWhiteSpace(nestedEntry.Name)
                         && RuntimeConfigurationFiles.IsRuntimeConfigurationFileName(nestedEntry.Name));

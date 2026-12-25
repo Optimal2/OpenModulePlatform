@@ -237,11 +237,7 @@ public static class InstallOrchestrator
             request.ConfigPath,
             request.PayloadRoot,
             ArtifactPreparationMode.InstallOrUpdate);
-        await InstallationEngine.RegisterPackageArtifactsAsync(config);
-        await InstallationEngine.RegisterPreparedArtifactConfigurationFilesAsync(config, preparedConfigurationFiles);
-        await InstallationEngine.CopyMissingArtifactConfigurationFilesFromPreviousVersionsAsync(
-            config,
-            preparedConfigurationFiles);
+        await InstallationEngine.RegisterPackageArtifactsWithConfigurationAsync(config, preparedConfigurationFiles);
         InstallationEngine.PublishAvailableDeploymentObjects(config, request.PayloadRoot);
 
         if (config.HostAgent.Enabled)

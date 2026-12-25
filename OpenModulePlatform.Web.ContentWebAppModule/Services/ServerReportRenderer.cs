@@ -1,4 +1,5 @@
 // File: OpenModulePlatform.Web.ContentWebAppModule/Services/ServerReportRenderer.cs
+using System.Globalization;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -130,7 +131,7 @@ public sealed class ServerReportRenderer
         CancellationToken ct)
     {
         var definition = await _definitionLoader.LoadAsync(reportKey, ct).ConfigureAwait(false);
-        var result = await _queryRunner.ExecuteAsync(definition, ct).ConfigureAwait(false);
+        var result = await _queryRunner.ExecuteAsync(definition, CultureInfo.InvariantCulture, ct).ConfigureAwait(false);
         return RenderJavaScriptResult(result, ResolveJavaScriptVariableName(reportKey, variableName), readerScriptUrl);
     }
 

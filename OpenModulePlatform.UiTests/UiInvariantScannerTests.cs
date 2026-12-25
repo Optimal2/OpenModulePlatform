@@ -23,7 +23,8 @@ public sealed class UiInvariantScannerTests(PlaywrightSessionFixture playwright)
     [InlineData("height: 24px;", true)]
     [InlineData("width: 40px;", true)]
     [InlineData("clip-path: inset(0 90px 0 0);", true)]
-    [InlineData("z-index: -1;", true)]
+    // The track isolates its own stacking context, so -1 still paints above the track background.
+    [InlineData("z-index: -1;", false)]
     [InlineData("z-index: 2;", true)]
     public async Task Text_uses_only_a_visible_opaque_surface_behind_all_its_rectangles(
         string surfaceStyle, bool expectFinding, string textColor = "white")

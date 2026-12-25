@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using OpenModulePlatform.Web.Shared.Navigation;
 using OpenModulePlatform.Web.Shared.Notifications;
 using OpenModulePlatform.Web.Shared.Security;
@@ -191,7 +192,9 @@ ORDER BY created_at DESC,
                 rdr.IsDBNull(5) ? null : rdr.GetString(5),
                 rdr.IsDBNull(6) ? null : rdr.GetString(6),
                 rdr.IsDBNull(7) ? null : rdr.GetString(7),
-                rdr.GetDateTime(8),
+                // The column holds UTC but datetime2 carries no kind; an unspecified value
+                // would be shifted as server-local time and move the paging cursor.
+                DateTime.SpecifyKind(rdr.GetDateTime(8), DateTimeKind.Utc),
                 rdr.GetBoolean(9)));
         }
 
@@ -444,12 +447,14 @@ WHERE user_id = @user_id
     // result and stop re-running OBJECT_ID on every count/list/summary call (R5-E8,
     // same pattern as R4-E11). Only "true" is cached: a "false" from an early-boot
     // or not-yet-installed probe keeps retrying instead of disabling the feature for
-    // the whole process lifetime.
-    private static bool _notificationsTableExists;
+    // the whole process lifetime. The key names the database, because a positive answer
+    // says nothing about another database that the same process also connects to.
+    private static readonly ConcurrentDictionary<string, bool> DatabasesWithNotifications = new(StringComparer.OrdinalIgnoreCase);
 
     private static async Task<bool> NotificationsTableExistsAsync(SqlConnection conn, CancellationToken ct)
     {
-        if (_notificationsTableExists)
+        var databaseKey = $"{conn.DataSource}|{conn.Database}";
+        if (DatabasesWithNotifications.ContainsKey(databaseKey))
         {
             return true;
         }
@@ -459,7 +464,7 @@ WHERE user_id = @user_id
         var exists = Convert.ToBoolean(await cmd.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
         if (exists)
         {
-            _notificationsTableExists = true;
+            DatabasesWithNotifications.TryAdd(databaseKey, true);
         }
 
         return exists;

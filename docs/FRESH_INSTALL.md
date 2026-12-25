@@ -18,12 +18,17 @@ developer-side HostAgent-first package, see
   always targets a real, prepared profile. Set `profile.displayName` to a
   human-readable name (for example the server role); without it the installer
   labels the profile after the file name, i.e. "bootstrap".
-  Clear-text passwords are refused: `hostAgent.serviceAccountPassword`,
-  `hostAgent.iisAppPoolPassword`, `hostAgent.serviceAppPassword` and
-  `sql.password` in `bootstrap.json`, plus every `*Password` field in an
-  optional `package.psd1` next to it, must be empty or hold an
-  `enc:aesgcm:v1:` value (`scripts/protect-bootstrap-config-secrets.ps1`
-  produces them). A non-empty `security.portableEncryptionKey` is allowed but
+  Clear-text passwords are refused. `hostAgent.serviceAccountPassword`,
+  `hostAgent.iisAppPoolPassword`, `hostAgent.serviceAppPassword`,
+  `hostAgent.iisAppPoolOverrides.*.password` and
+  `hostAgent.serviceAppIdentityOverrides.*.password` in `bootstrap.json` must
+  be empty or hold an `enc:aesgcm:v1:` value
+  (`scripts/protect-bootstrap-config-secrets.ps1` produces them). Clear-text
+  `*Password` keys under `hostAgent.appSettings`, passwords in connection
+  strings and `*Password` fields in an optional `package.psd1` next to it are
+  refused as well. `sql.password` must be empty: an encrypted value is also
+  refused because the installer does not decrypt that field; use integrated
+  security. A non-empty `security.portableEncryptionKey` is allowed but
   prints a warning: the package then carries a secret and must be guarded
   like a password (and never committed).
 - `-PayloadSourceRoot` — the gathered artifact/payload source, i.e. what

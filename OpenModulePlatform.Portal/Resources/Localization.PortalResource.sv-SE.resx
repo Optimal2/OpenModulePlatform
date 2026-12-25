@@ -705,11 +705,11 @@
   <data name="Back to artifacts" xml:space="preserve">
     <value>Tillbaka till artefakter</value>
   </data>
-  <data name="Delete this artifact? App instances depending on it must be updated first." xml:space="preserve">
-    <value>Ta bort den här artefakten? Appinstanser som beror på den måste uppdateras först.</value>
+  <data name="Delete this artifact and its configuration files? Every app, worker and desired app row that uses it loses its selected version. This cannot be undone." xml:space="preserve">
+    <value>Ta bort den här artefakten och dess konfigurationsfiler? Alla rader för appar, workers och önskade appar som använder den förlorar sin valda version. Det går inte att ångra.</value>
   </data>
-  <data name="Delete is blocked while app instances still point at this artifact." xml:space="preserve">
-    <value>Borttagning blockeras så länge appinstanser fortfarande pekar på denna artefakt.</value>
+  <data name="Delete is not blocked by app instances that use this artifact. It clears their selected version and removes the HostAgent desired state and configuration files of this artifact. Select another version for those rows first." xml:space="preserve">
+    <value>Borttagning blockeras inte av appinstanser som använder artefakten. Den rensar deras valda version och tar bort artefaktens önskade HostAgent-tillstånd och konfigurationsfiler. Välj en annan version för de raderna först.</value>
   </data>
   <data name="Delete artifact" xml:space="preserve">
     <value>Ta bort artefakt</value>
@@ -747,14 +747,14 @@
   <data name="Delete this host? App instances using it must be moved or removed first." xml:space="preserve">
     <value>Ta bort den här värden? Appinstanser som använder den måste flyttas eller tas bort först.</value>
   </data>
-  <data name="Delete this host? App and worker instances are kept, but their host placement and HostAgent deployment state for this host are removed." xml:space="preserve">
-    <value>Ta bort den här värden? App- och arbetarinstanser behålls, men deras värdplacering och HostAgent-status för den här värden tas bort.</value>
+  <data name="Delete this host? App and worker instances on it are kept but disabled, and their host placement is removed. HostAgent state and jobs for this host, including queued maintenance cleanup, are also removed." xml:space="preserve">
+    <value>Ta bort den här värden? App- och arbetarinstanser på den behålls men inaktiveras, och deras värdplacering tas bort. HostAgent-status och jobb för den här värden, även köad underhållsrensning, tas också bort.</value>
   </data>
   <data name="Host deletion is blocked when app instances or deployments still reference the host." xml:space="preserve">
     <value>Borttagning av värd blockeras när appinstanser eller distributioner fortfarande refererar till värden.</value>
   </data>
-  <data name="Use host deletion for stale or incorrect host rows. App and worker instances are detached from this host instead of being deleted." xml:space="preserve">
-    <value>Använd borttagning av värd för gamla eller felaktiga värdrader. App- och arbetarinstanser kopplas loss från värden i stället för att tas bort.</value>
+  <data name="Use host deletion for stale or incorrect host rows. App and worker instances are detached from this host and disabled instead of being deleted. Choose a new placement and enable them to use them again." xml:space="preserve">
+    <value>Använd borttagning av värd för gamla eller felaktiga värdrader. App- och arbetarinstanser kopplas loss från värden och inaktiveras i stället för att tas bort. Välj en ny placering och aktivera dem för att använda dem igen.</value>
   </data>
   <data name="Delete host" xml:space="preserve">
     <value>Ta bort värd</value>
@@ -992,6 +992,21 @@
   </data>
   <data name="Delete permission" xml:space="preserve">
     <value>Ta bort behörighet</value>
+  </data>
+  <data name="Built-in permissions cannot be renamed." xml:space="preserve">
+    <value>Inbyggda behörigheter kan inte byta namn.</value>
+  </data>
+  <data name="Built-in permissions cannot be deleted." xml:space="preserve">
+    <value>Inbyggda behörigheter kan inte tas bort.</value>
+  </data>
+  <data name="This permission cannot be removed from the built-in role." xml:space="preserve">
+    <value>Behörigheten kan inte tas bort från den inbyggda rollen.</value>
+  </data>
+  <data name="Delete this permission? Role links will also be removed. Widgets and apps left without a rule become visible to Portal administrators only." xml:space="preserve">
+    <value>Ta bort den här behörigheten? Kopplingar till roller tas också bort. Widgetar och appar som blir utan regel syns sedan bara för Portal-administratörer.</value>
+  </data>
+  <data name="Delete this role? Linked role assignments will also be removed. Widgets and apps left without a rule become visible to Portal administrators only." xml:space="preserve">
+    <value>Ta bort den här rollen? Kopplade rolltilldelningar tas också bort. Widgetar och appar som blir utan regel syns sedan bara för Portal-administratörer.</value>
   </data>
   <data name="Danger zone" xml:space="preserve">
     <value>Riskzon</value>
@@ -1762,6 +1777,7 @@
   <data name="No previous artifact configuration files were found to copy." xml:space="preserve"><value>Inga tidigare konfigurationsfiler för artefakten hittades att kopiera.</value></data>
   <data name="Copied {0} configuration file(s) from artifact version {1}." xml:space="preserve"><value>Kopierade {0} konfigurationsfil(er) från artefaktversion {1}.</value></data>
   <data name="Preserved {0} operator-edited configuration file(s) from version {1}: {2}." xml:space="preserve"><value>Bevarade {0} operatörsredigerade konfigurationsfil(er) från version {1}: {2}.</value></data>
+  <data name="Carried forward {0} configuration file(s) without a package baseline from version {1}: {2}. Compare them with the package files." xml:space="preserve"><value>Förde över {0} konfigurationsfil(er) utan paketbaslinje från version {1}: {2}. Jämför dem med paketets filer.</value></data>
   <data name="Warning: configuration file(s) differ from version {0} and were taken from the package. Review them for lost operator edits: {1}." xml:space="preserve"><value>Varning: konfigurationsfil(er) skiljer sig från version {0} och togs från paketet. Granska dem för förlorade operatörsredigeringar: {1}.</value></data>
   <data name="Warning: operator-edited configuration file(s) from version {0} are not part of this package and were not carried forward: {1}." xml:space="preserve"><value>Varning: operatörsredigerade konfigurationsfil(er) från version {0} ingår inte i det här paketet och fördes inte vidare: {1}.</value></data>
   <data name="Operator-edited configuration files from the previous version could not be checked. Review the artifact edit page before deploying this version." xml:space="preserve"><value>Operatörsredigerade konfigurationsfiler från föregående version kunde inte kontrolleras. Granska artefaktens redigeringssida innan du driftsätter den här versionen.</value></data>
@@ -3088,6 +3104,24 @@
   <data name="The artifact store could not be accessed: {0}" xml:space="preserve">
     <value>Artefaktlagret kunde inte nås: {0}</value>
   </data>
+  <data name="The previous artifact files could not be restored to the artifact store. A complete copy is kept in '{0}'." xml:space="preserve">
+    <value>De tidigare artefaktfilerna kunde inte återställas till artefaktlagret. En fullständig kopia finns kvar i '{0}'.</value>
+  </data>
+  <data name="The last export left out {0} historical artifact version(s) because their files are missing from the artifact store: {1}." xml:space="preserve">
+    <value>Den senaste exporten utelämnade {0} historiska artefaktversioner eftersom deras filer saknas i artefaktlagret: {1}.</value>
+  </data>
+  <data name="The file name does not match the selected app, package type, target and version. Check the selection or choose another file." xml:space="preserve">
+    <value>Filnamnet stämmer inte med vald app, pakettyp, mål och version. Kontrollera valet eller välj en annan fil.</value>
+  </data>
+  <data name="The desired artifact was changed after this form was opened. Open the desired app again and repeat your changes." xml:space="preserve">
+    <value>Den önskade artefakten ändrades efter att formuläret öppnades. Öppna den önskade appen igen och gör om dina ändringar.</value>
+  </data>
+  <data name="The key of an existing module instance cannot be changed. Disable this module instance and add a new one with the new key instead." xml:space="preserve">
+    <value>Nyckeln för en befintlig modulinstans kan inte ändras. Inaktivera modulinstansen och lägg till en ny med den nya nyckeln i stället.</value>
+  </data>
+  <data name="This module definition version is currently applied. Select Apply immediately to replace it, or use a new definition version." xml:space="preserve">
+    <value>Den här versionen av moduldefinitionen är applicerad just nu. Välj Applicera direkt för att ersätta den, eller använd en ny definitionsversion.</value>
+  </data>
   <data name="The module definition SQL repair failed: {0}" xml:space="preserve">
     <value>SQL-reparationen av moduldefinitionen misslyckades: {0}</value>
   </data>
@@ -3168,6 +3202,9 @@
   <data name="The ADFS authentication provider was not found." xml:space="preserve"><value>ADFS-autentiseringsleverantören hittades inte.</value></data>
   <data name="The duplicate user has no enabled ADFS auth links to move." xml:space="preserve"><value>Den duplicerade användaren har inga aktiverade ADFS-autentiseringslänkar att flytta.</value></data>
   <data name="The duplicate user has enabled non-ADFS auth links. Remove or review those links before running this repair." xml:space="preserve"><value>Den duplicerade användaren har aktiverade icke-ADFS-autentiseringslänkar. Ta bort eller granska dessa länkar innan reparationen körs.</value></data>
+  <data name="Roles that will not move" xml:space="preserve"><value>Roller som inte flyttas</value></data>
+  <data name="The duplicate user has these roles directly and the target user does not. Assign them to the target user if they are still needed." xml:space="preserve"><value>Dubblettanvändaren har dessa roller direkt men målanvändaren har dem inte. Tilldela dem till målanvändaren om de fortfarande behövs.</value></data>
+  <data name="These roles were not moved: {0}." xml:space="preserve"><value>Dessa roller flyttades inte: {0}.</value></data>
   <data name="Conflicting ADFS auth links were found. No repair can run until the auth-link data is reviewed." xml:space="preserve"><value>Motstridiga ADFS-autentiseringslänkar hittades. Ingen reparation kan köras förrän autentiseringslänkarna har granskats.</value></data>
   <data name="The duplicate user's ADFS auth links changed during the repair. Preview again before retrying." xml:space="preserve"><value>Den duplicerade användarens ADFS-autentiseringslänkar ändrades under reparationen. Förhandsgranska igen innan du försöker på nytt.</value></data>
   <data name="The ADFS duplicate repair could not be completed." xml:space="preserve"><value>ADFS-dubblettreparationen kunde inte slutföras.</value></data>

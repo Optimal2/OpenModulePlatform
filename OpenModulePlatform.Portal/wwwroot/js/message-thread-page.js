@@ -263,6 +263,7 @@
     let pollTimer = 0;
     let refreshRunning = false;
     let pendingRefresh = false;
+    let refreshMissedWhileHidden = false;
 
     const parseIntervalSeconds = (value, fallback) => {
         const parsed = Number.parseInt(value || '', 10);
@@ -402,14 +403,30 @@
     };
 
     const refreshMessages = async () => {
+        // A refresh marks the conversation as read, so a hidden page waits
+        // until the user can see the messages, and a visible page without
+        // focus asks the server not to mark anything.
+        if (document.visibilityState === 'hidden') {
+            refreshMissedWhileHidden = true;
+            return;
+        }
+
         if (refreshRunning) {
             pendingRefresh = true;
             return;
         }
 
+        // omp-toasts.js already played the sound while the page was hidden.
+        const suppressSound = refreshMissedWhileHidden;
+        refreshMissedWhileHidden = false;
         refreshRunning = true;
         try {
-            const response = await fetch(refreshUrl, {
+            const url = new URL(refreshUrl, window.location.href);
+            if (document.visibilityState !== 'visible' || !document.hasFocus()) {
+                url.searchParams.set('markRead', 'false');
+            }
+
+            const response = await fetch(url, {
                 method: 'GET',
                 credentials: 'same-origin',
                 cache: 'no-store',
@@ -434,7 +451,7 @@
                 throw new Error('Message thread refresh failed with status ' + response.status + '.');
             }
 
-            replaceMessages(await response.text());
+            replaceMessages(await response.text(), { suppressSound });
         } catch (error) {
             if (window.console && typeof window.console.warn === 'function') {
                 window.console.warn('OMP message thread refresh failed.', error);
@@ -647,7 +664,8 @@
             return;
         }
 
-        if (config.mode === UPDATE_PUSH_MODE && document.visibilityState === 'visible' && document.hasFocus()) {
+        if (document.visibilityState === 'visible'
+            && (refreshMissedWhileHidden || (config.mode === UPDATE_PUSH_MODE && document.hasFocus()))) {
             scheduleRefresh(REFRESH_DEBOUNCE_MS);
         }
     };

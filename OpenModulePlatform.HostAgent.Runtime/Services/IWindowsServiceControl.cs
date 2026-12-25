@@ -56,8 +56,9 @@ public interface IWindowsServiceControl
     string? GetServiceStartName(string serviceName);
 
     /// <summary>
-    /// Changes the service logon account (Win32_Service.Change). The caller stops and
-    /// restarts the service around the change when it is running.
+    /// Changes the service logon account (Win32_Service.Change). The change is made while
+    /// the service may still be running and Windows applies it at the next start, so the
+    /// caller restarts a running service afterwards.
     /// </summary>
     void ChangeServiceStartAccount(string serviceName, string startName, string? startPassword);
 

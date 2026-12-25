@@ -89,6 +89,65 @@ public sealed class HostAgentFileMirrorServiceTests
     }
 
     /// <summary>
+    /// Nested paths cost that mirror only: the settings stay valid, nothing is copied or
+    /// deleted, and the mirrors after it still run.
+    /// </summary>
+    [Theory]
+    [InlineData("Content", "Content/mirror", false)]
+    [InlineData("Content/pages", "Content", false)]
+    [InlineData("Other/../Content/pages", "Content/", false)]
+    [InlineData("Content", "ContentPages", true)]
+    public async Task MirrorConfiguredFilesAsync_NestedPaths_SkipsOnlyThatMirror(
+        string source, string target, bool expectedMirrored)
+    {
+        var testRoot = Path.GetFullPath(Path.Join(
+            Path.GetTempPath(),
+            $"omp-content-mirror-tests-{Guid.NewGuid():N}"));
+        var sourceFile = Path.Join(testRoot, source, "page.html");
+        var targetFile = Path.Join(testRoot, target, "page.html");
+        var staleFile = Path.Join(testRoot, target, "stale.html");
+        var healthySource = Path.Join(testRoot, "healthy");
+        var healthyTarget = Path.Join(testRoot, "healthy-target");
+
+        try
+        {
+            Directory.CreateDirectory(Path.Join(testRoot, "Other"));
+            Directory.CreateDirectory(Path.GetFullPath(Path.Join(testRoot, source)));
+            Directory.CreateDirectory(Path.GetFullPath(Path.Join(testRoot, target)));
+            Directory.CreateDirectory(healthySource);
+            await File.WriteAllTextAsync(sourceFile, "page");
+            await File.WriteAllTextAsync(staleFile, "stale");
+            await File.WriteAllTextAsync(Path.Join(healthySource, "mirrored.txt"), "content");
+            var settings = new HostAgentSettings
+            {
+                FileMirrors =
+                [
+                    CreateMirror(Path.Join(testRoot, source), Path.Join(testRoot, target)),
+                    CreateMirror(healthySource, healthyTarget)
+                ]
+            };
+            settings.FileMirrors[0].Validate();
+            var service = new HostAgentFileMirrorService(
+                new FakeOptionsMonitor<HostAgentSettings> { CurrentValue = settings },
+                NullLogger<HostAgentFileMirrorService>.Instance);
+
+            await service.MirrorConfiguredFilesAsync(CancellationToken.None);
+
+            Assert.True(File.Exists(sourceFile));
+            Assert.Equal(expectedMirrored, File.Exists(targetFile));
+            Assert.Equal(!expectedMirrored, File.Exists(staleFile));
+            Assert.True(File.Exists(Path.Join(healthyTarget, "mirrored.txt")));
+        }
+        finally
+        {
+            if (Directory.Exists(testRoot))
+            {
+                Directory.Delete(testRoot, recursive: true);
+            }
+        }
+    }
+
+    /// <summary>
     /// A missing source is skipped, and the mirrors after it still run.
     /// </summary>
     /// <remarks>

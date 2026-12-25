@@ -311,7 +311,9 @@ public static class OmpWebHostingExtensions
 
         if (!mapRazorPages)
         {
-            app.MapGet("/error", async (
+            // Both pages are reached by re-execution, which keeps the failed request's own
+            // method, so they answer every method and not only GET.
+            app.Map("/error", async (
                 HttpContext context,
                 IStringLocalizer<SharedResource> localizer,
                 OmpBrandingService brandingService) =>
@@ -340,7 +342,7 @@ public static class OmpWebHostingExtensions
                     statusCode: StatusCodes.Status500InternalServerError);
             }).AllowAnonymous();
 
-            app.MapGet("/status/{statusCode:int}", async (
+            app.Map("/status/{statusCode:int}", async (
                 HttpContext context,
                 int statusCode,
                 IStringLocalizer<SharedResource> localizer,
@@ -770,7 +772,7 @@ public static class OmpWebHostingExtensions
                         callerKey = row.CallerKey ?? string.Empty,
                         callerDisplayName = row.CallerDisplayName ?? string.Empty,
                         callerIcon = SharedAssetUrl(context.Request, row.CallerIcon),
-                        createdAt = row.CreatedAt.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+                        createdAt = FormatStoredUtc(row.CreatedAt),
                         isUnread = row.IsUnread
                     }),
                     hasMore = fetchedNotifications.Count > DefaultNotificationPageSize
@@ -784,7 +786,7 @@ public static class OmpWebHostingExtensions
                         displayTitle = row.DisplayTitle,
                         lastMessagePreview = row.LastMessagePreview ?? string.Empty,
                         lastMessageAt = row.LastMessageAt.HasValue
-                            ? row.LastMessageAt.Value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture)
+                            ? FormatStoredUtc(row.LastMessageAt.Value)
                             : string.Empty,
                         unreadCount = row.UnreadCount,
                         avatarUrl = BuildPortalAvatarUrl(portalBaseUrl, row.OtherUserId, row.OtherProfileImageStorageKey) ?? string.Empty,
@@ -869,7 +871,7 @@ public static class OmpWebHostingExtensions
                     callerKey = row.CallerKey ?? string.Empty,
                     callerDisplayName = row.CallerDisplayName ?? string.Empty,
                     callerIcon = SharedAssetUrl(context.Request, row.CallerIcon),
-                    createdAt = row.CreatedAt.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+                    createdAt = FormatStoredUtc(row.CreatedAt),
                     isUnread = row.IsUnread
                 }),
                 hasMore = fetched.Count > pageSize
@@ -905,6 +907,13 @@ public static class OmpWebHostingExtensions
 
         return app;
     }
+
+    /// <summary>
+    /// Formats a SQL datetime2 value that is stored as UTC. SqlClient returns it with
+    /// Unspecified kind, which ToUniversalTime would treat as server-local time.
+    /// </summary>
+    internal static string FormatStoredUtc(DateTime value)
+        => DateTime.SpecifyKind(value, DateTimeKind.Utc).ToString("O", CultureInfo.InvariantCulture);
 
     private static string SharedAssetUrl(HttpRequest request, string? value)
     {

@@ -2,6 +2,7 @@
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using OpenModulePlatform.Portal.Services;
+using OpenModulePlatform.Web.Shared.ActivityLog;
 using OpenModulePlatform.Web.Shared.Options;
 using OpenModulePlatform.Web.Shared.Services;
 using System.Globalization;
@@ -18,14 +19,17 @@ public sealed class AdPrincipalMigrationModel : Pages.Admin.OmpPortalPageModel
     private const string PageTitleKey = "Move AD role principals to OMP users";
 
     private readonly AdRolePrincipalMigrationRepository _repo;
+    private readonly ActivityLogWriter _activityLog;
 
     public AdPrincipalMigrationModel(
         IOptions<WebAppOptions> options,
         RbacService rbac,
-        AdRolePrincipalMigrationRepository repo)
+        AdRolePrincipalMigrationRepository repo,
+        ActivityLogWriter activityLog)
         : base(options, rbac)
     {
         _repo = repo;
+        _activityLog = activityLog;
     }
 
     [BindProperty]
@@ -76,6 +80,7 @@ public sealed class AdPrincipalMigrationModel : Pages.Admin.OmpPortalPageModel
         }
 
         Report = await _repo.ExecuteAsync(ct);
+        await WriteCreatedAssignmentsAsync(Report.Created);
         StatusMessage = string.Format(
             CultureInfo.CurrentCulture,
             T("Bulk move completed: {0} assignment(s) created, {1} already present, {2} skipped. Source AD rows were retained."),
@@ -117,6 +122,38 @@ public sealed class AdPrincipalMigrationModel : Pages.Admin.OmpPortalPageModel
                 T("Skipped: this principal type is not moved."),
             _ => T("Skipped.")
         };
+
+    // Same event key and arguments as adding a principal on the role page. The assignments are
+    // already committed, so the entries are written even if the request has been cancelled.
+    private async Task WriteCreatedAssignmentsAsync(IReadOnlyList<AdRolePrincipalMigrationCreatedAssignment> created)
+    {
+        foreach (var assignment in created)
+        {
+            var userId = assignment.TargetUserId.ToString(CultureInfo.InvariantCulture);
+            await _activityLog.WriteAsync(new ActivityEntry
+            {
+                Event = "role.principals_added",
+                MessageKey = "role.principals_added",
+                Summary = $"Added 1 principal(s) of type 'OmpUser' to role #{assignment.RoleId}",
+                Subject = new ActivitySubject("role", assignment.RoleId.ToString(CultureInfo.InvariantCulture), assignment.RoleName),
+                Data = new Dictionary<string, object?>
+                {
+                    ["principalType"] = "OmpUser",
+                    ["added"] = 1,
+                    ["candidates"] = 1,
+                    ["principals"] = new[] { $"OmpUser:{userId}" },
+                    ["sourcePrincipalType"] = assignment.SourcePrincipalType,
+                    ["sourcePrincipal"] = assignment.SourcePrincipal
+                },
+                Args = new Dictionary<string, object?>
+                {
+                    ["added"] = 1,
+                    ["principalType"] = "OmpUser",
+                    ["roleId"] = assignment.RoleId
+                }
+            }, User, CancellationToken.None);
+        }
+    }
 
     private async Task LoadPreviewAsync(CancellationToken ct)
     {

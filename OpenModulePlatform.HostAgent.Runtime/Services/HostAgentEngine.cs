@@ -48,6 +48,18 @@ public sealed class HostAgentEngine
     /// than looking like a fresh blip every 30 seconds (R12-F4).
     /// </summary>
     private int _consecutiveArtifactImportFailures;
+
+    /// <summary>
+    /// True while a self-upgrade failure message is the published status, so the next
+    /// clean self-upgrade check knows it has something to clear.
+    /// </summary>
+    private bool _selfUpgradeFailurePublished;
+
+    /// <summary>
+    /// Consecutive cycles in which the self-upgrade step has failed.
+    /// </summary>
+    private int _consecutiveSelfUpgradeFailures;
+
     private DateTimeOffset _lastSupersededCleanupUtc = DateTimeOffset.MinValue;
 
     public HostAgentEngine(
@@ -157,17 +169,18 @@ public sealed class HostAgentEngine
             {
                 await _selfUpgradeService.CompleteTakeoverAsync(hostKey, lease.HostId.Value, leaseRenewalCancellation.Token);
             }
-            else if (desiredUpgrade is not null && ShouldRunSupersededCleanup())
+            else if (desiredUpgrade is not null)
             {
                 // (R5-D3) Gate steady-state superseded-service/orphan cleanup so it
                 // runs at most hourly instead of every cycle; a completed takeover
                 // still cleans up immediately via CompleteTakeoverAsync.
-                await _selfUpgradeService.CleanupSupersededHostAgentServicesAsync(
-                    hostKey,
-                    lease.HostId.Value,
-                    desiredUpgrade,
+                await RunSupersededCleanupIfDueAsync(
+                    token => _selfUpgradeService.CleanupSupersededHostAgentServicesAsync(
+                        hostKey,
+                        lease.HostId.Value,
+                        desiredUpgrade,
+                        token),
                     leaseRenewalCancellation.Token);
-                _lastSupersededCleanupUtc = _timeProvider.GetUtcNow();
             }
 
             if (_process.IsQuiesceRequested)
@@ -272,9 +285,11 @@ public sealed class HostAgentEngine
                     blockedModuleInstanceKeys,
                     leaseRenewalCancellation.Token,
                     deploymentCycle);
-                await _webAppHealthMonitor.ProbePortalAsync(
-                    lease.HostId.Value,
-                    recycleIfUnhealthy: false,
+                await RunPortalProbeIsolatedAsync(
+                    token => _webAppHealthMonitor.ProbePortalAsync(
+                        lease.HostId.Value,
+                        recycleIfUnhealthy: false,
+                        token),
                     leaseRenewalCancellation.Token);
                 await _runtimeIntegrityHealthMonitor.RunAsync(
                     lease.HostId.Value,
@@ -286,7 +301,10 @@ public sealed class HostAgentEngine
                     leaseRenewalCancellation.Token,
                     deploymentCycle);
             }
-            await _selfUpgradeService.CheckAndPrepareUpgradeAsync(hostKey, lease.HostId.Value, desiredUpgrade, leaseRenewalCancellation.Token);
+            await RunSelfUpgradeStepIsolatedAsync(
+                lease.HostId.Value,
+                token => _selfUpgradeService.CheckAndPrepareUpgradeAsync(hostKey, lease.HostId.Value, desiredUpgrade, token),
+                leaseRenewalCancellation.Token);
             await _fileMirrorService.MirrorConfiguredFilesAsync(leaseRenewalCancellation.Token);
 
             if (settings.ProcessHostAgentJobs)
@@ -318,18 +336,23 @@ public sealed class HostAgentEngine
             return;
         }
 
+        // A failed takeover has already published why it failed. This is the same row, so a
+        // plain stop message would replace the only reason the Portal can show.
+        var runtimeMode = _process.RuntimeMode;
+        var keepFailureReason = string.Equals(runtimeMode, HostAgentRuntimeMode.Failed, StringComparison.Ordinal);
+
         try
         {
             await _repository.PublishHostAgentRuntimeStateAsync(
                 activeLease.HostId.Value,
                 _process,
-                _process.RuntimeMode,
+                runtimeMode,
                 artifactId: null,
                 AppContext.BaseDirectory,
                 isActive: false,
-                statusMessage: "HostAgent stopped.",
+                statusMessage: keepFailureReason ? null : "HostAgent stopped.",
                 cancellationToken,
-                preserveExistingStatusMessage: false);
+                preserveExistingStatusMessage: keepFailureReason);
         }
         catch (Exception ex) when (IsExpectedShutdownFailure(ex))
         {
@@ -765,6 +788,36 @@ public sealed class HostAgentEngine
     private bool ShouldRunSupersededCleanup()
         => _timeProvider.GetUtcNow() - _lastSupersededCleanupUtc >= SupersededCleanupInterval;
 
+    /// <summary>
+    /// Runs the superseded-service cleanup when its interval has passed. A failed run waits for
+    /// the next interval like a completed one, so a service that cannot be removed neither ends
+    /// the cycle nor makes every cycle wait for the same stop timeout. Cancellation propagates.
+    /// </summary>
+    internal async Task RunSupersededCleanupIfDueAsync(
+        Func<CancellationToken, Task> cleanupAsync,
+        CancellationToken cancellationToken)
+    {
+        if (!ShouldRunSupersededCleanup())
+        {
+            return;
+        }
+
+        try
+        {
+            await cleanupAsync(cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogError(
+                ex,
+                "HostAgent cleanup of superseded services failed; the rest of the cycle continues. ServiceName={ServiceName}, RetryAfter={RetryAfter}",
+                _process.ServiceName,
+                SupersededCleanupInterval);
+        }
+
+        _lastSupersededCleanupUtc = _timeProvider.GetUtcNow();
+    }
+
     // (R5-D11) Record the deploy-set consistency block in the host runtime state so
     // it is visible in Portal, instead of only appearing as a repeated "cycle
     // failed" log from the previous throw-and-abort behavior.
@@ -918,6 +971,126 @@ public sealed class HostAgentEngine
             _logger.LogWarning(
                 ex,
                 "Failed to clear the artifact import failure from HostAgent runtime state. HostId={HostId}",
+                hostId);
+        }
+    }
+
+    /// <summary>
+    /// Runs the Portal health probe so that a failed probe does not stop the integrity check,
+    /// service deployments and jobs below it. A timeout inside the probe is a failed probe;
+    /// cancellation of the cycle propagates.
+    /// </summary>
+    internal async Task RunPortalProbeIsolatedAsync(
+        Func<CancellationToken, Task> probePortalAsync,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await probePortalAsync(cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogError(
+                ex,
+                "HostAgent portal health probe failed; the rest of the cycle continues. ServiceName={ServiceName}",
+                _process.ServiceName);
+        }
+    }
+
+    /// <summary>
+    /// Runs the self-upgrade step so that a HostAgent version that cannot be prepared does not
+    /// stop file mirroring, job processing and telemetry on every cycle. Cancellation propagates.
+    /// </summary>
+    internal async Task RunSelfUpgradeStepIsolatedAsync(
+        Guid hostId,
+        Func<CancellationToken, Task> checkAndPrepareUpgradeAsync,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await checkAndPrepareUpgradeAsync(cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _consecutiveSelfUpgradeFailures++;
+            _logger.LogError(
+                ex,
+                "HostAgent self-upgrade failed; the rest of the cycle continues. ConsecutiveFailures={ConsecutiveFailures}, HostId={HostId}",
+                _consecutiveSelfUpgradeFailures,
+                hostId);
+
+            await PublishSelfUpgradeFailureRuntimeStateAsync(hostId, ex, cancellationToken);
+            return;
+        }
+
+        if (_consecutiveSelfUpgradeFailures > 0)
+        {
+            _logger.LogInformation(
+                "HostAgent self-upgrade recovered after {ConsecutiveFailures} failed cycle(s). HostId={HostId}",
+                _consecutiveSelfUpgradeFailures,
+                hostId);
+            _consecutiveSelfUpgradeFailures = 0;
+        }
+
+        if (_selfUpgradeFailurePublished)
+        {
+            await PublishSelfUpgradeRecoveredRuntimeStateAsync(hostId, cancellationToken);
+        }
+    }
+
+    private async Task PublishSelfUpgradeFailureRuntimeStateAsync(
+        Guid hostId,
+        Exception exception,
+        CancellationToken cancellationToken)
+    {
+        var message =
+            $"HostAgent self-upgrade failed on {_consecutiveSelfUpgradeFailures} consecutive cycle(s); this HostAgent version keeps running. " +
+            $"Reason: {exception.Message}";
+        try
+        {
+            await _repository.PublishHostAgentRuntimeStateAsync(
+                hostId,
+                _process,
+                _process.RuntimeMode,
+                artifactId: null,
+                AppContext.BaseDirectory,
+                isActive: true,
+                message,
+                cancellationToken);
+            _selfUpgradeFailurePublished = true;
+        }
+        catch (Exception ex) when (IsExpectedShutdownFailure(ex))
+        {
+            _logger.LogWarning(
+                ex,
+                "Failed to publish the self-upgrade failure into HostAgent runtime state. HostId={HostId}",
+                hostId);
+        }
+    }
+
+    private async Task PublishSelfUpgradeRecoveredRuntimeStateAsync(Guid hostId, CancellationToken cancellationToken)
+    {
+        const string message = "HostAgent self-upgrade check recovered; no upgrade problem remains.";
+        _logger.LogInformation("{SelfUpgradeRecoveredMessage}", message);
+
+        try
+        {
+            await _repository.PublishHostAgentRuntimeStateAsync(
+                hostId,
+                _process,
+                _process.RuntimeMode,
+                artifactId: null,
+                AppContext.BaseDirectory,
+                isActive: true,
+                message,
+                cancellationToken);
+            _selfUpgradeFailurePublished = false;
+        }
+        catch (Exception ex) when (IsExpectedShutdownFailure(ex))
+        {
+            _logger.LogWarning(
+                ex,
+                "Failed to clear the self-upgrade failure from HostAgent runtime state. HostId={HostId}",
                 hostId);
         }
     }

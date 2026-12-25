@@ -296,7 +296,8 @@ public sealed class ConfigOverlayPackageReader
         ZipArchive? archive,
         string? externalRoot)
     {
-        if (root["configurationFiles"] is not JsonArray items || items.Count == 0)
+        var items = GetCanonicalArray(root, "configurationFiles");
+        if (items is null || items.Count == 0)
         {
             return [];
         }
@@ -327,11 +328,11 @@ public sealed class ConfigOverlayPackageReader
                 content = ReadExternalText(source, archive, externalRoot, "configuration file");
             }
 
-            item["relativePath"] = relativePath;
-            item["fileContent"] = content;
-            item.Remove("content");
-            item.Remove("source");
-            item.Remove("path");
+            SetCanonicalString(item, "relativePath", relativePath);
+            SetCanonicalString(item, "fileContent", content);
+            RemoveProperty(item, "content");
+            RemoveProperty(item, "source");
+            RemoveProperty(item, "path");
             files.Add(new PortableConfigOverlayConfigurationFile(
                 relativePath,
                 content,
@@ -371,7 +372,8 @@ public sealed class ConfigOverlayPackageReader
 
     private static int NormalizeSqlScripts(JsonObject root, ZipArchive? archive, string? externalRoot)
     {
-        if (root["sqlScripts"] is not JsonArray items)
+        var items = GetCanonicalArray(root, "sqlScripts");
+        if (items is null)
         {
             return 0;
         }
@@ -556,6 +558,76 @@ public sealed class ConfigOverlayPackageReader
 
         return Path.GetFullPath(path).StartsWith(normalizedRoot, comparison);
     }
+
+    /// <summary>
+    /// Finds an optional array property ignoring case, like the scalar
+    /// properties, and renames it to its canonical name because the stored
+    /// document is read back by exact name. Returns null when the property is
+    /// absent or JSON null.
+    /// </summary>
+    private static JsonArray? GetCanonicalArray(JsonObject obj, string propertyName)
+    {
+        var keys = FindKeys(obj, propertyName);
+        if (keys.Count == 0)
+        {
+            return null;
+        }
+
+        if (keys.Count > 1)
+        {
+            throw new InvalidOperationException(
+                $"Config overlay must not contain {propertyName} more than once.");
+        }
+
+        var node = obj[keys[0]];
+        if (node is null)
+        {
+            return null;
+        }
+
+        if (node is not JsonArray items)
+        {
+            throw new InvalidOperationException($"Config overlay {propertyName} must be an array.");
+        }
+
+        if (!keys[0].Equals(propertyName, StringComparison.Ordinal))
+        {
+            obj.Remove(keys[0]);
+            obj[propertyName] = items;
+        }
+
+        return items;
+    }
+
+    /// <summary>
+    /// Sets a property under its canonical name and drops other spellings of it.
+    /// An existing canonical property keeps its position, so the normalized text
+    /// and hash of an already canonical document do not change.
+    /// </summary>
+    private static void SetCanonicalString(JsonObject obj, string propertyName, string value)
+    {
+        foreach (var key in FindKeys(obj, propertyName)
+                     .Where(key => !key.Equals(propertyName, StringComparison.Ordinal)))
+        {
+            obj.Remove(key);
+        }
+
+        obj[propertyName] = value;
+    }
+
+    private static void RemoveProperty(JsonObject obj, string propertyName)
+    {
+        foreach (var key in FindKeys(obj, propertyName))
+        {
+            obj.Remove(key);
+        }
+    }
+
+    private static List<string> FindKeys(JsonObject obj, string propertyName)
+        => obj
+            .Select(static property => property.Key)
+            .Where(key => key.Equals(propertyName, StringComparison.OrdinalIgnoreCase))
+            .ToList();
 
     private static string RequireString(JsonObject obj, string propertyName, string objectName)
         => NullIfWhiteSpace(GetString(obj, propertyName))

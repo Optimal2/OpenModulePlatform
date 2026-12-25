@@ -207,9 +207,11 @@ function Invoke-Step {
 try {
     # The baseline is the whole point. CI uses github.event.before on a push:
     # what origin/main pointed at BEFORE the push. Locally that is the upstream
-    # ref while commits are still unpushed. With nothing to push, fall back to
-    # the parent of HEAD so the script still measures something real rather
-    # than comparing HEAD to itself.
+    # ref while commits are still unpushed. A branch without a usable upstream
+    # is measured from where it left origin/main, so every commit of its first
+    # push is covered. With nothing to push, or no origin/main to compare with,
+    # fall back to the parent of HEAD so the script still measures something
+    # real rather than comparing HEAD to itself.
     $explicitBaseCommit = -not [string]::IsNullOrWhiteSpace($BaseCommit)
     if (-not $explicitBaseCommit) {
         # Resolve the upstream WITHOUT the '@{u}' revision syntax: on a branch
@@ -223,18 +225,33 @@ try {
         $currentBranch = (git rev-parse --abbrev-ref HEAD).Trim()
         $upstreamRef = (git for-each-ref --format='%(upstream:short)' "refs/heads/$currentBranch" | Out-String).Trim()
         $hasUpstream = -not [string]::IsNullOrWhiteSpace($upstreamRef)
-        # rev-list can also write to stderr (an upstream ref that vanished after
-        # a remote prune), which ErrorActionPreference=Stop would turn into a
-        # terminating error; redirect it and judge on the exit code so the
-        # parent-of-HEAD fallback below stays reachable.
+        # An upstream ref that vanished after a remote prune makes rev-list write
+        # to stderr, which ErrorActionPreference=Stop would turn into a
+        # terminating error, so ask for-each-ref about it first to keep the
+        # fallbacks below reachable.
+        $upstreamTrack = (git for-each-ref --format='%(upstream:track)' "refs/heads/$currentBranch" | Out-String).Trim()
         $unpushed = ''
-        if ($hasUpstream) {
+        if ($hasUpstream -and $upstreamTrack -ne '[gone]') {
             $unpushed = (git rev-list --count "$upstreamRef..HEAD" 2>$null)
             if ($LASTEXITCODE -ne 0) { $unpushed = '' }
+        }
+        $branchPoint = ''
+        if (-not $unpushed) {
+            # for-each-ref and merge-base report a missing ref or an unrelated
+            # history as empty output, not on stderr.
+            $mainSha = (git for-each-ref --format='%(objectname)' refs/remotes/origin/main | Out-String).Trim()
+            if ($mainSha) {
+                $branchPoint = (git merge-base $mainSha HEAD | Out-String).Trim()
+                if ($branchPoint -eq (git rev-parse HEAD).Trim()) { $branchPoint = '' }
+            }
         }
         if ($hasUpstream -and $unpushed -and [int]$unpushed -gt 0) {
             $BaseCommit = (git rev-parse $upstreamRef).Trim()
             $reason = "$unpushed unpushed commit(s); baseline is upstream"
+        }
+        elseif ($branchPoint) {
+            $BaseCommit = $branchPoint
+            $reason = 'no usable upstream; baseline is the merge base with origin/main'
         }
         else {
             $BaseCommit = (git rev-parse 'HEAD^').Trim()
@@ -247,6 +264,16 @@ try {
 
     Write-Host "OpenModulePlatform Local CI"
     Write-Host ("Baseline: {0}  ({1})" -f $BaseCommit.Substring(0, [Math]::Min(12, $BaseCommit.Length)), $reason)
+
+    # The gate runs for many minutes and HEAD can move meanwhile. Only the tree
+    # recorded here, before the first step, may be stamped as tested.
+    $treeShaAtStart = ''
+    try {
+        if (-not (git -C $repoRoot status --porcelain 2>$null)) {
+            $treeShaAtStart = (git -C $repoRoot rev-parse 'HEAD^{tree}' 2>$null)
+        }
+    }
+    catch { $treeShaAtStart = '' }
 
     Invoke-Step 'Validate module definitions' {
         & (Join-Path $repoRoot 'scripts\omp\validate-module-definitions.ps1')
@@ -310,6 +337,7 @@ try {
                 'OpenModulePlatform.Installation.Tests',
                 'OpenModulePlatform.Installer.Tests',
                 'OpenModulePlatform.Worker.Abstractions.Tests',
+                'OpenModulePlatform.Worker.ExampleWorkerAppModule.Tests',
                 'OpenModulePlatform.WorkerProcessHost.Tests',
                 'OpenModulePlatform.WorkerManager.WindowsService.Tests',
                 # The analyzer suite used to run only in CI (through the solution
@@ -423,7 +451,7 @@ try {
                     if (Test-Path -LiteralPath $uiResults) {
                         Remove-Item -LiteralPath $uiResults -Recurse -Force
                     }
-                    $uiFilter = 'FullyQualifiedName~ModuleFragmentAuthorizationTests|FullyQualifiedName~ContentEditorRoundTripTests|FullyQualifiedName~ContextGuardModuleTests|FullyQualifiedName~RangePickerToTodayTests'
+                    $uiFilter = 'FullyQualifiedName~ModuleFragmentAuthorizationTests|FullyQualifiedName~ContentEditorRoundTripTests|FullyQualifiedName~ContextGuardModuleTests|FullyQualifiedName~RangePickerToTodayTests|FullyQualifiedName~ArtifactUploadFileChoiceTests|FullyQualifiedName~DateTimeSegmentEntryTests|FullyQualifiedName~ExampleServiceAppInstanceEditValidationTests'
                     dotnet test $uiProject --configuration Release --nologo -v q --no-build -nodeReuse:false -p:UseSharedCompilation=false --filter $uiFilter --logger 'trx;LogFileName=BrowserUi.trx' --results-directory $uiResults
                     if ($LASTEXITCODE -ne 0) { throw "Browser UI tests failed ($LASTEXITCODE)" }
                     & (Join-Path $repoRoot 'scripts\omp\assert-tests-executed.ps1') -ResultsDirectory $uiResults -SuiteName 'Browser UI' -ShowSkipReasons -RequirePerFile -MinimumTrxFiles 1 -RequireTestClassPrefix 'OpenModulePlatform.UiTests.ContextGuardModuleTests' -MinimumClassExecuted 17
@@ -528,8 +556,9 @@ try {
         # forger with write access to the .git directory and the test results.
         # (The hook verifies the stamp; see scripts/omp/local-ci-gate-cache.ps1.)
         # Key: (HEAD tree, resolved baseline). Never for
-        # -SkipTests ("never as the gate"), never from a dirty tree, and never
-        # for an explicit -BaseCommit override: the hook can only reproduce the
+        # -SkipTests ("never as the gate"), never from a tree that was dirty at
+        # the start or end or that changed during the run, and never for an
+        # explicit -BaseCommit override: the hook can only reproduce the
         # auto-resolved baseline leg from the push's stdin, so an explicitly
         # overridden run must fail OPEN to a cache miss there (a wrong hit is
         # worse than a rerun - do not "tighten" this). The script has no
@@ -540,7 +569,10 @@ try {
             if (-not $SkipTests -and $treeClean -and -not $explicitBaseCommit -and -not [string]::IsNullOrWhiteSpace($BaseCommit)) {
                 $treeSha = (git -C $repoRoot rev-parse 'HEAD^{tree}' 2>$null)
                 $gitCommonDir = (git -C $repoRoot rev-parse --git-common-dir 2>$null)
-                if ($treeSha -and $gitCommonDir) {
+                if ($treeSha -cne $treeShaAtStart) {
+                    Write-Host 'Gate cache: not stamped - the work tree was dirty at the start or HEAD changed during the run.'
+                }
+                elseif ($treeSha -and $gitCommonDir) {
                     if (-not [System.IO.Path]::IsPathRooted($gitCommonDir)) {
                         $gitCommonDir = Join-Path $repoRoot $gitCommonDir
                     }

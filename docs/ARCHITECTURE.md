@@ -119,7 +119,7 @@ The arrows come from the files cited in the table below and in section 3.
 | Project | Responsibility | Depends on |
 |---|---|---|
 | `OpenModulePlatform.Portal` | Landing page, app catalogue and all administration pages (`Pages/Admin/*`). Imports packages and artifacts. Runs the push-event dispatcher. Exposes `/health/live` and `/health/ready` (`Program.cs`). | `Web.Shared`, `Artifacts`, `EventPublisher.Sql` |
-| `OpenModulePlatform.Auth` | Sign-in app. Issues the shared OMP cookie. Pages `/login` and `/ad`; endpoints `POST /logout`, `GET /session-status`, `GET /runtime-versions` (`Program.cs`). Module key `omp_auth`. | `Web.Shared` |
+| `OpenModulePlatform.Auth` | Sign-in app. Issues the shared OMP cookie. Pages `/login` and `/ad`; endpoints `POST /logout`, `GET /session-status`, `GET /runtime-versions`, `GET /health/live`, `GET /health/ready` (`Program.cs`). Module key `omp_auth`. | `Web.Shared` |
 | `OpenModulePlatform.Web.Shared` | Shared web baseline: `AddOmpWebDefaults` / `UseOmpWebDefaults` (`Extensions/OmpWebHostingExtensions.cs`), cookie authentication, `RbacService`, security headers and CSP, NLog setup, SQL connection factory, push-event hub, `OmpConfigurationService`, `OmpTime`. | `EventPublisher.Sql` |
 | `OpenModulePlatform.Web.Shared.Analyzers` | Roslyn analyzer that checks web apps call the OMP web defaults (`OmpWebDefaultsAnalyzerTests` in the test project). | — |
 | `OpenModulePlatform.Web.ContentWebAppModule` | Database-backed HTML, Markdown and report pages; route `{*slug}` (`Pages/Page.cshtml`). | `Web.Shared` |
@@ -128,11 +128,11 @@ The arrows come from the files cited in the table below and in section 3.
 | `OpenModulePlatform.HostAgent.WindowsService` | Windows service host for the HostAgent (`Program.cs`, service name `OMP.HostAgent` unless `--service-name=` is given). Registers the hosted services listed in section 3. | `HostAgent.Runtime` |
 | `OpenModulePlatform.HostAgent.Runtime` | The HostAgent engine: `HostAgentEngine.RunOnceAsync`, artifact import and provisioning, IIS and service deployment, config file writing, jobs, telemetry (`Services/*`). | `Artifacts`, `shared/*` linked sources |
 | `OpenModulePlatform.HostAgent.Sentinel` | .NET Framework 4.8 watchdog service `OMP.HostAgent.Sentinel`. Logs HostAgent health to the Windows Application log and, by default, attempts to start a stopped HostAgent after SCM records a failed start. | — |
-| `OpenModulePlatform.WorkerManager.WindowsService` | Service `OMP.WorkerManager` (`Program.cs`). Reconciles worker processes on its host and publishes their observed state (`Services/WorkerManagerHostedService.cs`). | `Worker.Abstractions` |
+| `OpenModulePlatform.WorkerManager.WindowsService` | Service `OMP.WorkerManager` (`Program.cs`). Reconciles worker processes on its host and publishes their observed state (`Services/WorkerManagerHostedService.cs`). | — |
 | `OpenModulePlatform.WorkerProcessHost` | Child process that loads one worker plugin into an `AssemblyLoadContext` (`Plugins/WorkerPluginLoadContext.cs`, `Plugins/WorkerModuleLoader.cs`). | `Worker.Abstractions`, `EventPublisher.Abstractions` |
 | `OpenModulePlatform.Worker.Abstractions` | Public plugin contract: `IWorkerModuleFactory`, `IWorkerModule`, `IWorkerDrainCoordinator`, `WorkerExecutionContext` (`Contracts/`). | — |
 | `OpenModulePlatform.EventPublisher.Abstractions` / `.Sql` | Push-event publisher contract and its SQL outbox implementation `SqlPushEventPublisher` (writes `omp.push_event_outbox`). | — |
-| `OpenModulePlatform.Artifacts` | Reads and writes artifact packages and universal packages (`ArtifactPackageWriter.cs`, `ArtifactPackageExtractor.cs`, `UniversalModulePackageReader.cs`, `ModuleDefinitionApplyOrder.cs`). | — |
+| `OpenModulePlatform.Artifacts` | Reads and writes artifact packages and universal packages (`ArtifactPackageWriter.cs`, `ArtifactPackageExtractor.cs`, `UniversalModulePackageReader.cs`, `ModuleDefinitionApplyOrder.cs`). | `Worker.Abstractions` |
 | `OpenModulePlatform.Installation` | Shared install engine `InstallationEngine` (`.Sql`, `.Artifacts`, `.HostAgent`, `.Services`, `.CoreMaintenance` partial files) and the `BootstrapConfig` model (`InstallationConfiguration.cs`). | `Artifacts` |
 | `OpenModulePlatform.Bootstrapper` | HostAgent-first installer for bootstrap, upgrade and maintenance; GUI without arguments, CLI with `--config` and others (`Program.cs`, `Program.Gui.cs`). See `HOST_AGENT_FIRST_INSTALL.md`. | `Installation` |
 | `OpenModulePlatform.Installer` | First-install-only WinForms installer for prepared new-server packages (`Ui/MainForm.cs`, `InstallOrchestrator.RunAsync`). See `FIRST_INSTALLER.md`. | `Installation` |
@@ -156,13 +156,15 @@ Test projects are listed in section 8.
 | `OMP.WorkerManager` | Windows service | HostAgent, as service-app component `omp-workermanager-service` (`omp-components.json`) |
 | `OpenModulePlatform.WorkerProcessHost` | Hidden child process, one per worker instance | WorkerManager (`WorkerManagerHostedService.CreateWorkerProcess`) |
 
-The HostAgent service registers four hosted services, in this order
+The HostAgent service registers five hosted services, in this order
 (`OpenModulePlatform.HostAgent.WindowsService/Program.cs`):
 
 1. `HostAgentHostedService` — the main reconcile loop.
-2. `MaintenanceScanScheduler` — maintenance scans, default every 1440 minutes.
-3. `SystemLogRetentionService` — prunes `omp.SystemLog`, default 90 days.
-4. `HostAgentRpcHostedService` — named-pipe RPC server, pipe
+2. `RuntimeDirectoryMonitor` — watches the loaded .NET runtime directory; its
+   watchdog can end the process with exit code 1.
+3. `MaintenanceScanScheduler` — maintenance scans, default every 1440 minutes.
+4. `SystemLogRetentionService` — prunes `omp.SystemLog`, default 90 days.
+5. `HostAgentRpcHostedService` — named-pipe RPC server, pipe
    `OpenModulePlatform.HostAgent.{HostKey}` (`HostAgentSettings.ResolveRpcPipeName`).
 
 ### Deployment view
@@ -221,8 +223,9 @@ loop continues. The steps, from
 11. Provision each artifact into the local cache and record
     `omp.HostArtifactStates` (`ArtifactProvisioner`).
 12. Under an `omp.AppDeploymentLeases` lease: deploy web apps, probe the Portal
-    health endpoint, deploy service apps, and record
-    `omp.HostAppDeploymentStates`.
+    health endpoint, check the loaded .NET runtime of the HostAgent, service and
+    worker processes (`RuntimeIntegrityHealthMonitor`), deploy service apps, and
+    record `omp.HostAppDeploymentStates`.
 13. Prepare a HostAgent self-upgrade if one is desired; mirror configured files.
 14. Run up to five `omp.HostAgentJobs`.
 15. Collect host resource telemetry (`HostResourceCollector`).
@@ -251,14 +254,17 @@ sequenceDiagram
     Imp->>Imp: read omp-universal-package.json
     Imp->>Repo: SaveImportedModuleDefinitionAsync
     Repo->>Db: omp.ModuleDefinitionDocuments
-    alt definitionVersion newer than applied
-        Repo->>Db: ApplyImportedModuleDefinitionAsync + module SQL
-        Repo->>Db: omp.ModuleDefinitionSqlExecutions
+    alt applied version is not newer than definitionVersion
+        Repo->>Db: ApplyImportedModuleDefinitionAsync
     end
     Imp->>Repo: RegisterImportedArtifactWithConfigurationAsync
     Repo->>Db: omp.Artifacts, omp.ArtifactConfigurationFiles
     Imp->>Repo: ApplyImportedArtifactToMatchingApplicationsAsync
     Repo->>Db: repoint omp.AppInstances.ArtifactId
+    Imp->>Repo: run module SQL
+    Repo->>Db: omp.ModuleDefinitionSqlExecutions
+    Imp->>Repo: ApplyLatestModuleArtifactsAsync
+    Repo->>Db: fill artifact pointers on rows the SQL created
     Imp->>Imp: move zip to processed\ or failed\
     Note over Prov,IIS: same or later cycle, on every target host
     Prov->>Db: read desired artifacts
@@ -285,6 +291,10 @@ Facts about the import step (`ArtifactZipImportService.cs`):
   Otherwise it moves to `processed\`.
 - Module definitions apply in `ModuleDefinitionApplyOrder` order, with
   `omp_core` first.
+- A module's SQL runs after the package's artifacts for that module are
+  registered. If one of those artifacts fails, the SQL is deferred to the next
+  clean import. `omp_core` is the exception: its SQL runs before its definition
+  is applied and is never deferred.
 
 The Portal (`Pages/Admin/ModulePackageImport`, `PortableModulePackageService`)
 and the Bootstrapper (`RunBootstrapAsync`) read the same package format.
@@ -363,7 +373,7 @@ its own `AppInstanceId` from `appsettings.json` and its runtime row through
 |---|---|---|
 | SQL Server, schema `omp` | Platform catalogue, instances, topology, runtime state, RBAC, users, config, audit, logs, telemetry. Created by `sql/1-setup-openmoduleplatform.sql`, seeded by `sql/2-initialize-openmoduleplatform.sql`. | Platform core (`omp_core.module-definition.json`) |
 | SQL Server, module schemas | One schema per module, for example `omp_auth`, `omp_portal`, `omp_content`, `omp_iframe`, `omp_example_*`. Created by each module's `Sql/1-setup-*.sql`. | The module, through its module definition |
-| Central artifact store | Registered artifact zips. Setting `HostAgent:CentralArtifactRoot`; Portal `ArtifactUpload:ArtifactStoreRoot`. | HostAgent and Portal |
+| Central artifact store | Extracted content of registered artifacts, one folder per version. The installer also puts a library of importable package files under `_available`. Setting `HostAgent:CentralArtifactRoot`; Portal `ArtifactUpload:ArtifactStoreRoot`. | HostAgent and Portal |
 | Local artifact cache | Verified copies per host. Setting `HostAgent:LocalArtifactCacheRoot`. | HostAgent |
 | Import folder | Incoming universal packages, `processed\`, `failed\`. Setting `HostAgent:ArtifactZipImport:ImportPath`. Archives are pruned after 30 days or above 4 GiB. | HostAgent |
 | Deployed app folders | `HostAgent:WebAppsRoot`, `PortalPhysicalPath`, `ServicesRoot`. Each web app gets `App_Data/omp-deployment.lock.json` (`DeploymentLockFile.cs`). | HostAgent |
@@ -418,8 +428,15 @@ every profile (`Pages/Admin/InstanceTemplates.cshtml.cs`). The profile that
 applies is the one referenced by an enabled `omp.Instances` row.
 `omp.MaterializeInstanceTemplate` turns profile rows into `omp.ModuleInstances`
 and `omp.AppInstances`. It matches existing rows on `ModuleInstanceId` and
-`AppInstanceKey`; there is no column that records which template row created an
-instance (`sql/1-setup-openmoduleplatform.sql`, `MERGE omp.AppInstances`).
+`AppInstanceKey` and records the template row that manages a runtime row in
+`SourceTemplateAppInstanceId` (`sql/1-setup-openmoduleplatform.sql`,
+`MERGE omp.AppInstances`). A runtime row is turned off when its template row is
+disabled, deleted or given another key. After a deletion or a key change it is a
+hand-managed row that an operator can enable again. Hand-created rows whose key is
+not in the template, and rows recorded under another template than the one the
+instance uses now, are left alone.
+Portal does not let you change the key of an existing template module instance;
+disable it and add a new one instead.
 
 ### File formats
 
@@ -523,6 +540,8 @@ Full detail: `AUTHENTICATION_AND_RBAC.md` and `CONTENT_SECURITY_POLICY.md`.
   and key ring folder.
 - Every request re-checks the user and a security stamp
   (`OmpSessionRevocationValidator`), so an administrator can revoke sessions.
+  The account state is cached per user for `auth/sessionRevocationCacheSeconds`
+  (default 60), so a revocation can take that long to apply.
 - Providers:
   - Local password (`lpwd`): PBKDF2-SHA256, 210,000 iterations by default,
     32-byte salt (`Web.Shared/Security/LocalPasswordHasher.cs`), stored in
@@ -660,8 +679,8 @@ store is **unverified**.
   `scripts/omp/validate-component-versions.ps1` checks them.
 - A change to a module's SQL must bump `definitionVersion`, re-embed the SQL
   with `scripts/dev/embed-module-definition-sql.ps1`, and raise
-  `minModuleDefinitionVersion` where needed (`AGENTS.md`). Import applies a
-  definition only when its version is newer than the applied one.
+  `minModuleDefinitionVersion` where needed (`AGENTS.md`). Import never applies
+  a definition that is older than the applied one.
 - Policy: `VERSIONING_AND_IDENTITIES.md`.
 
 ### Deployment
@@ -709,8 +728,10 @@ Runbooks: `FRESH_INSTALL.md`, `HOST_AGENT_FIRST_INSTALL.md`,
 
 ### Health
 
-- Portal: `GET /health/live` and `GET /health/ready` (503 when not ready).
-  Other web apps have no health endpoint.
+- Portal and Auth: `GET /health/live` and `GET /health/ready` (503 when not
+  ready). Auth uses the shared `MapOmpHealthEndpoints`, which checks only the
+  loaded .NET runtime; the Portal also checks the database. The module web apps in
+  this repository have no health endpoint.
 - HostAgent probes the Portal's `/health/ready` and records
   `omp.WebAppHealthStates` (`WebAppHealthMonitor.cs`). Automatic app pool
   recycle is off by default.
@@ -770,8 +791,8 @@ Limits in the code today:
 - **One installation profile in practice.** The schema and Portal handle
   several profiles, but the seed data and installers assume one. Several
   profiles are untested.
-- **No origin tracking.** Materialized instances are matched to template rows
-  by key only (section 4).
+- **Origin tracking covers app instances only.** Materialized module instances
+  are matched to template rows by key (section 4).
 - **Opt-in consistency.** Only modules that declare `consistentArtifactSets`
   are checked; today only the ServiceApp example does.
 - **`ConfigId` validation is opt-in per module**, because the target table is
@@ -786,7 +807,8 @@ Limits in the code today:
 - **CSP is report-only by default.**
 - **Polling, not events.** HostAgent reacts within `RefreshSeconds` (30 s);
   WorkerManager within 15 s.
-- **Health endpoints only on the Portal.** Module web apps are not probed.
+- **Health endpoints only on the Portal and Auth.** HostAgent probes only the
+  Portal; Auth and the module web apps are not probed.
 - **Short outages during deploys** because of `app_offline.htm`.
 - **Administration is table-centric** in many Portal pages, and drift
   reporting between desired and observed topology is limited (**unverified**
@@ -794,8 +816,8 @@ Limits in the code today:
 
 Recommended direction, unchanged from earlier versions of this document: keep
 `AppInstance` as the runtime unit, keep System > Installation as the main
-topology surface, make origin tracking explicit, separate desired from observed
-state further, and add multi-profile support only on a concrete need.
+topology surface, separate desired from observed state further, and add
+multi-profile support only on a concrete need.
 
 ## 11. Requested follow-ups
 
@@ -806,10 +828,7 @@ changes behaviour today.
    defaults to false, so the shared key ring is stored unencrypted unless an
    operator configures protection. Decide whether production templates should
    enable protection by default.
-2. **Health endpoints for module web apps.** Only the Portal maps
-   `/health/live` and `/health/ready`. HostAgent's health monitor therefore
-   covers the Portal only.
-3. **Origin tracking.** `omp.MaterializeInstanceTemplate` matches on
-   `ModuleInstanceId` and `AppInstanceKey`. A renamed key creates a new
-   instance instead of updating the old one. This document cannot tell whether
-   that is intended.
+2. **Health endpoints for module web apps.** Only the Portal and Auth
+   map `/health/live` and `/health/ready`. The shared `MapOmpHealthEndpoints`
+   exists, but the module web apps do not call it. HostAgent's web health probe
+   (`WebAppHealthMonitor`) covers the Portal only.
