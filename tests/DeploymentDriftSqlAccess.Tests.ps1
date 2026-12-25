@@ -1,0 +1,425 @@
+# Pester 6's 'Should -Be/-Not -Be/-Match' parameters are provided by the pinned
+# Pester module (6.1.0), not by the inbox Pester 3.4.0 profile the compatibility
+# rule measures against; suppress for the whole file, not per assertion.
+[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseCompatibleCommands', '',
+    Justification = 'Pester 6 dialect: parameters come from the pinned Pester module, not the inbox 3.4.0 profile.')]
+param()
+<#
+.SYNOPSIS
+Pester tests for the SQL-access check in scripts/diagnostics/Get-OmpDeploymentDrift.ps1.
+
+.DESCRIPTION
+A web app whose pool account has no SQL login used to report in sync: the
+drift script never looked at server principals. These suites dot-source the
+shipping script -- its tail runs nothing when dot-sourced -- and prove the
+four states (login present, login missing, database user missing, principals
+not readable) plus shared-identity reporting, with the SQL and IIS lookups
+mocked. OMP_DRIFT_SCRIPT_PATH may point the suites at another copy of the
+drift script (the red/green proof runs them against the pre-change script);
+it defaults to the repository copy.
+#>
+
+Describe 'drift SQL access: runtime account resolution' {
+    BeforeAll {
+        $repositoryRoot = Split-Path -Parent $PSScriptRoot
+        $script:driftScript = Join-Path $repositoryRoot 'scripts/diagnostics/Get-OmpDeploymentDrift.ps1'
+        if ($env:OMP_DRIFT_SCRIPT_PATH -and (Test-Path -LiteralPath $env:OMP_DRIFT_SCRIPT_PATH -PathType Leaf)) {
+            $script:driftScript = $env:OMP_DRIFT_SCRIPT_PATH
+        }
+        . $script:driftScript
+    }
+
+    It 'Uses the configured account for a SpecificUser pool' {
+        $resolved = Resolve-WebAppRuntimeAccount -PoolName 'portal-pool' -IdentityType 'SpecificUser' -UserName 'CONTOSO\svc-webapp'
+        $resolved.Account | Should -Be 'CONTOSO\svc-webapp'
+        $resolved.Kind | Should -Be 'SpecificUser'
+    }
+
+    It 'Maps an empty identity to the pool account' {
+        $resolved = Resolve-WebAppRuntimeAccount -PoolName 'portal-pool' -IdentityType '' -UserName ''
+        $resolved.Account | Should -Be 'IIS APPPOOL\portal-pool'
+        $resolved.Kind | Should -Be 'AppPoolIdentity'
+    }
+
+    It 'Maps ApplicationPoolIdentity to the pool account' {
+        $resolved = Resolve-WebAppRuntimeAccount -PoolName 'portal-pool' -IdentityType 'ApplicationPoolIdentity' -UserName ''
+        $resolved.Account | Should -Be 'IIS APPPOOL\portal-pool'
+        $resolved.Kind | Should -Be 'AppPoolIdentity'
+    }
+
+    It 'Reports a built-in identity as unverifiable, never as an account' {
+        $resolved = Resolve-WebAppRuntimeAccount -PoolName 'portal-pool' -IdentityType 'NetworkService' -UserName ''
+        $resolved.Account | Should -Be ''
+        $resolved.Kind | Should -Be 'BuiltIn'
+        $resolved.Reason | Should -Not -BeNullOrEmpty
+    }
+
+    It 'Reports an unrecognized identity type as unknown' {
+        $resolved = Resolve-WebAppRuntimeAccount -PoolName 'portal-pool' -IdentityType 'CustomAccount' -UserName ''
+        $resolved.Account | Should -Be ''
+        $resolved.Kind | Should -Be 'Unknown'
+    }
+
+    It 'Reports a missing pool name as unknown' {
+        $resolved = Resolve-WebAppRuntimeAccount -PoolName '' -IdentityType '' -UserName ''
+        $resolved.Account | Should -Be ''
+        $resolved.Kind | Should -Be 'Unknown'
+    }
+
+    It 'Bracket-quotes an account for T-SQL' {
+        Format-TSqlBracketName 'CONTOSO\we]ird' | Should -Be '[CONTOSO\we]]ird]'
+    }
+
+    It 'Prints the full administrator SQL for a missing login' {
+        $statements = @(Get-SqlAccessRemediationSql -AccountName 'IIS APPPOOL\portal-pool' `
+            -LoginMissing $true -UserMissing $true -ReaderMissing $true -WriterMissing $true)
+        $statements | Should -Be @(
+            'CREATE LOGIN [IIS APPPOOL\portal-pool] FROM WINDOWS;'
+            'CREATE USER [IIS APPPOOL\portal-pool] FOR LOGIN [IIS APPPOOL\portal-pool];'
+            'ALTER ROLE [db_datareader] ADD MEMBER [IIS APPPOOL\portal-pool];'
+            'ALTER ROLE [db_datawriter] ADD MEMBER [IIS APPPOOL\portal-pool];'
+        )
+    }
+
+    It 'Omits CREATE LOGIN when only the database user is missing' {
+        $statements = @(Get-SqlAccessRemediationSql -AccountName 'CONTOSO\svc-webapp' `
+            -LoginMissing $false -UserMissing $true -ReaderMissing $true -WriterMissing $true)
+        $statements | Should -Be @(
+            'CREATE USER [CONTOSO\svc-webapp] FOR LOGIN [CONTOSO\svc-webapp];'
+            'ALTER ROLE [db_datareader] ADD MEMBER [CONTOSO\svc-webapp];'
+            'ALTER ROLE [db_datawriter] ADD MEMBER [CONTOSO\svc-webapp];'
+        )
+    }
+
+    It 'Prints only the missing role grant when the roles are partial' {
+        $statements = @(Get-SqlAccessRemediationSql -AccountName 'CONTOSO\svc-webapp' `
+            -LoginMissing $false -UserMissing $false -ReaderMissing $false -WriterMissing $true)
+        $statements | Should -Be @(
+            'ALTER ROLE [db_datawriter] ADD MEMBER [CONTOSO\svc-webapp];'
+        )
+    }
+
+    It 'Prints the CREATE LOGIN statement with FROM WINDOWS' {
+        $statements = @(Get-SqlAccessRemediationSql -AccountName 'CONTOSO\svc-webapp' `
+            -LoginMissing $true -UserMissing $false -ReaderMissing $false -WriterMissing $false)
+        $statements -join "`n" | Should -Match 'CREATE LOGIN \[CONTOSO\\svc-webapp\] FROM WINDOWS;'
+    }
+
+    It 'Prints nothing when nothing is missing' {
+        $statements = @(Get-SqlAccessRemediationSql -AccountName 'CONTOSO\svc-webapp' `
+            -LoginMissing $false -UserMissing $false -ReaderMissing $false -WriterMissing $false)
+        $statements.Count | Should -Be 0
+    }
+}
+
+Describe 'drift SQL access: end to end through Get-DriftSnapshot' {
+    BeforeAll {
+        $repositoryRoot = Split-Path -Parent $PSScriptRoot
+        . (Join-Path $PSScriptRoot 'DeploymentDriftSqlAccess.TestHelpers.ps1')
+        $script:driftScript = Join-Path $repositoryRoot 'scripts/diagnostics/Get-OmpDeploymentDrift.ps1'
+        if ($env:OMP_DRIFT_SCRIPT_PATH -and (Test-Path -LiteralPath $env:OMP_DRIFT_SCRIPT_PATH -PathType Leaf)) {
+            $script:driftScript = $env:OMP_DRIFT_SCRIPT_PATH
+        }
+        . $script:driftScript
+
+        function Reset-E2EDriftSeam {
+            $script:e2eVisibility = 1
+            $script:e2eLoginPresent = $true
+            $script:e2eUserPresent = $true
+            $script:e2eReader = $true
+            $script:e2eWriter = $true
+            $script:e2ePoolIdentities = @{
+                'portal-pool' = @{ IdentityType = 'ApplicationPoolIdentity'; UserName = '' }
+            }
+            $script:e2eSummary = New-DriftSqlAccessSummaryTable
+            $script:e2eIdentity = New-DriftSqlAccessIdentityTable -Rows @(
+                @{ AppInstanceKey = 'portal'; PoolName = 'portal-pool'; ActualRuntimeIdentity = ''; DesiredRuntimeIdentity = '' }
+            )
+        }
+        Reset-E2EDriftSeam
+
+        # The drift code only passes the connection through to the mocked
+        # query seams, so a stub with Dispose is faithful and needs no
+        # SqlClient assembly or live server.
+        function Open-Connection {
+            $stub = [pscustomobject]@{}
+            Add-Member -InputObject $stub -MemberType ScriptMethod -Name Dispose -Value { } | Out-Null
+            return $stub
+        }
+
+        function Invoke-Query {
+            param($Connection, [string]$Sql)
+            if ($Sql -like '*MaterializedWebIdentities*') {
+                Write-Output $script:e2eIdentity -NoEnumerate
+                return
+            }
+            if ($Sql -like '*DesiredAppCount*') {
+                Write-Output $script:e2eSummary -NoEnumerate
+                return
+            }
+            Write-Output (New-DriftSqlAccessEmptyTable) -NoEnumerate
+        }
+
+        function Invoke-SqlScalar {
+            param($Connection, [string]$Sql, [hashtable]$Parameters)
+            if ($Sql -like '*COL_LENGTH*') { return 1 }
+            if ($Sql -like '*OBJECT_ID*') { return 1 }
+            if ($Sql -like '*VIEW ANY DEFINITION*') { return $script:e2eVisibility }
+            if ($Sql -like '*SUSER_ID*') {
+                if ($script:e2eLoginPresent) { return 1 }
+                return [System.DBNull]::Value
+            }
+            if ($Sql -like '*DATABASE_PRINCIPAL_ID*') {
+                if ($script:e2eUserPresent) { return 5 }
+                return [System.DBNull]::Value
+            }
+            if ($Sql -like "*db_datareader*") {
+                if ($script:e2eReader) { return 1 }
+                return 0
+            }
+            if ($Sql -like "*db_datawriter*") {
+                if ($script:e2eWriter) { return 1 }
+                return 0
+            }
+            throw "unexpected scalar query in test: $Sql"
+        }
+
+        function Get-IisAppPoolRunningAccount {
+            param([string]$PoolName = '')
+            if ($script:e2ePoolIdentities.ContainsKey($PoolName)) {
+                $identity = $script:e2ePoolIdentities[$PoolName]
+                return [pscustomobject]@{
+                    Found        = $true
+                    IdentityType = [string]$identity.IdentityType
+                    UserName     = [string]$identity.UserName
+                    Reason       = ''
+                }
+            }
+            return [pscustomobject]@{
+                Found = $false; IdentityType = ''; UserName = ''
+                Reason = 'The IIS application pool could not be read on this machine, so the runtime account cannot be resolved.'
+            }
+        }
+    }
+
+    It 'Stays converged when the pool account has a login and a user' {
+        Reset-E2EDriftSeam
+        $snapshot = Get-DriftSnapshot -MaxStateAgeSeconds 300
+        $snapshot.Converged | Should -Be $true
+        @($snapshot.SqlAccess).Count | Should -Be 1
+        $snapshot.SqlAccess[0].Account | Should -Be 'IIS APPPOOL\portal-pool'
+        $snapshot.SqlAccess[0].Kind | Should -Be 'AppPoolIdentity'
+        $snapshot.SqlAccess[0].Access | Should -Be 'Ok'
+        Get-DriftExitCode -Converged $snapshot.Converged | Should -Be 0
+    }
+
+    It 'Fails convergence when the pool account has no SQL login' {
+        Reset-E2EDriftSeam
+        $script:e2eLoginPresent = $false
+        $script:e2eUserPresent = $false
+        $script:e2eReader = $false
+        $script:e2eWriter = $false
+        $snapshot = Get-DriftSnapshot -MaxStateAgeSeconds 300
+        $snapshot.Converged | Should -Be $false
+        @($snapshot.SqlAccess).Count | Should -Be 1
+        $snapshot.SqlAccess[0].Access | Should -Be 'LoginMissing'
+        $snapshot.SqlAccess[0].RemediationSql -join "`n" | Should -Match 'CREATE LOGIN \[IIS APPPOOL\\portal-pool\] FROM WINDOWS;'
+        $snapshot.Notes -join "`n" | Should -Match 'has no SQL Server login'
+        Get-DriftExitCode -Converged $snapshot.Converged | Should -Be 2
+        $output = (& { Write-Snapshot -Snapshot $snapshot } 6>&1 | Out-String)
+        $output | Should -Match 'Remediation for'
+        $output | Should -Match 'CREATE LOGIN'
+    }
+
+    It 'Fails convergence without CREATE LOGIN when only the user is missing' {
+        Reset-E2EDriftSeam
+        $script:e2eUserPresent = $false
+        $script:e2eReader = $false
+        $script:e2eWriter = $false
+        $snapshot = Get-DriftSnapshot -MaxStateAgeSeconds 300
+        $snapshot.Converged | Should -Be $false
+        $snapshot.SqlAccess[0].Access | Should -Be 'UserMissing'
+        $snapshot.SqlAccess[0].RemediationSql -join "`n" | Should -Match 'CREATE USER'
+        $snapshot.SqlAccess[0].RemediationSql -join "`n" | Should -Not -Match 'CREATE LOGIN'
+    }
+
+    It 'Fails convergence as unmeasured when the caller cannot see principals' {
+        Reset-E2EDriftSeam
+        $script:e2eVisibility = 0
+        $snapshot = Get-DriftSnapshot -MaxStateAgeSeconds 300
+        $snapshot.Converged | Should -Be $false
+        $snapshot.SqlAccess[0].Access | Should -Be 'Unmeasured'
+        $snapshot.Notes -join "`n" | Should -Match 'VIEW ANY DEFINITION'
+        $snapshot.Notes -join "`n" | Should -Match 'unknown is not healthy'
+        $snapshot.Notes -join "`n" | Should -Not -Match 'has no SQL Server login'
+        Get-DriftExitCode -Converged $snapshot.Converged | Should -Be 2
+    }
+
+    It 'Reports two apps sharing one pool account exactly once' {
+        Reset-E2EDriftSeam
+        $script:e2eIdentity = New-DriftSqlAccessIdentityTable -Rows @(
+            @{ AppInstanceKey = 'portal'; PoolName = 'portal-pool'; ActualRuntimeIdentity = ''; DesiredRuntimeIdentity = '' }
+            @{ AppInstanceKey = 'auth-app'; PoolName = 'portal-pool'; ActualRuntimeIdentity = ''; DesiredRuntimeIdentity = '' }
+        )
+        $script:e2eLoginPresent = $false
+        $script:e2eUserPresent = $false
+        $script:e2eReader = $false
+        $script:e2eWriter = $false
+        $snapshot = Get-DriftSnapshot -MaxStateAgeSeconds 300
+        $snapshot.Converged | Should -Be $false
+        @($snapshot.SqlAccess).Count | Should -Be 1
+        @($snapshot.SqlAccess[0].AppInstanceKeys).Count | Should -Be 2
+        $snapshot.Notes -join "`n" | Should -Match 'portal'
+        $snapshot.Notes -join "`n" | Should -Match 'auth-app'
+    }
+
+    It 'Falls back to the HostAgent-reported actual account without IIS' {
+        Reset-E2EDriftSeam
+        $script:e2ePoolIdentities = @{}
+        $script:e2eIdentity = New-DriftSqlAccessIdentityTable -Rows @(
+            @{ AppInstanceKey = 'portal'; PoolName = 'portal-pool'; ActualRuntimeIdentity = 'CONTOSO\svc-webapp'; DesiredRuntimeIdentity = '' }
+        )
+        $snapshot = Get-DriftSnapshot -MaxStateAgeSeconds 300
+        $snapshot.Converged | Should -Be $true
+        @($snapshot.SqlAccess).Count | Should -Be 1
+        $snapshot.SqlAccess[0].Account | Should -Be 'CONTOSO\svc-webapp'
+        $snapshot.SqlAccess[0].Kind | Should -Be 'Reported'
+        $snapshot.SqlAccess[0].Access | Should -Be 'Ok'
+    }
+
+    It 'Falls back to the configured account when the pool cannot be read' {
+        Reset-E2EDriftSeam
+        $script:e2ePoolIdentities = @{}
+        $script:e2eIdentity = New-DriftSqlAccessIdentityTable -Rows @(
+            @{ AppInstanceKey = 'portal'; PoolName = 'portal-pool'; ActualRuntimeIdentity = ''; DesiredRuntimeIdentity = 'CONTOSO\svc-webapp' }
+        )
+        $snapshot = Get-DriftSnapshot -MaxStateAgeSeconds 300
+        $snapshot.Converged | Should -Be $true
+        $snapshot.SqlAccess[0].Account | Should -Be 'CONTOSO\svc-webapp'
+        $snapshot.SqlAccess[0].Kind | Should -Be 'Desired'
+        $snapshot.SqlAccess[0].Access | Should -Be 'Ok'
+    }
+
+    It 'Reports unmeasured when neither OMP nor IIS knows the account' {
+        Reset-E2EDriftSeam
+        $script:e2ePoolIdentities = @{}
+        $snapshot = Get-DriftSnapshot -MaxStateAgeSeconds 300
+        $snapshot.Converged | Should -Be $false
+        @($snapshot.SqlAccess).Count | Should -Be 1
+        $snapshot.SqlAccess[0].Access | Should -Be 'Unmeasured'
+        $snapshot.SqlAccess[0].Account | Should -Be ''
+        $snapshot.Notes -join "`n" | Should -Match 'unknown is not healthy'
+    }
+}
+
+Describe 'drift SQL access: account check and merge' {
+    BeforeAll {
+        $repositoryRoot = Split-Path -Parent $PSScriptRoot
+        $script:driftScript = Join-Path $repositoryRoot 'scripts/diagnostics/Get-OmpDeploymentDrift.ps1'
+        if ($env:OMP_DRIFT_SCRIPT_PATH -and (Test-Path -LiteralPath $env:OMP_DRIFT_SCRIPT_PATH -PathType Leaf)) {
+            $script:driftScript = $env:OMP_DRIFT_SCRIPT_PATH
+        }
+        . $script:driftScript
+
+        $script:checkLoginPresent = $true
+        $script:checkUserPresent = $true
+        $script:checkIsReader = $true
+        $script:checkIsWriter = $true
+
+        function Invoke-SqlScalar {
+            param($Connection, [string]$Sql, [hashtable]$Parameters)
+            if ($Sql -like '*SUSER_ID*') {
+                if ($script:checkLoginPresent) { return 1 }
+                return [System.DBNull]::Value
+            }
+            if ($Sql -like '*DATABASE_PRINCIPAL_ID*') {
+                if ($script:checkUserPresent) { return 5 }
+                return [System.DBNull]::Value
+            }
+            if ($Sql -like "*db_datareader*") {
+                if ($script:checkIsReader) { return 1 }
+                return 0
+            }
+            if ($Sql -like "*db_datawriter*") {
+                if ($script:checkIsWriter) { return 1 }
+                return 0
+            }
+            throw "unexpected scalar query in test: $Sql"
+        }
+    }
+
+    It 'Reports Ok when the login, user and roles are all present' {
+        $script:checkLoginPresent = $true
+        $script:checkUserPresent = $true
+        $script:checkIsReader = $true
+        $script:checkIsWriter = $true
+        $check = Get-SqlAccountAccess -Connection $null -AccountName 'CONTOSO\svc-webapp' -CanSeeServerPrincipals $true
+        $check.Access | Should -Be 'Ok'
+        @($check.RemediationSql).Count | Should -Be 0
+        $merged = Merge-SqlAccess -Converged $true -Notes @() -SqlAccess @($check)
+        $merged.Converged | Should -Be $true
+        @($merged.Notes).Count | Should -Be 0
+        Get-DriftExitCode -Converged $merged.Converged | Should -Be 0
+    }
+
+    It 'Reports LoginMissing with login, user and role statements' {
+        $script:checkLoginPresent = $false
+        $script:checkUserPresent = $false
+        $script:checkIsReader = $false
+        $script:checkIsWriter = $false
+        $check = Get-SqlAccountAccess -Connection $null -AccountName 'CONTOSO\svc-webapp' -CanSeeServerPrincipals $true
+        $check.Access | Should -Be 'LoginMissing'
+        $check.LoginPresent | Should -Be $false
+        $check.RemediationSql -join "`n" | Should -Match 'CREATE LOGIN \[CONTOSO\\svc-webapp\] FROM WINDOWS;'
+        $check.RemediationSql -join "`n" | Should -Match 'CREATE USER \[CONTOSO\\svc-webapp\] FOR LOGIN'
+        $merged = Merge-SqlAccess -Converged $true -Notes @() -SqlAccess @($check)
+        $merged.Converged | Should -Be $false
+        $merged.Notes -join "`n" | Should -Match 'has no SQL Server login'
+        Get-DriftExitCode -Converged $merged.Converged | Should -Be 2
+    }
+
+    It 'Reports UserMissing without a CREATE LOGIN statement' {
+        $script:checkLoginPresent = $true
+        $script:checkUserPresent = $false
+        $script:checkIsReader = $false
+        $script:checkIsWriter = $false
+        $check = Get-SqlAccountAccess -Connection $null -AccountName 'CONTOSO\svc-webapp' -CanSeeServerPrincipals $true
+        $check.Access | Should -Be 'UserMissing'
+        $check.LoginPresent | Should -Be $true
+        $check.UserPresent | Should -Be $false
+        $check.RemediationSql -join "`n" | Should -Match 'CREATE USER \[CONTOSO\\svc-webapp\] FOR LOGIN'
+        $check.RemediationSql -join "`n" | Should -Not -Match 'CREATE LOGIN'
+        $merged = Merge-SqlAccess -Converged $true -Notes @() -SqlAccess @($check)
+        $merged.Converged | Should -Be $false
+        $merged.Notes -join "`n" | Should -Match 'no user in the OMP database'
+    }
+
+    It 'Reports RoleIncomplete when only a role membership is missing' {
+        $script:checkLoginPresent = $true
+        $script:checkUserPresent = $true
+        $script:checkIsReader = $true
+        $script:checkIsWriter = $false
+        $check = Get-SqlAccountAccess -Connection $null -AccountName 'CONTOSO\svc-webapp' -CanSeeServerPrincipals $true
+        $check.Access | Should -Be 'RoleIncomplete'
+        $check.RemediationSql -join "`n" | Should -Match 'ALTER ROLE \[db_datawriter\] ADD MEMBER'
+        $check.RemediationSql -join "`n" | Should -Not -Match 'CREATE LOGIN'
+        $check.RemediationSql -join "`n" | Should -Not -Match 'CREATE USER'
+        $merged = Merge-SqlAccess -Converged $true -Notes @() -SqlAccess @($check)
+        $merged.Converged | Should -Be $false
+    }
+
+    It 'Reports Unmeasured without claiming anything when the caller cannot see principals' {
+        $check = Get-SqlAccountAccess -Connection $null -AccountName 'CONTOSO\svc-webapp' -CanSeeServerPrincipals $false
+        $check.Access | Should -Be 'Unmeasured'
+        $check.LoginPresent | Should -Be $null
+        @($check.RemediationSql).Count | Should -Be 0
+        $merged = Merge-SqlAccess -Converged $true -Notes @('earlier note') -SqlAccess @($check)
+        $merged.Converged | Should -Be $false
+        $merged.Notes -join "`n" | Should -Match 'could not be verified'
+        $merged.Notes -join "`n" | Should -Match 'unknown is not healthy'
+        $merged.Notes -join "`n" | Should -Match 'earlier note'
+        $merged.Notes -join "`n" | Should -Match 'VIEW ANY DEFINITION'
+        $merged.Notes -join "`n" | Should -Not -Match 'has no SQL Server login'
+        Get-DriftExitCode -Converged $merged.Converged | Should -Be 2
+    }
+}

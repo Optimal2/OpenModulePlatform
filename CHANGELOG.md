@@ -17,6 +17,14 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Added
 
+- **Drift SQL-access check for web app runtime accounts.**
+  `scripts/diagnostics/Get-OmpDeploymentDrift.ps1` now resolves the Windows
+  account each enabled web app runs as (HostAgent-reported identity, else the
+  IIS pool identity) and checks it read-only against the OMP database's SQL
+  Server: login present, database user present, `db_datareader`/`db_datawriter`
+  memberships present. A missing login or user is drift with the administrator
+  SQL to run by hand; an unverifiable check (no principal visibility, pool
+  unreadable here) is `Unmeasured`, never silently healthy.
 - **Opt-in To/Today action in the shared range picker.** A host with
   `data-omp-daterange` can set `data-to-today="true"` to show a localized Today
   button beside the To field. It changes only the to-date draft, respects the

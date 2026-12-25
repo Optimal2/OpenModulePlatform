@@ -38,6 +38,42 @@ never sets it. `-ProbeTimeoutSeconds` (default 10) bounds each request. In
 `-Wait` mode the version picture is polled, but the web probe runs only once
 the picture has converged, not on every poll.
 
+## SQL access of web app runtime accounts
+
+For every enabled web app the script also resolves the Windows account the
+app runs as and checks it against the OMP database's SQL Server -- read-only:
+server login present? database user present? `db_datareader`/`db_datawriter`
+memberships present? A missing login or a missing database user is DRIFT
+(the overall result is no longer "in sync"), with the administrator SQL an
+operator runs by hand (`CREATE LOGIN [x] FROM WINDOWS;`,
+`CREATE USER [x] FOR LOGIN [x];`, `ALTER ROLE ... ADD MEMBER [x];`). The
+script never executes `CREATE LOGIN`, `CREATE USER`, `ALTER ROLE` or `GRANT`.
+
+The account is resolved from what OMP already knows, then live IIS:
+`HostAppDeploymentStates.ActualRuntimeIdentity` wins when recorded, else
+`DesiredRuntimeIdentity`, else the pool's configured identity read from IIS
+on this machine (`SpecificUser` -> that account, `ApplicationPoolIdentity`
+(or an empty identity type) -> `IIS APPPOOL\<pool>`). A built-in pool identity
+(`NetworkService`, `LocalSystem`, `LocalService`) or a pool that cannot be
+read here is not resolved to an account.
+
+Each distinct account is checked ONCE (apps sharing one identity are reported
+once, listing the apps) with one `SqlAccess` record per account carrying
+`Account`, `Kind` (`SpecificUser`, `AppPoolIdentity`, `Reported`, `Desired`,
+`BuiltIn`, `Unknown`), `Access` (`Ok`, `LoginMissing`, `UserMissing`,
+`RoleIncomplete`, `Unmeasured`), the using apps and pools, the individual
+findings, the remediation SQL, and a fixed-sentence reason. `LoginMissing`,
+`UserMissing` and `RoleIncomplete` fail convergence. A check that cannot be
+made is `Unmeasured` -- never fine and never missing -- and fails convergence
+as unknown:
+
+- the caller cannot read server principals (needs `VIEW ANY DEFINITION` or
+  `sysadmin`/`securityadmin` membership; without it a missing login is
+  indistinguishable from an invisible one, so nothing is claimed);
+- the pool identity cannot be read on this machine (run the script on the web
+  host, where the IIS `WebAdministration` module sees the pools; anywhere else
+  those accounts stay unverified).
+
 ```powershell
 .\Get-OmpDeploymentDrift.ps1
 .\Get-OmpDeploymentDrift.ps1 -Json

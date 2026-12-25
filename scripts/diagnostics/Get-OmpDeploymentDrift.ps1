@@ -68,6 +68,24 @@
 # the picture has converged -- not on every poll -- and its verdict governs the
 # exit code. When the picture never converges the run reports without web
 # health and says so.
+# SQL access for web app runtime accounts. For every enabled web app the script
+# resolves the Windows account the app runs as -- the IIS application pool
+# identity (SpecificUser -> that account, ApplicationPoolIdentity ->
+# 'IIS APPPOOL\<pool>', a built-in identity -> noted but not resolved) --
+# reusing what OMP already knows: HostAppDeploymentStates.RuntimeName carries
+# the pool name, ActualRuntimeIdentity carries a HostAgent-reported account,
+# when one was recorded (DesiredRuntimeIdentity is the fallback when the pool
+# cannot be read on this machine). Distinct accounts are checked ONCE against
+# the OMP database's SQL Server (apps sharing one identity are reported once,
+# listing the apps): server login present? database user present?
+# db_datareader/db_datawriter memberships present? A missing login or a missing
+# database user is DRIFT, with the administrator SQL to print
+# (CREATE LOGIN [x] FROM WINDOWS; CREATE USER [x] FOR LOGIN [x];
+# ALTER ROLE ... ADD MEMBER [x];). This check only READS: it never executes
+# CREATE LOGIN, CREATE USER, ALTER ROLE or GRANT. A check that cannot be made
+# -- the caller cannot read server principals, or the pool identity cannot be
+# read on this machine -- is UNMEASURED, never fine and never missing, and
+# counts against convergence like every other unknown.
 [CmdletBinding()]
 param(
     [string]$Server = 'localhost',
@@ -114,6 +132,38 @@ function Invoke-Query {
     # -NoEnumerate: returning a DataTable through the pipeline would unroll it
     # into DataRows, which breaks .Rows-based checks at the call sites.
     Write-Output $table -NoEnumerate
+}
+
+# Scalar twin of Invoke-Query for parameterized read-only checks. Values ride as
+# SqlParameters, never as interpolated text, so account names cannot break out
+# of the query.
+function Invoke-SqlScalar {
+    param($Connection, [string]$Sql, [hashtable]$Parameters)
+    $cmd = $Connection.CreateCommand()
+    $cmd.CommandText = $Sql
+    $cmd.CommandTimeout = 60
+    if ($null -ne $Parameters) {
+        foreach ($key in $Parameters.Keys) {
+            $value = $Parameters[$key]
+            if ($null -eq $value) {
+                $value = [System.DBNull]::Value
+            }
+            [void]$cmd.Parameters.AddWithValue([string]$key, $value)
+        }
+    }
+    return $cmd.ExecuteScalar()
+}
+
+# Wraps the connection so the column probes below run through Invoke-SqlScalar.
+# Pester suites override Invoke-SqlScalar to answer without a live database;
+# the probe statements themselves stay exactly as written.
+function New-DriftScalarProbe {
+    param($Connection)
+    $state = [pscustomobject]@{ Connection = $Connection; CommandText = '' }
+    Add-Member -InputObject $state -MemberType ScriptMethod -Name ExecuteScalar -Value {
+        Invoke-SqlScalar -Connection $this.Connection -Sql $this.CommandText
+    } | Out-Null
+    return $state
 }
 
 # A SQL NULL arrives from a DataTable as [DBNull]::Value, which PowerShell treats
@@ -395,6 +445,92 @@ function Merge-WebAppHealth {
     return [pscustomobject]@{ Converged = $merged; Notes = $mergedNotes }
 }
 
+# Bracket-quotes one T-SQL identifier: 'a]b' becomes '[a]]b'.
+function Format-TSqlBracketName {
+    param([string]$Name = '')
+    return '[' + ((Get-ProbeString $Name).Replace(']', ']]')) + ']'
+}
+
+# Builds the administrator remediation for one runtime account. The caller
+# runs none of it: creating a login is a security decision for the
+# environment's operator, so this script only prints the statements.
+function Get-SqlAccessRemediationSql {
+    param(
+        [string]$AccountName = '',
+        [bool]$LoginMissing = $false,
+        [bool]$UserMissing = $false,
+        [bool]$ReaderMissing = $false,
+        [bool]$WriterMissing = $false
+    )
+    $quoted = Format-TSqlBracketName $AccountName
+    $statements = @()
+    if ($LoginMissing) {
+        $statements += "CREATE LOGIN $quoted FROM WINDOWS;"
+    }
+    if ($UserMissing) {
+        $statements += "CREATE USER $quoted FOR LOGIN $quoted;"
+    }
+    if ($ReaderMissing) {
+        $statements += "ALTER ROLE [db_datareader] ADD MEMBER $quoted;"
+    }
+    if ($WriterMissing) {
+        $statements += "ALTER ROLE [db_datawriter] ADD MEMBER $quoted;"
+    }
+    return $statements
+}
+
+# Maps pool identity (as IIS reports it) to the Windows account the app
+# authenticates with. Returns @{ Account; Kind; Reason }: Kind is SpecificUser,
+# AppPoolIdentity, BuiltIn or Unknown. An empty identity type means IIS never
+# recorded one, which HostAgent only leaves behind ApplicationPoolIdentity.
+function Resolve-WebAppRuntimeAccount {
+    param([string]$PoolName = '', [string]$IdentityType = '', [string]$UserName = '')
+    $user = Get-ProbeString $UserName
+    if (-not [string]::IsNullOrWhiteSpace($user)) {
+        return [pscustomobject]@{ Account = $user; Kind = 'SpecificUser'; Reason = '' }
+    }
+    $identityType = Get-ProbeString $IdentityType
+    $pool = Get-ProbeString $PoolName
+    if ([string]::IsNullOrWhiteSpace($identityType) -or ($identityType -eq 'ApplicationPoolIdentity')) {
+        if ([string]::IsNullOrWhiteSpace($pool)) {
+            return [pscustomobject]@{ Account = ''; Kind = 'Unknown'; Reason = 'The app pool name is not recorded in OMP deployment state, so the runtime account cannot be resolved.' }
+        }
+        return [pscustomobject]@{ Account = 'IIS APPPOOL\' + $pool; Kind = 'AppPoolIdentity'; Reason = '' }
+    }
+    if (($identityType -eq 'NetworkService') -or ($identityType -eq 'LocalSystem') -or ($identityType -eq 'LocalService')) {
+        return [pscustomobject]@{ Account = ''; Kind = 'BuiltIn'; Reason = ("The app pool runs as the built-in identity '{0}'; to a remote SQL Server this authenticates as the web host machine account, which this read-only check does not resolve, so SQL access is unverified." -f $identityType) }
+    }
+    return [pscustomobject]@{ Account = ''; Kind = 'Unknown'; Reason = ("The app pool identity type '{0}' is not a recognized IIS identity, so the runtime account cannot be resolved." -f $identityType) }
+}
+
+# Reads one IIS application pool's configured identity on THIS machine.
+# Returns @{ Found; IdentityType; UserName; Reason }. A drift run on a machine
+# without IIS (or without the pool) cannot resolve the account: Found is
+# $false and the account stays UNMEASURED, never assumed.
+function Get-IisAppPoolRunningAccount {
+    param([string]$PoolName = '')
+    $pool = Get-ProbeString $PoolName
+    if ([string]::IsNullOrWhiteSpace($pool)) {
+        return [pscustomobject]@{ Found = $false; IdentityType = ''; UserName = ''; Reason = 'The app pool name is not recorded in OMP deployment state, so the runtime account cannot be resolved.' }
+    }
+    try {
+        Import-Module WebAdministration -ErrorAction Stop
+        $appPool = Get-Item -Path ("IIS:\AppPools\" + $pool) -ErrorAction Stop
+        if ($null -eq $appPool) {
+            return [pscustomobject]@{ Found = $false; IdentityType = ''; UserName = ''; Reason = 'The IIS application pool was not found on this machine, so the runtime account cannot be resolved.' }
+        }
+        return [pscustomobject]@{
+            Found        = $true
+            IdentityType = Get-ProbeString $appPool.processModel.identityType
+            UserName     = Get-ProbeString $appPool.processModel.userName
+            Reason       = ''
+        }
+    }
+    catch {
+        return [pscustomobject]@{ Found = $false; IdentityType = ''; UserName = ''; Reason = 'The IIS application pool could not be read on this machine, so the runtime account cannot be resolved.' }
+    }
+}
+
 # The identity-check columns are newer than some databases; mirror the Portal's
 # dynamic column probe so the summary works on both schema generations.
 $identityProbeSql = "SELECT CASE WHEN COL_LENGTH('omp.HostAppDeploymentStates','IdentityCheckStatus') IS NULL THEN 0 ELSE 1 END"
@@ -406,6 +542,210 @@ $workerStateProbeSql = "SELECT CASE WHEN OBJECT_ID('omp.WorkerInstanceRuntimeSta
 $workerVersionProbeSqlPerInstance = "SELECT CASE WHEN COL_LENGTH('omp.WorkerInstanceRuntimeStates','RuntimeArtifactId') IS NULL OR COL_LENGTH('omp.WorkerInstanceRuntimeStates','RuntimeHostArtifactId') IS NULL OR COL_LENGTH('omp.AppInstanceRuntimeStates','RuntimeArtifactId') IS NULL OR COL_LENGTH('omp.AppInstanceRuntimeStates','RuntimeHostArtifactId') IS NULL THEN 0 ELSE 1 END"
 $workerVersionProbeSqlSummary = "SELECT CASE WHEN COL_LENGTH('omp.AppInstanceRuntimeStates','RuntimeArtifactId') IS NULL OR COL_LENGTH('omp.AppInstanceRuntimeStates','RuntimeHostArtifactId') IS NULL THEN 0 ELSE 1 END"
 
+# SUSER_ID / sys.server_principals return NULL (or no row) both for a missing
+# login AND for a login the caller may not see. Establish visibility first:
+# without VIEW ANY DEFINITION (or sysadmin/securityadmin) the login check
+# cannot answer and must report UNMEASURED instead of missing.
+$principalVisibilitySql = "SELECT CASE WHEN HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW ANY DEFINITION') = 1 OR IS_SRVROLEMEMBER(N'sysadmin') = 1 OR IS_SRVROLEMEMBER(N'securityadmin') = 1 THEN 1 ELSE 0 END"
+
+# Whether the caller can see all server principals. Only the visibility
+# answer travels through here so Pester suites can mock one seam.
+function Test-SqlServerPrincipalVisibility {
+    param($Connection)
+    $raw = Invoke-SqlScalar -Connection $Connection -Sql $principalVisibilitySql
+    $value = Get-NullableInt $raw
+    return ($null -ne $value) -and ($value -eq 1)
+}
+
+# Checks one runtime account against the OMP database's SQL Server. Read-only:
+# SUSER_ID, DATABASE_PRINCIPAL_ID and IS_ROLEMEMBER. Returns @{ Account;
+# Access; LoginPresent; UserPresent; IsReader; IsWriter; RemediationSql;
+# Reason }: Access is Ok, LoginMissing, UserMissing, RoleIncomplete or
+# Unmeasured. Role gaps ride along as drift too -- an app without
+# db_datareader/db_datawriter cannot read its state either.
+function Get-SqlAccountAccess {
+    param($Connection, [string]$AccountName = '', [bool]$CanSeeServerPrincipals = $false)
+    $account = Get-ProbeString $AccountName
+    if ([string]::IsNullOrWhiteSpace($account)) {
+        return [pscustomobject]@{
+            Account = ''; Access = 'Unmeasured'
+            LoginPresent = $null; UserPresent = $null; IsReader = $null; IsWriter = $null
+            RemediationSql = @()
+            Reason = 'No runtime account could be resolved, so there is no login to check.'
+        }
+    }
+    if (-not $CanSeeServerPrincipals) {
+        return [pscustomobject]@{
+            Account = $account; Access = 'Unmeasured'
+            LoginPresent = $null; UserPresent = $null; IsReader = $null; IsWriter = $null
+            RemediationSql = @()
+            Reason = 'The caller cannot read SQL Server principals (VIEW ANY DEFINITION, sysadmin or securityadmin membership is required), so the login state cannot be verified -- unknown is not healthy.'
+        }
+    }
+    $loginRaw = Invoke-SqlScalar -Connection $Connection -Sql 'SELECT SUSER_ID(@account)' -Parameters @{ '@account' = $account }
+    $loginPresent = ($null -ne $loginRaw) -and (-not ($loginRaw -is [System.DBNull]))
+    $userRaw = Invoke-SqlScalar -Connection $Connection -Sql 'SELECT DATABASE_PRINCIPAL_ID(@account)' -Parameters @{ '@account' = $account }
+    $userPresent = ($null -ne $userRaw) -and (-not ($userRaw -is [System.DBNull]))
+    $readerRaw = Invoke-SqlScalar -Connection $Connection -Sql "SELECT ISNULL(IS_ROLEMEMBER(N'db_datareader', @account), 0)" -Parameters @{ '@account' = $account }
+    $writerRaw = Invoke-SqlScalar -Connection $Connection -Sql "SELECT ISNULL(IS_ROLEMEMBER(N'db_datawriter', @account), 0)" -Parameters @{ '@account' = $account }
+    $isReader = ([int]$readerRaw) -eq 1
+    $isWriter = ([int]$writerRaw) -eq 1
+    $access = 'Ok'
+    $reason = ''
+    if (-not $loginPresent) {
+        $access = 'LoginMissing'
+        $reason = ("Account '{0}' has no SQL Server login; the app cannot authenticate." -f $account)
+    }
+    elseif (-not $userPresent) {
+        $access = 'UserMissing'
+        $reason = ("Account '{0}' has a SQL Server login but no user in the OMP database; the app cannot read its state." -f $account)
+    }
+    elseif (-not ($isReader -and $isWriter)) {
+        $access = 'RoleIncomplete'
+        $missing = @()
+        if (-not $isReader) {
+            $missing += 'db_datareader'
+        }
+        if (-not $isWriter) {
+            $missing += 'db_datawriter'
+        }
+        $reason = ("Account '{0}' is missing database role membership ({1}); the app cannot read and write its state." -f $account, ($missing -join ', '))
+    }
+    $remediation = @(Get-SqlAccessRemediationSql -AccountName $account `
+        -LoginMissing (-not $loginPresent) -UserMissing (-not $userPresent) `
+        -ReaderMissing (-not $isReader) -WriterMissing (-not $isWriter))
+    return [pscustomobject]@{
+        Account = $account; Access = $access
+        LoginPresent = $loginPresent; UserPresent = $userPresent; IsReader = $isReader; IsWriter = $isWriter
+        RemediationSql = $remediation
+        Reason = $reason
+    }
+}
+
+# Resolves every enabled web app row to its runtime account and checks each
+# distinct account ONCE. Rows whose account cannot be resolved (no pool name,
+# pool unreadable here, built-in identity) become Unmeasured records grouped
+# per pool -- distinct unknowns never merge into one claim. Returns one record
+# per account (or per unresolvable pool) with the apps that use it.
+function Get-WebAppSqlAccess {
+    param($Connection, $IdentityRows)
+    $canSee = Test-SqlServerPrincipalVisibility -Connection $Connection
+    $resolved = @()
+    foreach ($row in @($IdentityRows)) {
+        $hostKey = Get-ProbeString $row.HostKey
+        $appInstanceKey = Get-ProbeString $row.AppInstanceKey
+        $pool = Get-ProbeString $row.PoolName
+        $reported = Get-ProbeString $row.ActualRuntimeIdentity
+        $desired = Get-ProbeString $row.DesiredRuntimeIdentity
+        if (-not [string]::IsNullOrWhiteSpace($reported)) {
+            $account = $reported
+            $kind = 'Reported'
+            $reason = ''
+        }
+        else {
+            $poolIdentity = Get-IisAppPoolRunningAccount -PoolName $pool
+            if (-not $poolIdentity.Found) {
+                $account = ''
+                $kind = 'Unknown'
+                $reason = $poolIdentity.Reason
+            }
+            else {
+                $resolvedAccount = Resolve-WebAppRuntimeAccount -PoolName $pool `
+                    -IdentityType $poolIdentity.IdentityType -UserName $poolIdentity.UserName
+                $account = $resolvedAccount.Account
+                $kind = $resolvedAccount.Kind
+                $reason = $resolvedAccount.Reason
+            }
+        }
+        # OMP-recorded knowledge before live IIS: when the pool could not be
+        # read here but HostAgent recorded the configured account, check that
+        # instead of giving up. Live IIS (Found or BuiltIn) always wins.
+        if (($kind -eq 'Unknown') -and (-not [string]::IsNullOrWhiteSpace($desired))) {
+            $account = $desired
+            $kind = 'Desired'
+            $reason = ''
+        }
+        $resolved += [pscustomobject]@{
+            HostKey = $hostKey; AppInstanceKey = $appInstanceKey; PoolName = $pool
+            Account = $account; Kind = $kind; Reason = $reason
+        }
+    }
+    $groups = @($resolved | Group-Object -Property {
+        if ([string]::IsNullOrWhiteSpace($_.Account)) {
+            'POOL:' + $_.PoolName
+        }
+        else {
+            'ACCOUNT:' + $_.Account.ToUpperInvariant()
+        }
+    })
+    $records = @()
+    foreach ($group in $groups) {
+        $members = @($group.Group)
+        $first = $members[0]
+        $hostKeys = @($members | Select-Object -ExpandProperty HostKey)
+        $appKeys = @($members | Select-Object -ExpandProperty AppInstanceKey)
+        $pools = @($members | Select-Object -ExpandProperty PoolName | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+        if ([string]::IsNullOrWhiteSpace($first.Account)) {
+            $records += [pscustomobject]@{
+                Account = ''; Kind = $first.Kind; Access = 'Unmeasured'
+                HostKeys = $hostKeys; AppInstanceKeys = $appKeys; PoolNames = $pools
+                LoginPresent = $null; UserPresent = $null; IsReader = $null; IsWriter = $null
+                RemediationSql = @()
+                Reason = $first.Reason
+            }
+            continue
+        }
+        $check = Get-SqlAccountAccess -Connection $Connection -AccountName $first.Account -CanSeeServerPrincipals $canSee
+        $records += [pscustomobject]@{
+            Account = $check.Account; Kind = $first.Kind; Access = $check.Access
+            HostKeys = $hostKeys; AppInstanceKeys = $appKeys; PoolNames = $pools
+            LoginPresent = $check.LoginPresent; UserPresent = $check.UserPresent
+            IsReader = $check.IsReader; IsWriter = $check.IsWriter
+            RemediationSql = @($check.RemediationSql)
+            Reason = $check.Reason
+        }
+    }
+    return @($records | Sort-Object Account)
+}
+
+# Folds SQL access into the convergence verdict. Ok changes nothing; any
+# missing login, missing user or missing role membership fails the gate, and
+# Unmeasured fails it as unknown (a gate that cannot verify access must not
+# pass it). Returns @{ Converged; Notes }.
+function Merge-SqlAccess {
+    param(
+        [bool]$Converged,
+        [string[]]$Notes,
+        $SqlAccess
+    )
+    $merged = $Converged
+    $mergedNotes = @($Notes)
+    foreach ($entry in @($SqlAccess)) {
+        if ($entry.Access -eq 'Ok') {
+            continue
+        }
+        $merged = $false
+        $apps = @($entry.AppInstanceKeys) -join ', '
+        if ($entry.Access -eq 'LoginMissing') {
+            $mergedNotes += ("SQL access: account '{0}' (apps: {1}) has no SQL Server login; the apps cannot authenticate. The remediation SQL is listed with the SQL access table." -f $entry.Account, $apps)
+        }
+        elseif ($entry.Access -eq 'UserMissing') {
+            $mergedNotes += ("SQL access: account '{0}' (apps: {1}) has a SQL Server login but no user in the OMP database. The remediation SQL is listed with the SQL access table." -f $entry.Account, $apps)
+        }
+        elseif ($entry.Access -eq 'RoleIncomplete') {
+            $mergedNotes += ("SQL access: account '{0}' (apps: {1}) is missing database role membership. The remediation SQL is listed with the SQL access table." -f $entry.Account, $apps)
+        }
+        else {
+            $accountName = $entry.Account
+            if ([string]::IsNullOrWhiteSpace($accountName)) {
+                $accountName = '(unknown account)'
+            }
+            $mergedNotes += ("SQL access for account '{0}' (apps: {1}) could not be verified ({2}) -- unknown is not healthy." -f $accountName, $apps, $entry.Reason)
+        }
+    }
+    return [pscustomobject]@{ Converged = $merged; Notes = $mergedNotes }
+}
+
 function Get-DriftSnapshot {
     param(
         [switch]$IncludeWebHealth,
@@ -414,7 +754,7 @@ function Get-DriftSnapshot {
     )
     $conn = Open-Connection
     try {
-        $probe = $conn.CreateCommand()
+        $probe = New-DriftScalarProbe $conn
         $probe.CommandText = $identityProbeSql
         $hasIdentity = [int]$probe.ExecuteScalar() -eq 1
         $probe.CommandText = $lastWarningProbeSql
@@ -431,6 +771,12 @@ function Get-DriftSnapshot {
         $hasPublicUrl = [int]$probe.ExecuteScalar() -eq 1
         $probe.CommandText = "SELECT CASE WHEN COL_LENGTH('omp.AppInstances','InstallationName') IS NULL THEN 0 ELSE 1 END"
         $hasInstallationName = [int]$probe.ExecuteScalar() -eq 1
+        $probe.CommandText = "SELECT CASE WHEN COL_LENGTH('omp.HostAppDeploymentStates','RuntimeName') IS NULL THEN 0 ELSE 1 END"
+        $hasRuntimeName = [int]$probe.ExecuteScalar() -eq 1
+        $probe.CommandText = "SELECT CASE WHEN COL_LENGTH('omp.HostAppDeploymentStates','DesiredRuntimeIdentity') IS NULL THEN 0 ELSE 1 END"
+        $hasDesiredIdentity = [int]$probe.ExecuteScalar() -eq 1
+        $probe.CommandText = "SELECT CASE WHEN COL_LENGTH('omp.HostAppDeploymentStates','ActualRuntimeIdentity') IS NULL THEN 0 ELSE 1 END"
+        $hasActualIdentity = [int]$probe.ExecuteScalar() -eq 1
 
         $identityWarning = if ($hasIdentity) { "state.IdentityCheckStatus IN (N'ManualActionRequired', N'WaitingForPortalAdminApproval')" } else { '1 = 0' }
         # R12-F5. The HostAgent writes non-blocking deployment warnings (an OmpAuth
@@ -981,6 +1327,72 @@ ORDER BY CASE WHEN Issue IS NULL THEN 1 ELSE 0 END, HostKey, PackageType, AppKey
         $routePathColumn = if ($hasRoutePath) { 'appInstance.RoutePath' } else { 'CAST(NULL AS nvarchar(256))' }
         $publicUrlColumn = if ($hasPublicUrl) { 'appInstance.PublicUrl' } else { 'CAST(NULL AS nvarchar(500))' }
         $installationNameColumn = if ($hasInstallationName) { 'appInstance.InstallationName' } else { 'CAST(NULL AS nvarchar(150))' }
+        $runtimeNameColumn = if ($hasRuntimeName) { 'state.RuntimeName' } else { 'CAST(NULL AS nvarchar(200))' }
+        $actualIdentityColumn = if ($hasActualIdentity) { 'state.ActualRuntimeIdentity' } else { 'CAST(NULL AS nvarchar(256))' }
+        $desiredIdentityColumn = if ($hasDesiredIdentity) { 'state.DesiredRuntimeIdentity' } else { 'CAST(NULL AS nvarchar(256))' }
+        # Pool and HostAgent-reported identity for every materialized web app.
+        # The DesiredTemplateApps CTE is the same placement the version picture
+        # uses (copied so the access set equals the version set): only enabled
+        # web-app rows with a materialized app instance are checked.
+        $webIdentitySql = @"
+WITH DesiredTemplateApps AS
+(
+    SELECT h.HostId, h.HostKey, mi.ModuleInstanceId, tai.AppId, tai.AppInstanceKey,
+           tai.DesiredArtifactId, desiredArtifact.PackageType AS DesiredPackageType,
+           tai.InstanceTemplateHostId, tai.TargetHostTemplateId
+    FROM omp.Hosts h
+    INNER JOIN omp.Instances i ON i.InstanceId = h.InstanceId
+    INNER JOIN omp.InstanceTemplates it ON it.InstanceTemplateId = i.InstanceTemplateId
+    INNER JOIN omp.InstanceTemplateModuleInstances tmi
+        ON tmi.InstanceTemplateId = it.InstanceTemplateId AND tmi.IsEnabled = 1
+    INNER JOIN omp.ModuleInstances mi
+        ON mi.InstanceId = i.InstanceId AND mi.ModuleInstanceKey = tmi.ModuleInstanceKey AND mi.IsEnabled = 1
+    INNER JOIN omp.InstanceTemplateAppInstances tai
+        ON tai.InstanceTemplateModuleInstanceId = tmi.InstanceTemplateModuleInstanceId
+       AND tai.IsEnabled = 1 AND tai.IsAllowed = 1 AND tai.DesiredState = 1
+    INNER JOIN omp.Apps app ON app.AppId = tai.AppId AND app.IsEnabled = 1
+    INNER JOIN omp.Artifacts desiredArtifact
+        ON desiredArtifact.ArtifactId = tai.DesiredArtifactId
+       AND desiredArtifact.IsEnabled = 1
+       AND desiredArtifact.PackageType IN (N'web-app', N'service-app')
+    LEFT JOIN omp.InstanceTemplateHosts pinnedHost
+        ON pinnedHost.InstanceTemplateHostId = tai.InstanceTemplateHostId AND pinnedHost.IsEnabled = 1
+    WHERE h.IsEnabled = 1 AND i.IsEnabled = 1 AND it.IsEnabled = 1
+      $hostFilter
+      AND
+      (
+          (tai.InstanceTemplateHostId IS NOT NULL AND pinnedHost.HostKey = h.HostKey
+           AND EXISTS (SELECT 1 FROM omp.HostDeploymentAssignments assignment
+                       WHERE assignment.HostId = h.HostId AND assignment.HostTemplateId = pinnedHost.HostTemplateId AND assignment.IsActive = 1))
+          OR (tai.InstanceTemplateHostId IS NULL AND tai.TargetHostTemplateId IS NULL AND desiredArtifact.PackageType = N'web-app')
+          OR (tai.InstanceTemplateHostId IS NULL AND tai.TargetHostTemplateId IS NOT NULL
+              AND EXISTS (SELECT 1 FROM omp.HostDeploymentAssignments assignment
+                          WHERE assignment.HostId = h.HostId AND assignment.HostTemplateId = tai.TargetHostTemplateId AND assignment.IsActive = 1))
+      )
+),
+MaterializedWebIdentities AS
+(
+    SELECT h.HostKey, appInstance.AppInstanceKey,
+           $runtimeNameColumn AS PoolName,
+           $actualIdentityColumn AS ActualRuntimeIdentity,
+           $desiredIdentityColumn AS DesiredRuntimeIdentity
+    FROM DesiredTemplateApps desired
+    INNER JOIN omp.Hosts h ON h.HostId = desired.HostId
+    INNER JOIN omp.AppInstances appInstance
+        ON appInstance.ModuleInstanceId = desired.ModuleInstanceId
+       AND appInstance.AppId = desired.AppId AND appInstance.AppInstanceKey = desired.AppInstanceKey
+       AND appInstance.IsEnabled = 1 AND appInstance.IsAllowed = 1 AND appInstance.DesiredState = 1
+       AND ((desired.InstanceTemplateHostId IS NOT NULL AND appInstance.HostId = desired.HostId)
+            OR (desired.InstanceTemplateHostId IS NULL AND appInstance.HostId IS NULL
+                AND ISNULL(appInstance.TargetHostTemplateId, -1) = ISNULL(desired.TargetHostTemplateId, -1)))
+    LEFT JOIN omp.HostAppDeploymentStates state
+        ON state.HostId = desired.HostId AND state.AppInstanceId = appInstance.AppInstanceId
+    WHERE desired.DesiredPackageType = N'web-app'
+)
+SELECT HostKey, AppInstanceKey, PoolName, ActualRuntimeIdentity, DesiredRuntimeIdentity
+FROM MaterializedWebIdentities
+ORDER BY HostKey, AppInstanceKey;
+"@
         $webProbeSql = @"
 WITH DesiredTemplateApps AS
 (
@@ -1039,6 +1451,7 @@ ORDER BY HostKey, AppInstanceKey;
 "@
 
         $summary = Invoke-Query $conn $summarySql
+        $identityRows = Invoke-Query $conn $webIdentitySql
         $artifacts = Invoke-Query $conn $artifactSql
         $workers = Invoke-Query $conn $workerSql
         $requirementCoverage = Invoke-Query $conn $requirementCoverageSql
@@ -1123,6 +1536,10 @@ ORDER BY HostKey, AppInstanceKey;
         }
         # Web health governs convergence like every other witness (see the
         # header): Merge-WebAppHealth folds it into the verdict.
+        $sqlAccess = @(Get-WebAppSqlAccess -Connection $conn -IdentityRows $identityRows)
+        $sqlMerge = Merge-SqlAccess -Converged $converged -Notes $notes -SqlAccess $sqlAccess
+        $converged = [bool]$sqlMerge.Converged
+        $notes = @($sqlMerge.Notes)
         $webMerge = Merge-WebAppHealth -Converged $converged -Notes $notes -WebHealth $webHealth
         $converged = [bool]$webMerge.Converged
         $notes = @($webMerge.Notes)
@@ -1154,6 +1571,7 @@ ORDER BY HostKey, AppInstanceKey;
             # absent from the output. Only appended to, never renamed: the
             # fields above are consumed by DEV dashboards.
             WebHealth = @($webHealth | Select-Object HostKey, AppInstanceKey, HealthClass, HttpStatusCode, Reason)
+            SqlAccess = @($sqlAccess | Select-Object Account, Kind, Access, HostKeys, AppInstanceKeys, PoolNames, LoginPresent, UserPresent, IsReader, IsWriter, RemediationSql, Reason)
         }
     }
     finally {
@@ -1185,6 +1603,21 @@ function Write-Snapshot {
             Write-Host 'Responded apps (answered with a status outside the started set; does not block convergence):'
             foreach ($responded in $respondedApps) {
                 Write-Host ("  {0}: web app '{1}' responded with HTTP {2}" -f $responded.HostKey, $responded.AppInstanceKey, $responded.HttpStatusCode)
+            }
+        }
+    }
+    $sqlAccessRows = @()
+    if ($Snapshot.PSObject.Properties['SqlAccess']) {
+        $sqlAccessRows = @($Snapshot.SqlAccess | Where-Object { $_ })
+    }
+    if ($sqlAccessRows.Count -gt 0) {
+        Write-Host 'SQL access for web app runtime accounts (read-only; an administrator runs the remediation):'
+        $sqlAccessRows | Format-Table Account, Kind, Access, Reason -AutoSize | Out-String -Width 240 | Write-Host
+        $sqlDriftRows = @($sqlAccessRows | Where-Object { @('LoginMissing', 'UserMissing', 'RoleIncomplete') -contains $_.Access })
+        foreach ($sqlRow in $sqlDriftRows) {
+            Write-Host ("  Remediation for '{0}' (apps: {1}):" -f $sqlRow.Account, (@($sqlRow.AppInstanceKeys) -join ', '))
+            foreach ($statement in @($sqlRow.RemediationSql)) {
+                Write-Host ("    {0}" -f $statement)
             }
         }
     }
@@ -1241,7 +1674,8 @@ while ($true) {
         }
         $artifactCount = $snapshot.ArtifactIssues.Count
         $workerCount = $snapshot.WorkerIssues.Count
-        Write-Host ("Waiting... apps not in sync: {0}, artifact issues: {1}, worker issues: {2}" -f $outstanding, $artifactCount, $workerCount)
+        $sqlAccessCount = @($snapshot.SqlAccess | Where-Object { $_ -and ($_.Access -ne 'Ok') }).Count
+        Write-Host ("Waiting... apps not in sync: {0}, artifact issues: {1}, worker issues: {2}, SQL access issues: {3}" -f $outstanding, $artifactCount, $workerCount, $sqlAccessCount)
     }
     Start-Sleep -Seconds $PollSeconds
 }
