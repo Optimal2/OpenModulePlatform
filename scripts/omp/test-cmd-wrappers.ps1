@@ -27,7 +27,9 @@ Workspace that contains the OMP-compatible repository folders. Defaults to the
 immediate parent folder of the repository that contains this script.
 
 .PARAMETER RepositoryName
-Optional repository folder names to validate. When omitted, sibling folders are
+Optional repository folder names to validate. Each value must be a plain folder
+name directly below WorkspaceRoot (no path separators, drive syntax, or '..').
+When omitted, sibling folders are
 discovered only when they contain both the manifest and command wrapper paths.
 
 .PARAMETER ManifestRelativePath
@@ -454,13 +456,15 @@ function Get-JsonParseLocationDiagnostic {
         return 'Parser location: not reported by this PowerShell runtime.'
     }
 
-    $matches = [regex]::Matches($message, '(?i)\b(line|position)\s+(\d+)\b')
-    if ($matches.Count -eq 0) {
+    # Named $locationMatches rather than $matches so it does not shadow the
+    # automatic $Matches variable that the -match operator populates.
+    $locationMatches = [regex]::Matches($message, '(?i)\b(line|position)\s+(\d+)\b')
+    if ($locationMatches.Count -eq 0) {
         return 'Parser location: not reported by this PowerShell runtime.'
     }
 
     $parts = [System.Collections.Generic.List[string]]::new()
-    foreach ($match in $matches) {
+    foreach ($match in $locationMatches) {
         $parts.Add("$($match.Groups[1].Value): $($match.Groups[2].Value)")
     }
 
@@ -736,6 +740,38 @@ function Assert-RepositoryPathUnderWorkspace {
     }
 }
 
+function Assert-SafeRepositoryName {
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Name)
+
+    # -RepositoryName values are joined directly below the workspace root, so
+    # each value must be a single folder name: no traversal sequences ('..'),
+    # no directory separators or drive/volume syntax, and no characters that
+    # Windows rejects in folder names. This is an early, specific usability
+    # check; Assert-RepositoryPathUnderWorkspace on the resolved path remains
+    # the enforcing containment boundary.
+    $safeName = Get-SafeDiagnosticText -Value $Name
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        throw 'RepositoryName must not be empty or whitespace.'
+    }
+
+    if ($Name -eq '.' -or $Name.Contains('..')) {
+        throw "RepositoryName must be a single folder name and must not contain path traversal sequences like '..': '$safeName'"
+    }
+
+    $pathSyntaxCharacters = [char[]]@(
+        [System.IO.Path]::DirectorySeparatorChar,
+        [System.IO.Path]::AltDirectorySeparatorChar,
+        [System.IO.Path]::VolumeSeparatorChar
+    )
+    if ($Name.IndexOfAny($pathSyntaxCharacters) -ge 0) {
+        throw "RepositoryName must be a folder name without directory separators or drive syntax: '$safeName'"
+    }
+
+    if ($Name.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+        throw "RepositoryName contains characters that are not allowed in folder names: '$safeName'"
+    }
+}
+
 function Assert-PathUnderBase {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -815,6 +851,20 @@ function Assert-SafeCmdArgumentText {
     }
 }
 
+function Assert-SafeCmdCommandLineText {
+    # For text that becomes part of the cmd.exe command line. Log paths only go
+    # to the stream redirection, where a caret is harmless.
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$Value
+    )
+
+    Assert-SafeCmdArgumentText -Name $Name -Value $Value
+    if ($Value.Contains('^')) {
+        throw "$Name cannot contain carets; cmd.exe keeps them literal within quoted strings and 'call' doubles them: $(Get-SafeDiagnosticText -Value $Value)"
+    }
+}
+
 function ConvertTo-CmdArgument {
     <#
     .SYNOPSIS
@@ -823,11 +873,11 @@ function ConvertTo-CmdArgument {
     .NOTES
     This helper expects raw, unescaped input. Feeding it already cmd-escaped
     text is intentionally unsupported because double escaping can change the
-    literal value received by the child process. cmd.exe treats ^ as its escape
-    character; ^^ emits one literal caret. Carets are escaped before quoting so
-    a literal caret cannot alter parsing of the generated command line, including
-    quoted edge cases. The script invokes cmd.exe without /v:on, so delayed !
-    expansion is not active; AutoRun hooks are disabled later with /d.
+    literal value received by the child process. Carets are rejected: cmd.exe
+    keeps them literal inside double quotes and 'call' doubles them there, so no
+    escaping passes one through unchanged. The script invokes cmd.exe without
+    /v:on, so delayed ! expansion is not active; AutoRun hooks are disabled
+    later with /d.
     #>
     param([Parameter(Mandatory = $true)][string]$Value)
 
@@ -835,16 +885,13 @@ function ConvertTo-CmdArgument {
     # characters that cmd.exe can reinterpret instead of attempting lossy escaping.
     # In particular, double quotes are rejected before quoting; keep that
     # pre-validation if this helper ever gains new callers.
-    Assert-SafeCmdArgumentText -Name 'cmd wrapper argument' -Value $Value
+    Assert-SafeCmdCommandLineText -Name 'cmd wrapper argument' -Value $Value
 
-    # Escape carets for cmd.exe parsing. The quoting pattern includes ^, so a
-    # caret escaped to ^^ is still forced into a quoted argument below.
-    $escaped = $Value.Replace('^', '^^')
-    if ($escaped -notmatch $CmdArgumentNeedsQuotingPattern) {
-        return $escaped
+    if ($Value -notmatch $CmdArgumentNeedsQuotingPattern) {
+        return $Value
     }
 
-    return '"' + $escaped + '"'
+    return '"' + $Value + '"'
 }
 
 function Join-CmdCommandLine {
@@ -1750,7 +1797,7 @@ if ([string]::IsNullOrWhiteSpace($LogRoot)) {
 
 $outputRootPath = Resolve-FullPathSafely -Name 'output root path' -Path $OutputRoot
 $logRootPath = Resolve-FullPathSafely -Name 'log root path' -Path $LogRoot
-Assert-SafeCmdArgumentText -Name 'OutputRoot' -Value $outputRootPath
+Assert-SafeCmdCommandLineText -Name 'OutputRoot' -Value $outputRootPath
 Assert-SafeCmdArgumentText -Name 'LogRoot' -Value $logRootPath
 New-DirectorySafely -Path $outputRootPath -Description 'output root directory'
 New-DirectorySafely -Path $logRootPath -Description 'log root directory'
@@ -1774,6 +1821,13 @@ $runLogRootPath = New-RunLogDirectory -LogRootPath $logRootPath
 if ($repositoryNames.Count -gt 0) {
     $repositories = @(
         foreach ($name in $repositoryNames) {
+            # Reject path-like names ('..', separators, drive syntax, invalid
+            # characters) before the join so operators get a specific error
+            # early. Security containment is not decided here:
+            # Assert-RepositoryPathUnderWorkspace, applied to the resolved
+            # repository path before validation and again immediately before
+            # process start, is the enforcing workspace boundary.
+            Assert-SafeRepositoryName -Name $name
             $candidate = Join-Path $workspaceRootPath $name
             if (-not (Test-Path -LiteralPath $candidate -PathType Container)) {
                 throw "Repository directory not found: $candidate"
@@ -2033,6 +2087,23 @@ foreach ($repository in $repositories) {
         continue
     }
 
+    # A folder name that cmd.exe cannot receive unchanged fails this repository
+    # only. Check it before the package from an earlier run is removed.
+    try {
+        Assert-SafeCmdCommandLineText -Name 'Command wrapper path' -Value $cmdPath
+    }
+    catch {
+        $results.Add((New-ValidationResult `
+            -Repository $currentRepositoryName `
+            -Status 'Unsupported path' `
+            -ExitCode $null `
+            -Package '' `
+            -StdoutLog '' `
+            -StderrLog '' `
+            -Detail $_.Exception.Message))
+        continue
+    }
+
     # The default command wrapper creates the repository's global package, and
     # global packages use the same __global__ naming convention as
     # export-universal-package.ps1.
@@ -2067,7 +2138,6 @@ foreach ($repository in $repositories) {
     # returns control to this cmd.exe instance when it is run through /c. The
     # wrapper path and arguments are escaped first, then prefixed with the cmd.exe
     # built-in keyword.
-    Assert-SafeCmdArgumentText -Name 'Command wrapper path' -Value $cmdPath
     # Join-CmdCommandLine validates every argument immediately before quoting,
     # including the immutable output root path.
     $wrapperArguments = @($cmdPath, '--no-pause', '-OutputDirectory', $outputRootPath)

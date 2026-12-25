@@ -18,6 +18,13 @@ the channel-type assembly. Before a new module adopts the template, re-extract i
 from the current Contoso procedure and update every module pinned to it in the
 same change.
 
+**Known gap: version retirement ignores pinned work.** The reference retires
+superseded channel-type versions by deleting rows that only channels and channel
+configs no longer reference. That is safe there only because its work does not pin
+a version. A module whose queued, running or finished work depends on a
+channel-type version must not copy that step unchanged; see
+[Versions pinned by queued or running work](#versions-pinned-by-queued-or-running-work).
+
 All source `file:line` citations refer to that Contoso commit unless explicitly
 marked **OMP**. Paths are relative to the respective repository. The OMP inspection
 baseline is `8fd27ef2db2bd7f4695007b5ca1680f4e3f4d890`.
@@ -79,7 +86,12 @@ bodies when copying the table setup (`sql/1-setup-contoso.sql:879-939`).
    active rows. Keep `SET NOCOUNT ON`, `SET XACT_ABORT ON`, the shared timestamp and
    `HOLDLOCK`. The procedure has no explicit encompassing transaction; repeated runs
    preserve desired state but refresh timestamps. Source:
-   `sql/1-setup-contoso.sql:242-245`, `:297-330`.
+   `sql/1-setup-contoso.sql:242-245`, `:297-330`. The effective tuples come only from
+   `Channels` (`:261-295`), so this step also disables the requirement for a version
+   that queued or running work still pins once the channel's pin has moved. A module
+   whose work pins versions must keep that requirement enabled until the work is
+   done; see
+   [Versions pinned by queued or running work](#versions-pinned-by-queued-or-running-work).
 6. Preserve the literal SQL `LIKE` behavior in the template. Most module keys
    contain an underscore (a prefix such as `contoso_archive.channeltype:`), and the
    template does not escape it in `LIKE`; literal namespace isolation beyond those
@@ -129,6 +141,64 @@ mapping produce no rows in the SQL procedure (`sql/1-setup-contoso.sql:280-295`)
 Do not infer a new host-neutral provisioning protocol from this template; its
 implementation is **not verified** here (see the final section).
 
+### Versions pinned by queued or running work
+
+The pinned reference does not record a channel-type version on its work: the `Jobs`
+table references only the channel (`sql/1-setup-contoso.sql:995-1023`). Its version
+advance therefore retires superseded rows by deleting every non-default
+`ChannelTypeVersions` row that no channel and no channel config references
+(`Contoso.Runtime/Services/ContosoRepository.cs:3263-3285`), and the reference test
+asserts that the superseded row is gone
+(`Contoso.Tests/Integration/ChannelTypeVersionReconciliationIntegrationTests.cs:82-85`).
+
+**Requirement on consumers of this template.** A module whose queued or running
+work pins a channel-type version, or whose finished work still needs data stored on
+the version row (for example its presentation or declaration), must apply the rules
+below instead of copying the reference retire step. None of them exists in the
+pinned reference; they are requirements, not extracted code.
+
+1. A version that a queued or running job pinned stays enabled with its artifact
+   until the first advance after the job is done. The retire step must exclude such
+   versions in addition to the channel and channel-config checks
+   (`Contoso.Runtime/Services/ContosoRepository.cs:3266-3283`).
+2. Until that job is done, the hosts that run it keep an enabled requirement for the
+   pinned artifact. The procedure derives requirements only from `Channels` and
+   disables every prefixed requirement without an active channel tuple
+   (`sql/1-setup-contoso.sql:261-295`, `:297-313`), so moving the channel's pin
+   also disables the requirement the pending job needs. Add work-pinned versions as
+   a source of active tuples or keep them under a separate requirement key, and
+   document which one the module uses. Keeping the version row alone is not enough:
+   its FK to `omp.Artifacts` protects the artifact from retention (**OMP**
+   `OpenModulePlatform.HostAgent.Runtime/Services/ArtifactRetentionProtectedReferences.cs:31-62`),
+   but the HostAgent provisions only artifacts with an enabled requirement (**OMP**
+   `OpenModulePlatform.HostAgent.Runtime/Services/OmpHostArtifactRepository.cs:3844-3861`).
+3. A retired version whose stored data finished jobs still need is kept as a
+   history row without an artifact and not enabled: set `ArtifactId` to `NULL` (the
+   column is nullable, `sql/1-setup-contoso.sql:212`), `IsEnabled = 0` and
+   `IsDefault = 0`, instead of deleting it. The procedure only selects enabled
+   versions (`:276`), so such a row produces no requirement, and without the FK value
+   the artifact is no longer protected from retention. Delete only rows that
+   nothing, finished work included, still references.
+4. Deleting a version from the portal must apply the same rules. The reference
+   rejects deletion only for versions that a channel pins
+   (`Contoso.Runtime/Services/ContosoRepository.cs:3727-3733`); a module whose work
+   pins versions must also reject deletion while queued or running work pins the
+   version, and keep a history row (rule 3) when finished work still needs it.
+5. Run the requirement reconcile inside the recovery and advance transactions,
+   before `COMMIT`, so that a failure rolls back and the next interval retries.
+   The reference executes it after `COMMIT`
+   (`Contoso.Runtime/Services/ContosoRepository.cs:3033`, `:3043-3044`; `:3329`,
+   `:3331`). After a commit, a failed reconcile leaves the moved pins with stale
+   requirements, and the next recovery pass does not repeat it because the
+   procedure runs only when `@recovered > 0` (`:3043`). The procedure opens no
+   transaction of its own (`sql/1-setup-contoso.sql:239-331`), so it runs in the
+   caller's transaction.
+
+Add database scenarios for these rules next to the reference scenarios: a queued
+or running job keeps its pinned version and enabled requirement through an advance,
+the next advance after the job is done retires the version, and a version that
+finished jobs still need remains as a disabled history row without an artifact.
+
 ### Complete production call-site and mutation inventory
 
 For source parity, preserve each operation below and its actual mechanism. A direct
@@ -143,10 +213,10 @@ from a stored-procedure call. The repository wrapper executes the procedure at
 | Start or stop desired state | `Contoso.Web/Pages/Channels/Index.cshtml.cs:332`; `Contoso.Runtime/Services/ContosoRepository.cs:2784` | `SetChannelDesiredStateAsync` calls the wrapper after the mutation. |
 | Delete channel | `Contoso.Web/Pages/Channels/Index.cshtml.cs:461`; `Contoso.Runtime/Services/ContosoRepository.cs:3400`, `:3491` | `DeleteChannelAsync` directly deletes requirements for the exact channel key in the deletion transaction. Soft deletion disables/stops the channel (`:3416-3423`); hard deletion removes it (`:3487`). No procedure call occurs before the return (`:3528-3539`). |
 | Save channel-type version, change artifact, enable flag or default | `Contoso.Web/Pages/Channels/Index.cshtml.cs:671-682`; `Contoso.Runtime/Services/ContosoRepository.cs:3707` | `SaveChannelTypeVersionAsync` calls the wrapper. `IsDefault` is part of this save; existing default flags are cleared at `Contoso.Runtime/Services/ContosoRepository.cs:3666-3670`. |
-| Delete channel-type version, including default reassignment | `Contoso.Web/Pages/Channels/Index.cshtml.cs:718`; `Contoso.Runtime/Services/ContosoRepository.cs:3776` | `DeleteChannelTypeVersionAsync` calls the wrapper. Pinned/last-version deletion is rejected (`:3727-3736`); default replacement happens inside the transaction (`:3746-3768`). |
+| Delete channel-type version, including default reassignment | `Contoso.Web/Pages/Channels/Index.cshtml.cs:718`; `Contoso.Runtime/Services/ContosoRepository.cs:3776` | `DeleteChannelTypeVersionAsync` calls the wrapper. Pinned/last-version deletion is rejected (`:3727-3736`); default replacement happens inside the transaction (`:3746-3768`). The pin check covers channels only; see rule 4 under [Versions pinned by queued or running work](#versions-pinned-by-queued-or-running-work). |
 | Portal Reconcile button | `Contoso.Web/Pages/Channels/Index.cshtml.cs:512-523` | Admin-guarded direct wrapper call. The displayed count is prefix rows updated since five seconds before the call (`:522-536`), not a count returned by the procedure or proof of artifact deployment. |
-| Recover unloadable pins | `Contoso.Runtime/Services/ChannelTypeVersionReconciliationService.cs:164`; `Contoso.Runtime/Services/ContosoRepository.cs:3043-3044` | `RecoverUnloadableChannelTypePinsAsync` executes the procedure after commit only when `@recovered > 0`. |
-| Advance default to registered artifact | `Contoso.Runtime/Services/ChannelTypeVersionReconciliationService.cs:72`; `Contoso.Runtime/Services/ContosoRepository.cs:3331` | `AdvanceChannelTypeDefaultVersionAsync` executes the procedure after its transaction commits. |
+| Recover unloadable pins | `Contoso.Runtime/Services/ChannelTypeVersionReconciliationService.cs:164`; `Contoso.Runtime/Services/ContosoRepository.cs:3043-3044` | `RecoverUnloadableChannelTypePinsAsync` executes the procedure after commit (`:3033`) only when `@recovered > 0`. Adopting modules call it before commit instead; see rule 5 under [Versions pinned by queued or running work](#versions-pinned-by-queued-or-running-work). |
+| Advance default to registered artifact | `Contoso.Runtime/Services/ChannelTypeVersionReconciliationService.cs:72`; `Contoso.Runtime/Services/ContosoRepository.cs:3331` | `AdvanceChannelTypeDefaultVersionAsync` executes the procedure after its transaction commits (`:3329`). Its retire step deletes superseded rows (`:3263-3285`). Adopting modules call the procedure before commit and retire versions by the rules under [Versions pinned by queued or running work](#versions-pinned-by-queued-or-running-work). |
 | Worker start and interval | `Contoso.Runtime/Services/ContosoWorkerEngine.cs:201`, `:928`; injected by `Contoso.Worker/ContosoWorkerFactory.cs:30` | Starts the version-reconciliation loop beside the channel loop. First pass precedes the timer wait; disabled when the service is absent or interval is nonpositive (`Contoso.Runtime/Services/ContosoWorkerEngine.cs:914-939`). Requirements are reconciled through recovery/advance above, not unconditionally on every worker start. |
 | Web startup and interval | `Contoso.Web/Program.cs:32`; `Contoso.Web/Services/ChannelTypeVersionReconciliationHostedService.cs:39` | Registered hosted service invokes version reconciliation when enabled, then waits for its configured interval (`Contoso.Web/Services/ChannelTypeVersionReconciliationHostedService.cs:30-61`). |
 | Initialization SQL, before and after final channel version mapping | `sql/2-initialize-contoso.sql:421`, `:1575` | Two explicit procedure executions; preserve the final pass after pin/default mapping. |
@@ -212,7 +282,7 @@ evidence (`Contoso.Tests/ReconcileChannelTypeArtifactRequirementsTests.cs:327-37
 | `Reconcile_DisablesRequirements_ForDisabledChannel`: retained row becomes disabled. | `Contoso.Tests/ReconcileChannelTypeArtifactRequirementsTests.cs:341-350` |
 | `Reconcile_DisablesRequirements_ForStoppedDesiredState`: retained row becomes disabled. | `Contoso.Tests/ReconcileChannelTypeArtifactRequirementsTests.cs:354-363` |
 | `Reconcile_UpsertsNewRequirement_WhenPinnedVersionChanges`: requirement follows the new pinned artifact. | `Contoso.Tests/ReconcileChannelTypeArtifactRequirementsTests.cs:367-377` |
-| `Reconcile_AdvancesDefault_MovesFollowers_KeepsPins_RetiresRows_RepointsRequirements`: move followers and linked config, preserve the eligible explicit older pin, copy schema/loader identity, retire the old default, move baseline requirements, and return zero on a second pass. | `Contoso.Tests/Integration/ChannelTypeVersionReconciliationIntegrationTests.cs:37-107` |
+| `Reconcile_AdvancesDefault_MovesFollowers_KeepsPins_RetiresRows_RepointsRequirements`: move followers and linked config, preserve the eligible explicit older pin, copy schema/loader identity, retire the old default, move baseline requirements, and return zero on a second pass. The reference asserts that the retired row is deleted (`:82-85`); a module whose work pins versions asserts the retention rules under [Versions pinned by queued or running work](#versions-pinned-by-queued-or-running-work) instead. | `Contoso.Tests/Integration/ChannelTypeVersionReconciliationIntegrationTests.cs:37-107` |
 | `Reconcile_WaitsForTheMatchingWorkerArtifact`: channel-type arrival alone is insufficient when the app ships workers; matching worker arrival permits advance. | `Contoso.Tests/Integration/ChannelTypeVersionReconciliationIntegrationTests.cs:111-129` |
 | `Reconcile_RecoversAPinTheWorkerCannotLoad`: recover an incompatible pin even without a default advance; repeat safely. | `Contoso.Tests/Integration/ChannelTypeVersionReconciliationIntegrationTests.cs:148-173` |
 | `Reconcile_RecoversAPinTheWorkerCannotLoad_EvenWithNoAdvanceCandidates`: prove the candidate list is empty and recovery still occurs. | `Contoso.Tests/Integration/ChannelTypeVersionReconciliationIntegrationTests.cs:197-230` |
@@ -365,6 +435,12 @@ GO
   do not use the Portal's recent-update count as deployment proof. Sources:
   `Contoso.Tests/Integration/ChannelTypeVersionReconciliationIntegrationTests.cs:263-302`;
   `Contoso.Web/Pages/Channels/Index.cshtml.cs:522-544`.
+- [ ] If the module's work pins channel-type versions, prove the five rules under
+  [Versions pinned by queued or running work](#versions-pinned-by-queued-or-running-work)
+  with database scenarios: a pinned version keeps its enabled requirement and
+  artifact through an advance, the first advance after the work is done retires it,
+  rows finished work still needs remain as disabled history rows without an
+  artifact, and a failed reconcile rolls back the advance or recovery.
 
 ## Not verified
 
@@ -388,3 +464,6 @@ GO
   (`sql/1-setup-contoso.sql:280-295`), and the existing worker RPC call is at
   `Contoso.Runtime/Services/ContosoWorkerEngine.cs:104-117`; the separately
   pinned OMP consumer evidence is listed above.
+- The rules for versions pinned by queued or running work are requirements on
+  adopting modules. The pinned reference has no work-level version pin and no code
+  or test that implements them, so this extraction cannot show them executing.
