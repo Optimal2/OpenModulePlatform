@@ -137,14 +137,22 @@ SELECT CASE WHEN DATABASE_PRINCIPAL_ID(@UserName) IS NULL THEN 0 ELSE 1 END;";
         return findings;
     }
 
-    internal static async Task<RuntimeDatabaseAccessFinding> EnsureOneRuntimeAccountAsync(
+    internal static Task<RuntimeDatabaseAccessFinding> EnsureOneRuntimeAccountAsync(
         SqlConnection connection,
         string accountName,
-        int commandTimeoutSeconds)
-    {
-        var observation = await ProbeRuntimeAccountAsync(connection, accountName, commandTimeoutSeconds);
+        int commandTimeoutSeconds) =>
+        EnsureOneRuntimeAccountAsync(
+            sql => ProbeRuntimeAccountAsync(connection, accountName, commandTimeoutSeconds, sql),
+            sql => EnsureDatabaseReaderWriterAsync(connection, accountName, commandTimeoutSeconds, sql));
 
-        if (observation.LoginExists is null)
+    internal static async Task<RuntimeDatabaseAccessFinding> EnsureOneRuntimeAccountAsync(
+        Func<string, Task<RuntimeDatabaseAccessObservation>> probe,
+        Func<string, Task<bool>> ensureRoles)
+    {
+        var observation = await probe(ProbeRuntimeAccountBatchSql);
+        var accountName = observation.AccountName;
+
+        if (observation.LoginExists is null && observation.UserExists != true)
         {
             InstallOutput.Info($"  {accountName}: skipped; server principals are not readable, access is unmeasured.");
             return RuntimeDatabaseAccessReport.Classify(observation);
@@ -162,10 +170,14 @@ SELECT CASE WHEN DATABASE_PRINCIPAL_ID(@UserName) IS NULL THEN 0 ELSE 1 END;";
             return RuntimeDatabaseAccessReport.Classify(observation);
         }
 
-        var granted = await EnsureDatabaseReaderWriterAsync(
-            connection,
-            accountName,
-            commandTimeoutSeconds);
+        var granted = await ensureRoles(EnsureReaderWriterBatchSql);
+        if (observation.LoginExists is null)
+        {
+            var status = granted ? "db_datareader/db_datawriter ensured" : "database roles could not be ensured";
+            InstallOutput.Info($"  {accountName}: {status}; SQL login is unmeasured.");
+            return RuntimeDatabaseAccessReport.Classify(observation);
+        }
+
         if (granted)
         {
             InstallOutput.Info($"  {accountName}: db_datareader/db_datawriter.");
@@ -176,12 +188,13 @@ SELECT CASE WHEN DATABASE_PRINCIPAL_ID(@UserName) IS NULL THEN 0 ELSE 1 END;";
         return RuntimeDatabaseAccessReport.Classify(observation with { UserExists = false });
     }
 
-    internal static async Task<RuntimeDatabaseAccessObservation> ProbeRuntimeAccountAsync(
+    private static async Task<RuntimeDatabaseAccessObservation> ProbeRuntimeAccountAsync(
         SqlConnection connection,
         string accountName,
-        int commandTimeoutSeconds)
+        int commandTimeoutSeconds,
+        string sql)
     {
-        await using var command = new SqlCommand(ProbeRuntimeAccountBatchSql, connection)
+        await using var command = new SqlCommand(sql, connection)
         {
             CommandTimeout = commandTimeoutSeconds
         };
@@ -202,12 +215,13 @@ SELECT CASE WHEN DATABASE_PRINCIPAL_ID(@UserName) IS NULL THEN 0 ELSE 1 END;";
             HasExecute: null);
     }
 
-    internal static async Task<bool> EnsureDatabaseReaderWriterAsync(
+    private static async Task<bool> EnsureDatabaseReaderWriterAsync(
         SqlConnection connection,
         string accountName,
-        int commandTimeoutSeconds)
+        int commandTimeoutSeconds,
+        string sql)
     {
-        await using var command = new SqlCommand(EnsureReaderWriterBatchSql, connection)
+        await using var command = new SqlCommand(sql, connection)
         {
             CommandTimeout = commandTimeoutSeconds
         };

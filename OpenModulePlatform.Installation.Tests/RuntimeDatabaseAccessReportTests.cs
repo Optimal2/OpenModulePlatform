@@ -170,6 +170,39 @@ public sealed class RuntimeDatabaseAccessReportTests
         Assert.Contains("CREATE LOGIN", text, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task Unmeasured_login_ensures_roles_only_for_existing_user(bool? userExists)
+    {
+        var executed = new List<string>();
+        var observation = new RuntimeDatabaseAccessObservation(Account, null, userExists, false, null);
+        var finding = await InstallationEngine.EnsureOneRuntimeAccountAsync(
+            sql =>
+            {
+                executed.Add(sql);
+                return Task.FromResult(observation);
+            },
+            sql =>
+            {
+                executed.Add(sql);
+                return Task.FromResult(true);
+            });
+
+        Assert.Equal(RuntimeDatabaseAccessState.NotReadable, finding.State);
+        Assert.Contains("unmeasured", finding.Detail, StringComparison.OrdinalIgnoreCase);
+        Assert.All(executed, sql => Assert.DoesNotMatch(
+            @"(?i)\b(CREATE\s+LOGIN|GRANT|ALTER\s+SERVER\s+ROLE|sp_addsrvrolemember)\b", sql));
+        var expected = new List<string> { InstallationEngine.ProbeRuntimeAccountBatchSql };
+        if (userExists == true)
+        {
+            expected.Add(InstallationEngine.EnsureReaderWriterBatchSql);
+        }
+
+        Assert.Equal(expected, executed);
+    }
+
     [Fact]
     public void Executed_batches_contain_no_create_login_and_no_grant()
     {

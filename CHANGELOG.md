@@ -566,6 +566,9 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Fixed
 
+- Installer and Bootstrapper now ensure reader and writer roles for an existing database
+  user even when the SQL Server login check remains unmeasured.
+
 - **Review of the whole platform.** Corrections in sign-in, Portal pages,
   messages and notifications, HostAgent deployment and recovery, the installer,
   module SQL and the build scripts, with regression tests.
