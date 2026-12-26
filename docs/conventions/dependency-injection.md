@@ -399,7 +399,7 @@ registrations.
   (`GlobexApplicationServiceCollectionExtensions.cs:14-54` — note
   `OmpDatabaseOptions` binds via a `Configure` lambda reading
   `GetConnectionString("OmpDb")` `:47-50` instead of a section);
-  `MLLPerformanceOptions` validated in `Globex.Web/Program.cs:29-44`.
+  the external links options class validated in `Globex.Web/Program.cs:29-44`.
   **Divergence:** `BackendOptions` is `Configure<T>` only, unvalidated,
   and appears dead — no `IOptions<BackendOptions>` consumer exists
   (`Globex.Backend/Program.cs:21`,

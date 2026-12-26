@@ -295,7 +295,7 @@ described below apply unchanged to those real consumers.
 - **IOptions usage:** `AddOptions<T>()` for `SqlServerOptions`,
   `WorkOrderOptions`, `OmpDatabaseOptions` and `WorkerOptions`
   (`Globex.Application/DependencyInjection/GlobexApplicationServiceCollectionExtensions.cs`)
-  and for `ServiceLogOptions` and `MLLPerformanceOptions`
+  and for `ServiceLogOptions` and the options class for the external links page
   (`Globex.Web/Program.cs`);
   `WebAppOptions` via `AddOmpWebDefaults("Portal")`
   (`Globex.Web/Program.cs`). `IOptions<T>` only.
@@ -311,8 +311,8 @@ described below apply unchanged to those real consumers.
   refuses `IncludeConfigInPackage = $true` when the profile contains non-empty
   secret values.
 - **Options classes:** `OmpDatabaseOptions`, `SqlServerOptions`,
-  `WorkOrderOptions`, `WorkerOptions`, `MLLPerformanceOptions`,
-  `ServiceLogOptions` — consistent `XxxOptions` naming.
+  `WorkOrderOptions`, `WorkerOptions`, `ServiceLogOptions` and the options class
+  for the external links page — consistent `XxxOptions` naming.
 - **Overlay relationship:** full OMP module (`omp-components.json:5-38`,
   `globex.module-definition.json`), but runtime config is delivered by the
   installer writing `appsettings.Production.json`, not by HostAgent overlays.
@@ -579,8 +579,8 @@ the pattern new OMP modules (examples, shared helpers) already teach.
 ### Globex (Low)
 
 - Done: the stale backend HTTP client config and the dead DI overload are
-  removed; the MLL page reads its links and patients from
-  `MLLPerformanceOptions` instead of C# constants; options are validated with
+  removed; the external links page reads its values from an options class
+  instead of C# constants; options are validated with
   `ValidateOnStart`; the packaging script refuses
   `IncludeConfigInPackage = $true` when the config contains secret values.
 - Remaining: runtime config is still installer-written
