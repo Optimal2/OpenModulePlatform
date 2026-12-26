@@ -17,6 +17,19 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Added
 
+- **Post-deployment SQL-access check for web app runtime accounts.**
+  After HostAgent deploys (or re-applies) a web app, it resolves the Windows
+  account the IIS application pool runs as and checks it read-only against the
+  OMP database: SQL Server login present, database user present,
+  `db_datareader`/`db_datawriter` memberships present. A missing login, user,
+  or role membership is appended to the deployment row's `LastWarning` as a
+  structured `SqlAccess.*` line, which the Portal HostDeployments page renders
+  with the administrator SQL to run by hand; the deployment itself still
+  succeeds. An unverifiable check (no principal visibility, built-in identity,
+  unreadable pool) is `Unmeasured`, never silently healthy. Each distinct
+  account is probed once per deployment cycle. HostAgent never creates logins
+  and never grants server-level permissions. No schema change: the existing
+  `LastWarning` column carries the finding.
 - **Drift SQL-access check for web app runtime accounts.**
   `scripts/diagnostics/Get-OmpDeploymentDrift.ps1` now resolves the Windows
   account each enabled web app runs as (HostAgent-reported identity, else the

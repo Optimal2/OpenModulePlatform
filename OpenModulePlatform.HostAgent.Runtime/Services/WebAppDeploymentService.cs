@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using OpenModulePlatform.Artifacts;
@@ -26,6 +27,8 @@ public sealed class WebAppDeploymentService
     private readonly HostAgentCredentialStoreService _credentialStore;
     private readonly ILogger<WebAppDeploymentService> _logger;
     private readonly Func<HostAgentSettings, WebAppDeploymentDescriptor, string?, CancellationToken, Task> _deploymentHealthCheck;
+    private readonly ISqlConnectionFactory? _sqlConnections;
+    private readonly Func<string, CancellationToken, Task<WebAppSqlAccessObservation>>? _sqlAccessProbe;
 
     private static readonly TimeSpan CancelledAppOfflineCleanupDeadline = TimeSpan.FromSeconds(10);
 
@@ -43,13 +46,17 @@ public sealed class WebAppDeploymentService
         IOmpHostArtifactRepository repository,
         HostAgentCredentialStoreService credentialStore,
         ILogger<WebAppDeploymentService> logger,
-        Func<HostAgentSettings, WebAppDeploymentDescriptor, string?, CancellationToken, Task>? deploymentHealthCheck = null)
+        Func<HostAgentSettings, WebAppDeploymentDescriptor, string?, CancellationToken, Task>? deploymentHealthCheck = null,
+        ISqlConnectionFactory? sqlConnections = null,
+        Func<string, CancellationToken, Task<WebAppSqlAccessObservation>>? sqlAccessProbe = null)
     {
         _settings = settings;
         _repository = repository;
         _credentialStore = credentialStore;
         _logger = logger;
         _deploymentHealthCheck = deploymentHealthCheck ?? VerifyDeploymentHealthAsync;
+        _sqlConnections = sqlConnections;
+        _sqlAccessProbe = sqlAccessProbe;
     }
 
     public async Task DeployDesiredWebAppsAsync(string hostKey, CancellationToken cancellationToken)
@@ -101,10 +108,15 @@ public sealed class WebAppDeploymentService
             : null;
         deploymentCycle ??= ownedCycle!;
 
+        // SQL access is checked once per distinct runtime account per cycle: apps
+        // sharing a pool share the probe result, and each app still records its
+        // own warning line.
+        var sqlAccessWarnings = new Dictionary<string, WebAppSqlAccessWarning?>(StringComparer.OrdinalIgnoreCase);
+
         foreach (var deployment in deployments)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await DeployAsync(settings, deployment, deploySetWarningsByModuleInstanceKey, blockedModuleInstanceKeys, isMultiHost, deploymentCycle, cancellationToken);
+            await DeployAsync(settings, deployment, deploySetWarningsByModuleInstanceKey, blockedModuleInstanceKeys, isMultiHost, deploymentCycle, cancellationToken, sqlAccessWarnings);
         }
     }
 
@@ -115,7 +127,8 @@ public sealed class WebAppDeploymentService
         IReadOnlySet<string>? blockedModuleInstanceKeys,
         bool isMultiHost,
         AppDeploymentLeaseCycle deploymentCycle,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Dictionary<string, WebAppSqlAccessWarning?>? sqlAccessWarnings = null)
     {
         string? targetPath = null;
         string? runtimeName = null;
@@ -387,6 +400,10 @@ public sealed class WebAppDeploymentService
                     overlayRemovalWarning = AppliedOverlayFileReconciler.TryWriteInventory(overlayStateRoot, targetPath, deployment, desiredInventoryFiles);
                 }
 
+                diagnosticWarning = CombineWarnings(
+                    diagnosticWarning,
+                    await GetSqlAccessWarningLineAsync(settings, deployment, appPoolName, sqlAccessWarnings, cancellationToken));
+
                 await _repository.PublishAppDeploymentResultAsync(
                     deployment,
                     WithExtractedOmpAuth(
@@ -610,6 +627,10 @@ public sealed class WebAppDeploymentService
 
             deploymentHealthy = true;
 
+            diagnosticWarning = CombineWarnings(
+                diagnosticWarning,
+                await GetSqlAccessWarningLineAsync(settings, deployment, appPoolName, sqlAccessWarnings, cancellationToken));
+
             await _repository.PublishAppDeploymentResultAsync(
                 deployment,
                 WithExtractedOmpAuth(
@@ -796,6 +817,109 @@ public sealed class WebAppDeploymentService
         }
 
         return first + Environment.NewLine + second;
+    }
+
+    /// <summary>
+    /// Post-deployment SQL-access check for one web app. Resolves the Windows
+    /// account the application pool runs as, probes it once per distinct
+    /// account per cycle (read-only), and returns the stored structured
+    /// warning line, or null when access is in place or no SQL connection is
+    /// configured. Detection only: a failure here never fails the deployment.
+    /// </summary>
+    private async Task<string?> GetSqlAccessWarningLineAsync(
+        HostAgentSettings settings,
+        WebAppDeploymentDescriptor deployment,
+        string? appPoolName,
+        Dictionary<string, WebAppSqlAccessWarning?>? cache,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var poolName = string.IsNullOrWhiteSpace(appPoolName)
+                ? ResolveIisAppPoolName(settings, deployment)
+                : appPoolName.Trim();
+            var identity = await ResolveIisAppPoolIdentityAsync(settings, deployment, poolName, cancellationToken);
+            var account = WebAppSqlAccessCheck.ResolveSqlAccountName(poolName, identity.UserName);
+            if (string.IsNullOrWhiteSpace(account))
+            {
+                // Built-in service identities authenticate as the machine account when
+                // remote, and an unknown pool leaves nothing to check: no verifiable
+                // login, so record unmeasured, never ok.
+                var label = string.IsNullOrWhiteSpace(identity.UserName) ? poolName : identity.UserName.Trim();
+                return WebAppSqlAccessCheck.ToWarning(new WebAppSqlAccessFinding(
+                    string.IsNullOrWhiteSpace(label) ? deployment.AppInstanceKey : label,
+                    WebAppSqlAccessState.NotReadable,
+                    $"Database access for '{label}' could not be verified: the runtime account is a built-in "
+                        + "service identity or an unknown pool, so there is no checkable SQL Server login. "
+                        + "Treated as unmeasured, not as ok."))?.ToStoredString();
+            }
+
+            if (cache is not null && cache.TryGetValue(account, out var cached))
+            {
+                return cached?.ToStoredString();
+            }
+
+            if (_sqlAccessProbe is null && _sqlConnections is null)
+            {
+                return null;
+            }
+
+            var observation = _sqlAccessProbe is not null
+                ? await _sqlAccessProbe(account, cancellationToken)
+                : await ProbeSqlAccessAsync(account, cancellationToken);
+            var warning = WebAppSqlAccessCheck.ToWarning(WebAppSqlAccessCheck.Classify(observation));
+            if (cache is not null)
+            {
+                cache[account] = warning;
+            }
+
+            if (warning is not null)
+            {
+                _logger.LogWarning(
+                    "Web app SQL database access warning. AppInstanceId={AppInstanceId}, ArtifactId={ArtifactId}, Warning={Warning}",
+                    deployment.AppInstanceId,
+                    deployment.ArtifactId,
+                    warning.Message);
+            }
+
+            return warning?.ToStoredString();
+        }
+        catch (Exception ex)
+        {
+            // The check is advisory: a probe failure must not fail a deployment
+            // that just succeeded. Record unmeasured so the gap stays visible
+            // until the next cycle re-checks it.
+            _logger.LogWarning(
+                ex,
+                "Web app SQL database access could not be verified. AppInstanceId={AppInstanceId}, ArtifactId={ArtifactId}",
+                deployment.AppInstanceId,
+                deployment.ArtifactId);
+            return WebAppSqlAccessCheck.ToWarning(new WebAppSqlAccessFinding(
+                deployment.AppInstanceKey,
+                WebAppSqlAccessState.NotReadable,
+                "Database access for the web app runtime account could not be verified: the SQL probe failed. "
+                    + "Treated as unmeasured, not as ok."))?.ToStoredString();
+        }
+    }
+
+    private async Task<WebAppSqlAccessObservation> ProbeSqlAccessAsync(string account, CancellationToken cancellationToken)
+    {
+        await using var connection = _sqlConnections!.Create();
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new SqlCommand(WebAppSqlAccessCheck.ProbeSql, connection);
+        command.Parameters.AddWithValue("@runtime_user_name", account);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        var canSeeServerPrincipals = reader.GetInt32(0) == 1;
+        var canSeeDatabasePrincipals = reader.GetInt32(2) == 1;
+        return new WebAppSqlAccessObservation(
+            account,
+            canSeeServerPrincipals,
+            canSeeServerPrincipals ? !reader.IsDBNull(1) : null,
+            canSeeDatabasePrincipals,
+            canSeeDatabasePrincipals ? !reader.IsDBNull(3) : null,
+            reader.GetInt32(4) == 1,
+            reader.GetInt32(5) == 1);
     }
 
     /// <summary>

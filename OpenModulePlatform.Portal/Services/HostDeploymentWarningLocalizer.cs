@@ -6,12 +6,12 @@ namespace OpenModulePlatform.Portal.Services;
 /// <summary>
 /// Maps structured HostAgent diagnostic warning lines stored in
 /// omp.HostAppDeploymentStates.LastWarning to localized display text.
-/// The HostAgent is a background service without user culture, so it stores each OmpAuth
-/// warning as a single JSON line: {"code":"&lt;code&gt;","params":["..."]}.
+/// The HostAgent is a background service without user culture, so it stores each
+/// structured warning as a single JSON line: {"code":"&lt;code&gt;","params":["..."]}.
 /// Lines that are not structured JSON, or carry an unknown code, are rendered as-is so
 /// free-text warnings (for example required-config-section warnings) keep working.
 /// The code values are a contract with OpenModulePlatform.HostAgent.Runtime
-/// (see OmpAuthConfigurationWarning); keep them in sync.
+/// (see OmpAuthConfigurationWarning and WebAppSqlAccessWarning); keep them in sync.
 /// </summary>
 public static class HostDeploymentWarningLocalizer
 {
@@ -90,6 +90,30 @@ public static class HostDeploymentWarningLocalizer
                 => localizer[
                     "OmpAuth:DataProtectionKeyPath '{0}' is not a UNC path. " +
                     "A local key path will break auth-cookie sharing in load-balanced scenarios.",
+                    parameters[0]].Value,
+
+            "SqlAccess.LoginMissing" when parameters.Count == 2
+                => localizer[
+                    "The IIS application pool account '{0}' has no SQL Server login, so the web app cannot authenticate with the OMP database. " +
+                    "Ask a database administrator to run: {1}",
+                    parameters[0], parameters[1]].Value,
+
+            "SqlAccess.UserMissing" when parameters.Count == 2
+                => localizer[
+                    "The IIS application pool account '{0}' has a SQL Server login but no user in the OMP database, so the web app cannot read its state. " +
+                    "Ask a database administrator to run: {1}",
+                    parameters[0], parameters[1]].Value,
+
+            "SqlAccess.RoleMissing" when parameters.Count == 2
+                => localizer[
+                    "The IIS application pool account '{0}' is missing database role membership (db_datareader/db_datawriter), so the web app cannot read and write its state. " +
+                    "Ask a database administrator to run: {1}",
+                    parameters[0], parameters[1]].Value,
+
+            "SqlAccess.Unmeasured" when parameters.Count == 1
+                => localizer[
+                    "Database access for the IIS application pool account '{0}' could not be verified: the HostAgent connection cannot read SQL Server principals. " +
+                    "Treated as unmeasured, not as ok.",
                     parameters[0]].Value,
 
             _ => line

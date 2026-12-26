@@ -91,6 +91,57 @@ public sealed class HostDeploymentWarningLocalizerTests
     }
 
     [Fact]
+    public void Localize_MapsSqlAccessLoginMissingCodeWithAccountAndSql()
+    {
+        var localizer = new StubStringLocalizer();
+        const string stored = @"{""code"":""SqlAccess.LoginMissing"",""params"":[""IIS AppPool\\ExampleApp"",""CREATE LOGIN [IIS AppPool\\ExampleApp] FROM WINDOWS;""]}";
+
+        var result = HostDeploymentWarningLocalizer.Localize(stored, localizer);
+
+        Assert.Contains(@"IIS AppPool\ExampleApp", result, StringComparison.Ordinal);
+        Assert.Contains("has no SQL Server login", result, StringComparison.Ordinal);
+        Assert.Contains(@"CREATE LOGIN [IIS AppPool\ExampleApp] FROM WINDOWS;", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Localize_MapsSqlAccessUserMissingAndRoleMissingCodes()
+    {
+        var localizer = new StubStringLocalizer();
+        const string stored = @"{""code"":""SqlAccess.UserMissing"",""params"":[""CONTOSO\\svc-webapp"",""CREATE USER [x];""]}"
+            + "\n"
+            + @"{""code"":""SqlAccess.RoleMissing"",""params"":[""CONTOSO\\svc-webapp"",""ALTER ROLE [db_datareader] ADD MEMBER [x];""]}";
+
+        var result = HostDeploymentWarningLocalizer.Localize(stored, localizer);
+
+        Assert.Contains("has a SQL Server login but no user", result, StringComparison.Ordinal);
+        Assert.Contains("CREATE USER [x];", result, StringComparison.Ordinal);
+        Assert.Contains("missing database role membership", result, StringComparison.Ordinal);
+        Assert.Contains("ALTER ROLE [db_datareader] ADD MEMBER [x];", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Localize_MapsSqlAccessUnmeasuredCode()
+    {
+        var localizer = new StubStringLocalizer();
+        const string stored = @"{""code"":""SqlAccess.Unmeasured"",""params"":[""IIS AppPool\\ExampleApp""]}";
+
+        var result = HostDeploymentWarningLocalizer.Localize(stored, localizer);
+
+        Assert.Contains("could not be verified", result, StringComparison.Ordinal);
+        Assert.Contains("unmeasured, not as ok", result, StringComparison.Ordinal);
+        Assert.DoesNotContain("CREATE LOGIN", result, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Localize_KeepsSqlAccessCodeWithWrongParamCountAsRawFallback()
+    {
+        var localizer = new StubStringLocalizer();
+        const string stored = @"{""code"":""SqlAccess.LoginMissing"",""params"":[""only-account""]}";
+
+        Assert.Equal(stored, HostDeploymentWarningLocalizer.Localize(stored, localizer));
+    }
+
+    [Fact]
     public void Localize_HandlesMixedStructuredAndPlainLines()
     {
         var localizer = new StubStringLocalizer();

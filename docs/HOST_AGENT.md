@@ -446,6 +446,22 @@ rights can replace a path in that TOCTOU window. `icacls /L` limits traversal of
 a replaced leaf link; it does not prevent replacement of an ancestor directory.
 Deployment-directory ACLs must therefore restrict who can change those paths.
 
+After a web app is deployed (or re-applied), HostAgent checks read-only that
+the Windows account its application pool runs as holds a SQL Server login and
+a user in the OMP database with `db_datareader`/`db_datawriter` membership.
+The account is the configured pool identity (`HostAgent:IisAppPoolUserName` or
+a per-app override), or `IIS AppPool\<pool>` when the pool runs as
+ApplicationPoolIdentity. The probe uses the same visibility gate as the drift
+script: when the HostAgent SQL account cannot read server principals, the
+result is Unmeasured, never ok and never missing. A missing login, missing
+user, or missing role membership is appended to
+`omp.HostAppDeploymentStates.LastWarning` as a structured `SqlAccess.*` line
+(the Portal renders it with the administrator SQL to run); the deployment
+itself still succeeds. HostAgent never creates logins and never grants
+server-level permissions. Each distinct account is probed once per deployment
+cycle. No database schema change is involved: the check reuses the existing
+`LastWarning` column.
+
 ## Overlay-owned whole files (web apps)
 
 When a config overlay supplies a whole configuration file at a path the
