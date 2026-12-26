@@ -566,6 +566,8 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Fixed
 
+- The Portal now explains why the HostAgent could not verify SQL access for a web app, while preserving older deployment warnings.
+
 - Installer and Bootstrapper now ensure reader and writer roles for an existing database
   user even when the SQL Server login check remains unmeasured.
 - **Leaving the Portal while the music player loads no longer stops the page change.**

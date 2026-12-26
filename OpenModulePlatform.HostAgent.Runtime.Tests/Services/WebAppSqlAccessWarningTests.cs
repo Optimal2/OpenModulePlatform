@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using OpenModulePlatform.HostAgent.Runtime.Models;
 using OpenModulePlatform.HostAgent.Runtime.Services;
@@ -164,6 +165,26 @@ public sealed class WebAppSqlAccessWarningTests : IDisposable
         {
             Assert.Contains(@"""code"":""SqlAccess.LoginMissing""", published.Result.DiagnosticWarningMessage, StringComparison.Ordinal);
         }
+    }
+
+    [Theory]
+    [InlineData("NetworkService", "IdentityNotResolved")]
+    [InlineData(@"CONTOSO\svc-webapp", "ProbeFailed")]
+    public async Task DeployDesiredWebAppsAsync_StoresUnmeasuredCause(string identity, string cause)
+    {
+        var (service, repository, settings) = CreateServiceWithProbe((_, _) =>
+            throw new InvalidOperationException("Probe unavailable"));
+        settings.IisAppPoolUserName = identity;
+        var descriptor = CreateWebAppDeploymentDescriptor();
+        repository.DesiredWebAppDeployments.Add(descriptor);
+
+        await service.DeployDesiredWebAppsAsync(descriptor.HostKey, CancellationToken.None);
+
+        var result = repository.PublishedWebAppResults.Last().Result;
+        Assert.Equal(HostDeploymentStatuses.Succeeded, result.State);
+        using var stored = System.Text.Json.JsonDocument.Parse(result.DiagnosticWarningMessage!);
+        Assert.Equal("SqlAccess.Unmeasured", stored.RootElement.GetProperty("code").GetString());
+        Assert.Equal([identity, cause], stored.RootElement.GetProperty("params").Deserialize<string[]>());
     }
 
     [Fact]

@@ -110,11 +110,22 @@ public static class HostDeploymentWarningLocalizer
                     "Ask a database administrator to run: {1}",
                     parameters[0], parameters[1]].Value,
 
-            "SqlAccess.Unmeasured" when parameters.Count == 1
-                => localizer[
-                    "Database access for the IIS application pool account '{0}' could not be verified: the HostAgent connection cannot read SQL Server principals. " +
-                    "Treated as unmeasured, not as ok.",
-                    parameters[0]].Value,
+            "SqlAccess.Unmeasured" when parameters.Count is 1 or 2
+                => parameters.ElementAtOrDefault(1) switch
+                {
+                    "ServerPrincipalsNotReadable" => localizer[
+                        "Database access for '{0}' is unmeasured. The HostAgent cannot read SQL Server logins.", parameters[0]].Value,
+                    "DatabasePrincipalsNotReadable" => localizer[
+                        "Database access for '{0}' is unmeasured. The HostAgent cannot read database users.", parameters[0]].Value,
+                    "IdentityNotResolved" => localizer[
+                        "Database access for '{0}' is unmeasured. The HostAgent could not determine the SQL login for the application pool.", parameters[0]].Value,
+                    "ProbeFailed" => localizer[
+                        "Database access for '{0}' is unmeasured. The SQL access check failed.", parameters[0]].Value,
+                    _ => localizer[
+                        "Database access for the IIS application pool account '{0}' could not be verified: the HostAgent connection cannot read SQL Server principals. " +
+                        "Treated as unmeasured, not as ok.",
+                        parameters[0]].Value
+                },
 
             _ => line
         };

@@ -40,7 +40,17 @@ public sealed record WebAppSqlAccessObservation(
 public sealed record WebAppSqlAccessFinding(
     string AccountName,
     WebAppSqlAccessState State,
-    string Detail);
+    string Detail,
+    WebAppSqlAccessCause? Cause = null);
+
+// Names are persisted as params[1] for SqlAccess.Unmeasured.
+public enum WebAppSqlAccessCause
+{
+    ServerPrincipalsNotReadable,
+    DatabasePrincipalsNotReadable,
+    IdentityNotResolved,
+    ProbeFailed
+}
 
 /// <summary>
 /// Pure classification and remediation-text generation for the post-deployment
@@ -118,7 +128,8 @@ SELECT
                 WebAppSqlAccessState.NotReadable,
                 $"Database access for '{observation.AccountName}' could not be verified: the HostAgent connection "
                     + "cannot read SQL Server principals (VIEW ANY DEFINITION, or membership in sysadmin/securityadmin, "
-                    + "is required to tell 'missing' from 'not visible'). Treated as unmeasured, not as ok.");
+                    + "is required to tell 'missing' from 'not visible'). Treated as unmeasured, not as ok.",
+                WebAppSqlAccessCause.ServerPrincipalsNotReadable);
         }
 
         if (observation.LoginExists == false)
@@ -136,7 +147,8 @@ SELECT
                 WebAppSqlAccessState.NotReadable,
                 $"The SQL Server login for '{observation.AccountName}' exists, but the database user check "
                     + "could not be read (VIEW DEFINITION on the database, or db_owner, is required to tell "
-                    + "'missing' from 'not visible'). Treated as unmeasured, not as ok.");
+                    + "'missing' from 'not visible'). Treated as unmeasured, not as ok.",
+                WebAppSqlAccessCause.DatabasePrincipalsNotReadable);
         }
 
         if (observation.UserExists == false)
@@ -234,7 +246,7 @@ SELECT
                 finding.Detail),
             WebAppSqlAccessState.NotReadable => new WebAppSqlAccessWarning(
                 WebAppSqlAccessWarning.UnmeasuredCode,
-                [finding.AccountName],
+                finding.Cause is { } cause ? [finding.AccountName, cause.ToString()] : [finding.AccountName],
                 finding.Detail),
             _ => null,
         };

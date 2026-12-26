@@ -69,13 +69,13 @@ public sealed class WebAppSqlAccessCheckTests
     }
 
     [Theory]
-    [InlineData(false, null, true, null)]
-    [InlineData(true, null, true, null)]
-    [InlineData(true, true, false, null)]
-    [InlineData(true, true, true, null)]
+    [InlineData(false, null, true, null, "ServerPrincipalsNotReadable")]
+    [InlineData(true, null, true, null, "ServerPrincipalsNotReadable")]
+    [InlineData(true, true, false, null, "DatabasePrincipalsNotReadable")]
+    [InlineData(true, true, true, null, "DatabasePrincipalsNotReadable")]
     public void Classify_Unreadable_ReturnsNotReadable(
         bool canSeeServerPrincipals, bool? loginExists,
-        bool canSeeDatabasePrincipals, bool? userExists)
+        bool canSeeDatabasePrincipals, bool? userExists, string cause)
     {
         var finding = WebAppSqlAccessCheck.Classify(Observation(
             canSeeServerPrincipals, loginExists,
@@ -86,7 +86,7 @@ public sealed class WebAppSqlAccessCheckTests
         var warning = WebAppSqlAccessCheck.ToWarning(finding);
         Assert.NotNull(warning);
         Assert.Equal(WebAppSqlAccessWarning.UnmeasuredCode, warning.Code);
-        Assert.Equal([Account], warning.Parameters);
+        Assert.Equal([Account, cause], warning.Parameters);
         Assert.Equal(string.Empty, WebAppSqlAccessCheck.BuildRemediationSql(Account, finding.State));
     }
 

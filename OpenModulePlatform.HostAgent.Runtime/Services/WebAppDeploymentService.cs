@@ -833,13 +833,14 @@ public sealed class WebAppDeploymentService
         Dictionary<string, WebAppSqlAccessWarning?>? cache,
         CancellationToken cancellationToken)
     {
+        string? account = null;
         try
         {
             var poolName = string.IsNullOrWhiteSpace(appPoolName)
                 ? ResolveIisAppPoolName(settings, deployment)
                 : appPoolName.Trim();
             var identity = await ResolveIisAppPoolIdentityAsync(settings, deployment, poolName, cancellationToken);
-            var account = WebAppSqlAccessCheck.ResolveSqlAccountName(poolName, identity.UserName);
+            account = WebAppSqlAccessCheck.ResolveSqlAccountName(poolName, identity.UserName);
             if (string.IsNullOrWhiteSpace(account))
             {
                 // Built-in service identities authenticate as the machine account when
@@ -851,7 +852,8 @@ public sealed class WebAppDeploymentService
                     WebAppSqlAccessState.NotReadable,
                     $"Database access for '{label}' could not be verified: the runtime account is a built-in "
                         + "service identity or an unknown pool, so there is no checkable SQL Server login. "
-                        + "Treated as unmeasured, not as ok."))?.ToStoredString();
+                        + "Treated as unmeasured, not as ok.",
+                    WebAppSqlAccessCause.IdentityNotResolved))?.ToStoredString();
             }
 
             if (cache is not null && cache.TryGetValue(account, out var cached))
@@ -895,10 +897,11 @@ public sealed class WebAppDeploymentService
                 deployment.AppInstanceId,
                 deployment.ArtifactId);
             return WebAppSqlAccessCheck.ToWarning(new WebAppSqlAccessFinding(
-                deployment.AppInstanceKey,
+                account ?? deployment.AppInstanceKey,
                 WebAppSqlAccessState.NotReadable,
                 "Database access for the web app runtime account could not be verified: the SQL probe failed. "
-                    + "Treated as unmeasured, not as ok."))?.ToStoredString();
+                    + "Treated as unmeasured, not as ok.",
+                WebAppSqlAccessCause.ProbeFailed))?.ToStoredString();
         }
     }
 

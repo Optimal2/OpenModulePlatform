@@ -3571,4 +3571,8 @@
   <data name="Reset profile image" xml:space="preserve"><value>Återställ profilbilden</value></data>
   <data name="You have unsaved changes." xml:space="preserve"><value>Du har osparade ändringar.</value></data>
   <data name="When this is turned off, notification and message toasts are not shown." xml:space="preserve"><value>När detta är avstängt visas varken aviseringar eller meddelanden som popuprutor.</value></data>
+  <data name="Database access for '{0}' is unmeasured. The HostAgent cannot read SQL Server logins." xml:space="preserve"><value>Databasåtkomsten för '{0}' har inte kunnat mätas. HostAgent kan inte läsa inloggningar på SQL Server.</value></data>
+  <data name="Database access for '{0}' is unmeasured. The HostAgent cannot read database users." xml:space="preserve"><value>Databasåtkomsten för '{0}' har inte kunnat mätas. HostAgent kan inte läsa databasanvändare.</value></data>
+  <data name="Database access for '{0}' is unmeasured. The HostAgent could not determine the SQL login for the application pool." xml:space="preserve"><value>Databasåtkomsten för '{0}' har inte kunnat mätas. HostAgent kunde inte fastställa vilken SQL-inloggning programpoolen använder.</value></data>
+  <data name="Database access for '{0}' is unmeasured. The SQL access check failed." xml:space="preserve"><value>Databasåtkomsten för '{0}' har inte kunnat mätas. Kontrollen av SQL-åtkomst misslyckades.</value></data>
 </root>

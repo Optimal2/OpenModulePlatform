@@ -132,6 +132,62 @@ public sealed class HostDeploymentWarningLocalizerTests
         Assert.DoesNotContain("CREATE LOGIN", result, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("en-US")]
+    [InlineData("sv")]
+    [InlineData("sv-SE")]
+    public void Localize_UnmeasuredExplainsEachCauseAndPreservesLegacyText(string culture)
+    {
+        var previous = CultureInfo.CurrentUICulture;
+        try
+        {
+            CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo(culture);
+            var localizer = Pages.PageHandlerHarness.PortalLocalizer();
+            const string account = @"CONTOSO\svc-webapp";
+            string? Render(string? cause)
+            {
+                string[] parameters = cause is null ? [account] : [account, cause];
+                var stored = System.Text.Json.JsonSerializer.Serialize(new { code = "SqlAccess.Unmeasured", @params = parameters });
+                return HostDeploymentWarningLocalizer.Localize(stored, localizer);
+            }
+
+            string Expected(string template)
+            {
+                var text = localizer[template, account];
+                if (culture.StartsWith("sv", StringComparison.Ordinal))
+                {
+                    Assert.False(text.ResourceNotFound);
+                    Assert.NotEqual(string.Format(CultureInfo.InvariantCulture, template, account), text.Value);
+                }
+
+                return text.Value;
+            }
+
+            var expected = Expected("Database access for the IIS application pool account '{0}' could not be verified: the HostAgent connection cannot read SQL Server principals. Treated as unmeasured, not as ok.");
+            Assert.Equal(expected, Render(null));
+            Assert.Equal(expected, Render("FutureCause"));
+            var messages = new HashSet<string>();
+            foreach (var (cause, template) in new[]
+            {
+                ("ServerPrincipalsNotReadable", "Database access for '{0}' is unmeasured. The HostAgent cannot read SQL Server logins."),
+                ("DatabasePrincipalsNotReadable", "Database access for '{0}' is unmeasured. The HostAgent cannot read database users."),
+                ("IdentityNotResolved", "Database access for '{0}' is unmeasured. The HostAgent could not determine the SQL login for the application pool."),
+                ("ProbeFailed", "Database access for '{0}' is unmeasured. The SQL access check failed."),
+            })
+            {
+                var message = Render(cause);
+                Assert.NotNull(message);
+                Assert.Contains(account, message, StringComparison.Ordinal);
+                Assert.Equal(Expected(template), message);
+                Assert.True(messages.Add(message));
+            }
+        }
+        finally
+        {
+            CultureInfo.CurrentUICulture = previous;
+        }
+    }
+
     [Fact]
     public void Localize_KeepsSqlAccessCodeWithWrongParamCountAsRawFallback()
     {
