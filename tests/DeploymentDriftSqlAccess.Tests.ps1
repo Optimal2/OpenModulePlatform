@@ -19,6 +19,72 @@ drift script (the red/green proof runs them against the pre-change script);
 it defaults to the repository copy.
 #>
 
+Describe 'Deployment drift local SQL Server' {
+    BeforeAll {
+        $path = Join-Path $PSScriptRoot '../scripts/diagnostics/Get-OmpDeploymentDrift.ps1'
+        if ($env:OMP_DRIFT_SCRIPT_PATH) { $path = $env:OMP_DRIFT_SCRIPT_PATH }
+        . $path
+    }
+
+    It 'Checks dbo, a missing user and a renamed user by SID on localhost' {
+        $db = 'DriftTest_' + [guid]::NewGuid().ToString('N')
+        $connection = [System.Data.SqlClient.SqlConnection]::new(
+            'Server=localhost;Database=master;Integrated Security=true;Connect Timeout=4;Pooling=false;TrustServerCertificate=true')
+        $created = $false
+        try {
+            try { $connection.Open() }
+            catch {
+                Set-ItResult -Skipped -Because 'Local SQL Server unavailable'
+                return
+            }
+            if ((Invoke-SqlScalar $connection "SELECT HAS_PERMS_BY_NAME(NULL,NULL,'CREATE ANY DATABASE')") -ne 1) {
+                Set-ItResult -Skipped -Because 'Cannot create a local test database'
+                return
+            }
+            $null = Invoke-SqlScalar $connection "CREATE DATABASE [$db]"
+            $created = $true
+            $connection.ChangeDatabase($db)
+            $creator = Invoke-SqlScalar $connection 'SELECT SUSER_SNAME()'
+            $dbo = Get-SqlAccountAccess $connection $creator $false
+            $dbo.Access | Should -Be 'Ok'
+            $dbo.UserPresent | Should -Be $true
+            $dbo.RemediationSql.Count | Should -Be 0
+
+            $login = Invoke-SqlScalar $connection @'
+SELECT TOP (1) name FROM sys.server_principals p
+WHERE type IN ('S','U') AND name NOT LIKE '##%' AND is_disabled = 0
+  AND IS_SRVROLEMEMBER('sysadmin', name) = 0
+  AND NOT EXISTS (SELECT 1 FROM sys.database_principals d WHERE d.sid = p.sid)
+ORDER BY type, principal_id
+'@
+            if (-not $login) {
+                Set-ItResult -Skipped -Because 'No existing non-sysadmin login for the alias test'
+                return
+            }
+            $visible = Test-SqlServerPrincipalVisibility $connection
+            (Get-SqlAccountAccess $connection $login $visible).Access | Should -Be 'UserMissing'
+            $quoted = Format-TSqlBracketName $login
+            $null = Invoke-SqlScalar $connection "CREATE USER [ExampleAlias] FOR LOGIN $quoted"
+            $null = Invoke-SqlScalar $connection 'ALTER ROLE db_datareader ADD MEMBER [ExampleAlias]'
+            $partial = Get-SqlAccountAccess $connection $login $visible
+            $partial.Access | Should -Be 'RoleIncomplete'
+            $partial.RemediationSql -join ' ' | Should -Be 'ALTER ROLE [db_datawriter] ADD MEMBER [ExampleAlias];'
+            $null = Invoke-SqlScalar $connection 'ALTER ROLE db_datawriter ADD MEMBER [ExampleAlias]'
+            (Get-SqlAccountAccess $connection $login $visible).Access | Should -Be 'Ok'
+            (Get-SqlAccountAccess $connection $login $false).Access | Should -Be 'Ok'
+        }
+        finally {
+            try {
+                if ($created) {
+                    $connection.ChangeDatabase('master')
+                    $null = Invoke-SqlScalar $connection "DROP DATABASE [$db]"
+                }
+            }
+            finally { $connection.Dispose() }
+        }
+    }
+}
+
 Describe 'drift SQL access: runtime account resolution' {
     BeforeAll {
         $repositoryRoot = Split-Path -Parent $PSScriptRoot
@@ -171,8 +237,9 @@ Describe 'drift SQL access: end to end through Get-DriftSnapshot' {
                 if ($script:e2eLoginPresent) { return 1 }
                 return [System.DBNull]::Value
             }
-            if ($Sql -like '*DATABASE_PRINCIPAL_ID*') {
-                if ($script:e2eUserPresent) { return 5 }
+            if ($Sql -like '*IS_SRVROLEMEMBER*' -or $Sql -like '*db_owner*') { return 0 }
+            if ($Sql -like '*sys.database_principals*' -or $Sql -like '*DATABASE_PRINCIPAL_ID*') {
+                if ($script:e2eUserPresent) { return 'app' }
                 return [System.DBNull]::Value
             }
             if ($Sql -like "*db_datareader*") {
@@ -248,6 +315,7 @@ Describe 'drift SQL access: end to end through Get-DriftSnapshot' {
     It 'Fails convergence as unmeasured when the caller cannot see principals' {
         Reset-E2EDriftSeam
         $script:e2eVisibility = 0
+        $script:e2eDatabaseVisibility = 0
         $snapshot = Get-DriftSnapshot -MaxStateAgeSeconds 300
         $snapshot.Converged | Should -Be $false
         $snapshot.SqlAccess[0].Access | Should -Be 'Unmeasured'
@@ -356,10 +424,17 @@ Describe 'drift SQL access: account check and merge' {
                 if ($script:checkLoginPresent) { return 1 }
                 return [System.DBNull]::Value
             }
+            if ($Sql -like '*IS_SRVROLEMEMBER*') { return $script:admin }
             if ($Sql -like '*DATABASE_PRINCIPAL_ID*') {
-                if ($script:checkUserPresent) { return 5 }
+                if ($script:checkUserPresent -and $script:alias -eq $Parameters['@account']) { return 5 }
                 return [System.DBNull]::Value
             }
+            if ($Sql -like '*sys.database_principals*WHERE sid = SUSER_SID(@account)*') {
+                if ($script:checkUserPresent) { return $script:alias }
+                return [DBNull]::Value
+            }
+            if ($Sql -like '*IS_ROLEMEMBER*' -and $Parameters['@user'] -ne $script:alias) { return 0 }
+            if ($Sql -like '*db_owner*') { return $script:owner }
             if ($Sql -like "*db_datareader*") {
                 if ($script:checkIsReader) { return 1 }
                 return 0
@@ -374,6 +449,70 @@ Describe 'drift SQL access: account check and merge' {
 
     BeforeEach {
         $script:checkDatabaseVisibility = $true
+        $script:checkLoginPresent = $true
+        $script:checkUserPresent = $true
+        $script:checkIsReader = $false
+        $script:checkIsWriter = $false
+        $script:alias = 'app]user'
+        $script:owner = 0
+        $script:admin = 0
+    }
+
+    It 'Accepts <case> without remediation' -ForEach @(
+        @{ case = 'dbo' }
+        @{ case = 'renamed reader and writer' }
+        @{ case = 'db_owner alone' }
+        @{ case = 'sysadmin without user' }
+        @{ case = 'reader and writer with hidden login' }
+    ) {
+        switch ($case) {
+            'dbo' { $script:alias = 'dbo' }
+            'db_owner alone' { $script:owner = 1 }
+            'sysadmin without user' { $script:admin = 1; $script:checkUserPresent = $false }
+            default { $script:checkIsReader = $true; $script:checkIsWriter = $true }
+        }
+        $visible = $case -ne 'reader and writer with hidden login'
+        $check = Get-SqlAccountAccess $null 'CONTOSO\svc-webapp' $visible
+        $check.Access | Should -Be 'Ok'
+        if (-not $visible) { $check.LoginPresent | Should -Be $null }
+        @($check.RemediationSql).Count | Should -Be 0
+    }
+
+    It 'Targets the existing alias when a role is missing' {
+        $script:checkIsReader = $true
+        $check = Get-SqlAccountAccess $null 'CONTOSO\svc-webapp' $true
+        $check.RemediationSql -join ' ' | Should -Be 'ALTER ROLE [db_datawriter] ADD MEMBER [app]]user];'
+    }
+
+    It 'Reports a visible missing user with hidden login' {
+        $script:checkUserPresent = $false
+        $check = Get-SqlAccountAccess $null 'CONTOSO\svc-webapp' $false
+        $check.Access | Should -Be 'UserMissing'
+        $check.LoginPresent | Should -Be $null
+        $check.RemediationSql -join ' ' | Should -Not -Match 'CREATE LOGIN'
+    }
+
+    It 'Suggests only a login when the SID already maps to dbo' {
+        $script:checkLoginPresent = $false
+        $script:alias = 'dbo'
+        $check = Get-SqlAccountAccess $null 'CONTOSO\svc-webapp' $true
+        $check.Access | Should -Be 'LoginMissing'
+        $check.RemediationSql -join ' ' | Should -Be 'CREATE LOGIN [CONTOSO\svc-webapp] FROM WINDOWS;'
+    }
+
+    It 'Does not suggest a user when database metadata is hidden' {
+        $script:checkLoginPresent = $false
+        $script:checkDatabaseVisibility = $false
+        $check = Get-SqlAccountAccess $null 'CONTOSO\svc-webapp' $true
+        $check.UserPresent | Should -Be $null
+        $check.RemediationSql -join ' ' | Should -Not -Match 'CREATE USER|ALTER ROLE'
+    }
+
+    It 'Keeps unreadable role membership unmeasured' {
+        $script:owner = [DBNull]::Value
+        $check = Get-SqlAccountAccess $null 'CONTOSO\svc-webapp' $true
+        $check.Access | Should -Be 'Unmeasured'
+        @($check.RemediationSql).Count | Should -Be 0
     }
 
     It 'Reports Ok when the login, user and roles are all present' {
@@ -462,6 +601,7 @@ Describe 'drift SQL access: account check and merge' {
     }
 
     It 'Reports Unmeasured without claiming anything when the caller cannot see principals' {
+        $script:checkDatabaseVisibility = $false
         $check = Get-SqlAccountAccess -Connection $null -AccountName 'CONTOSO\svc-webapp' -CanSeeServerPrincipals $false
         $check.Access | Should -Be 'Unmeasured'
         $check.LoginPresent | Should -Be $null

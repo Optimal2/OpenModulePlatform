@@ -574,6 +574,8 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Fixed
 
+- Deployment drift reads IIS pool identities in PowerShell 7 and checks SQL access by SID, including database owners, renamed users and sysadmins. Visible database access can be verified even when server logins are hidden.
+
 - The Portal now explains why the HostAgent could not verify SQL access for a web app, while preserving older deployment warnings.
 - **Database-principal visibility in the drift SQL-access check.** When a SQL
   Server login is present but the caller lacks database-level `VIEW DEFINITION`

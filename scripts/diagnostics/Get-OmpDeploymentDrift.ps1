@@ -77,14 +77,14 @@
 # when one was recorded (DesiredRuntimeIdentity is the fallback when the pool
 # cannot be read on this machine). Distinct accounts are checked ONCE against
 # the OMP database's SQL Server (apps sharing one identity are reported once,
-# listing the apps): server login present? database user present?
-# db_datareader/db_datawriter memberships present? A missing login or a missing
+# listing the apps). Check the login when visible and resolve the user by SID.
+# dbo, db_owner, sysadmin or both reader and writer suffice. A missing login or a missing
 # database user is DRIFT, with the administrator SQL to print
 # (CREATE LOGIN [x] FROM WINDOWS; CREATE USER [x] FOR LOGIN [x];
 # ALTER ROLE ... ADD MEMBER [x];). This check only READS: it never executes
 # CREATE LOGIN, CREATE USER, ALTER ROLE or GRANT. A check that cannot be made
-# -- the caller cannot read server principals, or the pool identity cannot be
-# read on this machine -- is UNMEASURED, never fine and never missing, and
+# -- for example, neither server nor database principals are visible --
+# is UNMEASURED, never fine and never missing, and
 # counts against convergence like every other unknown.
 [CmdletBinding()]
 param(
@@ -460,7 +460,8 @@ function Get-SqlAccessRemediationSql {
         [bool]$LoginMissing = $false,
         [bool]$UserMissing = $false,
         [bool]$ReaderMissing = $false,
-        [bool]$WriterMissing = $false
+        [bool]$WriterMissing = $false,
+        [string]$DatabaseUser = $AccountName
     )
     $quoted = Format-TSqlBracketName $AccountName
     $statements = @()
@@ -470,11 +471,12 @@ function Get-SqlAccessRemediationSql {
     if ($UserMissing) {
         $statements += "CREATE USER $quoted FOR LOGIN $quoted;"
     }
-    if ($ReaderMissing) {
-        $statements += "ALTER ROLE [db_datareader] ADD MEMBER $quoted;"
+    $member = Format-TSqlBracketName $DatabaseUser
+    if ($ReaderMissing -and $DatabaseUser -ne 'dbo') {
+        $statements += "ALTER ROLE [db_datareader] ADD MEMBER $member;"
     }
-    if ($WriterMissing) {
-        $statements += "ALTER ROLE [db_datawriter] ADD MEMBER $quoted;"
+    if ($WriterMissing -and $DatabaseUser -ne 'dbo') {
+        $statements += "ALTER ROLE [db_datawriter] ADD MEMBER $member;"
     }
     return $statements
 }
@@ -503,6 +505,35 @@ function Resolve-WebAppRuntimeAccount {
     return [pscustomobject]@{ Account = ''; Kind = 'Unknown'; Reason = ("The app pool identity type '{0}' is not a recognized IIS identity, so the runtime account cannot be resolved." -f $identityType) }
 }
 
+# WinPSCompat proxies commands but does not mount IIS: in PowerShell 7.
+# Copy only the identity fields while the native manager is alive.
+function Get-IisPoolIdentity {
+    param([string]$PoolName, [string]$Source)
+    $manager = $null
+    try {
+        if ($Source -eq 'ServerManager') {
+            Add-Type -Path "$env:windir\System32\inetsrv\Microsoft.Web.Administration.dll" -ErrorAction Stop
+            $manager = [Microsoft.Web.Administration.ServerManager]::new()
+            $pool = $manager.ApplicationPools[$PoolName]
+        }
+        else {
+            Import-Module WebAdministration -ErrorAction Stop
+            $pool = Get-Item -LiteralPath ("IIS:\AppPools\" + $PoolName) -ErrorAction Stop
+        }
+        if ($null -ne $pool -and $null -ne $pool.ProcessModel.IdentityType) {
+            return [pscustomobject]@{
+                Found = $true
+                IdentityType = Get-ProbeString $pool.ProcessModel.IdentityType
+                UserName = Get-ProbeString $pool.ProcessModel.UserName
+                Reason = ''
+            }
+        }
+    }
+    finally {
+        if ($null -ne $manager) { $manager.Dispose() }
+    }
+}
+
 # Reads one IIS application pool's configured identity on THIS machine.
 # Returns @{ Found; IdentityType; UserName; Reason }. A drift run on a machine
 # without IIS (or without the pool) cannot resolve the account: Found is
@@ -513,22 +544,16 @@ function Get-IisAppPoolRunningAccount {
     if ([string]::IsNullOrWhiteSpace($pool)) {
         return [pscustomobject]@{ Found = $false; IdentityType = ''; UserName = ''; Reason = 'The app pool name is not recorded in OMP deployment state, so the runtime account cannot be resolved.' }
     }
-    try {
-        Import-Module WebAdministration -ErrorAction Stop
-        $appPool = Get-Item -Path ("IIS:\AppPools\" + $pool) -ErrorAction Stop
-        if ($null -eq $appPool) {
-            return [pscustomobject]@{ Found = $false; IdentityType = ''; UserName = ''; Reason = 'The IIS application pool was not found on this machine, so the runtime account cannot be resolved.' }
+    foreach ($source in 'ServerManager', 'WebAdministration') {
+        try {
+            $identity = Get-IisPoolIdentity -PoolName $pool -Source $source
+            if ($null -ne $identity) { return $identity }
         }
-        return [pscustomobject]@{
-            Found        = $true
-            IdentityType = Get-ProbeString $appPool.processModel.identityType
-            UserName     = Get-ProbeString $appPool.processModel.userName
-            Reason       = ''
+        catch {
+            continue
         }
     }
-    catch {
-        return [pscustomobject]@{ Found = $false; IdentityType = ''; UserName = ''; Reason = 'The IIS application pool could not be read on this machine, so the runtime account cannot be resolved.' }
-    }
+    return [pscustomobject]@{ Found = $false; IdentityType = ''; UserName = ''; Reason = 'The IIS application pool could not be read on this machine, so the runtime account cannot be resolved.' }
 }
 
 # The identity-check columns are newer than some databases; mirror the Portal's
@@ -558,7 +583,7 @@ function Test-SqlServerPrincipalVisibility {
     return ($null -ne $value) -and ($value -eq 1)
 }
 
-# DATABASE_PRINCIPAL_ID and IS_ROLEMEMBER also hide principals from callers
+# sys.database_principals and IS_ROLEMEMBER also hide principals from callers
 # without database-level visibility. Keep this as one mockable seam, matching
 # the server-principal gate and the installer/HostAgent read-only probes.
 function Test-SqlDatabasePrincipalVisibility {
@@ -569,11 +594,11 @@ function Test-SqlDatabasePrincipalVisibility {
 }
 
 # Checks one runtime account against the OMP database's SQL Server. Read-only:
-# SUSER_ID, DATABASE_PRINCIPAL_ID and IS_ROLEMEMBER. Returns @{ Account;
+# Resolve by SID because the database user can be dbo or an alias. Returns @{ Account;
 # Access; LoginPresent; UserPresent; IsReader; IsWriter; RemediationSql;
 # Reason }: Access is Ok, LoginMissing, UserMissing, RoleIncomplete or
-# Unmeasured. Role gaps ride along as drift too -- an app without
-# db_datareader/db_datawriter cannot read its state either.
+# Unmeasured. Hidden server metadata leaves LoginPresent null even when
+# the database alone provides enough evidence to classify access.
 function Get-SqlAccountAccess {
     param($Connection, [string]$AccountName = '', [bool]$CanSeeServerPrincipals = $false)
     $account = Get-ProbeString $AccountName
@@ -585,54 +610,77 @@ function Get-SqlAccountAccess {
             Reason = 'No runtime account could be resolved, so there is no login to check.'
         }
     }
-    if (-not $CanSeeServerPrincipals) {
-        return [pscustomobject]@{
-            Account = $account; Access = 'Unmeasured'
-            LoginPresent = $null; UserPresent = $null; IsReader = $null; IsWriter = $null
-            RemediationSql = @()
-            Reason = 'The caller cannot read SQL Server principals (VIEW ANY DEFINITION, sysadmin or securityadmin membership is required), so the login state cannot be verified -- unknown is not healthy.'
+    $loginPresent = $null
+    $userPresent = $null
+    $isReader = $null
+    $isWriter = $null
+    $sysadmin = $false
+    $owner = $false
+    $user = $account
+    $parameters = @{ '@account' = $account }
+    if ($CanSeeServerPrincipals) {
+        $loginRaw = Invoke-SqlScalar $Connection 'SELECT SUSER_ID(@account)' $parameters
+        $loginPresent = $null -ne $loginRaw -and $loginRaw -isnot [DBNull]
+        if ($loginPresent) {
+            $sysadmin = Get-NullableInt (Invoke-SqlScalar $Connection "SELECT IS_SRVROLEMEMBER(N'sysadmin', @account)" $parameters)
         }
     }
-    $loginRaw = Invoke-SqlScalar -Connection $Connection -Sql 'SELECT SUSER_ID(@account)' -Parameters @{ '@account' = $account }
-    $loginPresent = ($null -ne $loginRaw) -and (-not ($loginRaw -is [System.DBNull]))
-    if ($loginPresent -and (-not (Test-SqlDatabasePrincipalVisibility -Connection $Connection))) {
-        return [pscustomobject]@{
-            Account = $account; Access = 'Unmeasured'
-            LoginPresent = $true; UserPresent = $null; IsReader = $null; IsWriter = $null
-            RemediationSql = @()
-            Reason = 'The caller cannot read database principals (VIEW DEFINITION on the database or db_owner membership is required), so the database user and role state cannot be verified -- unknown is not healthy.'
+
+    if (Test-SqlDatabasePrincipalVisibility -Connection $Connection) {
+        $raw = Invoke-SqlScalar $Connection 'SELECT name FROM sys.database_principals WHERE sid = SUSER_SID(@account)' $parameters
+        $userPresent = $null -ne $raw -and $raw -isnot [DBNull]
+        if ($userPresent) {
+            $user = [string]$raw
+            if ($user -eq 'dbo') {
+                $owner = $true
+            }
+            elseif ($sysadmin -ne 1) {
+                $member = @{ '@user' = $user }
+                $owner = Get-NullableInt (Invoke-SqlScalar $Connection "SELECT IS_ROLEMEMBER(N'db_owner', @user)" $member)
+                $isReader = Get-NullableInt (Invoke-SqlScalar $Connection "SELECT IS_ROLEMEMBER(N'db_datareader', @user)" $member)
+                $isWriter = Get-NullableInt (Invoke-SqlScalar $Connection "SELECT IS_ROLEMEMBER(N'db_datawriter', @user)" $member)
+            }
         }
     }
-    $userRaw = Invoke-SqlScalar -Connection $Connection -Sql 'SELECT DATABASE_PRINCIPAL_ID(@account)' -Parameters @{ '@account' = $account }
-    $userPresent = ($null -ne $userRaw) -and (-not ($userRaw -is [System.DBNull]))
-    $readerRaw = Invoke-SqlScalar -Connection $Connection -Sql "SELECT ISNULL(IS_ROLEMEMBER(N'db_datareader', @account), 0)" -Parameters @{ '@account' = $account }
-    $writerRaw = Invoke-SqlScalar -Connection $Connection -Sql "SELECT ISNULL(IS_ROLEMEMBER(N'db_datawriter', @account), 0)" -Parameters @{ '@account' = $account }
-    $isReader = ([int]$readerRaw) -eq 1
-    $isWriter = ([int]$writerRaw) -eq 1
+
     $access = 'Ok'
     $reason = ''
-    if (-not $loginPresent) {
+    $hasAccess = $sysadmin -eq 1 -or $owner -eq 1 -or ($isReader -eq 1 -and $isWriter -eq 1)
+    if ($loginPresent -eq $false) {
         $access = 'LoginMissing'
         $reason = ("Account '{0}' has no SQL Server login; the app cannot authenticate." -f $account)
     }
-    elseif (-not $userPresent) {
-        $access = 'UserMissing'
-        $reason = ("Account '{0}' has a SQL Server login but no user in the OMP database; the app cannot read its state." -f $account)
-    }
-    elseif (-not ($isReader -and $isWriter)) {
-        $access = 'RoleIncomplete'
-        $missing = @()
-        if (-not $isReader) {
-            $missing += 'db_datareader'
+    elseif (-not $hasAccess) {
+        if ($null -eq $userPresent -or $null -eq $sysadmin) {
+            $access = 'Unmeasured'
+            $reason = 'Cannot verify database principals (VIEW DEFINITION or db_owner) or server membership (VIEW ANY DEFINITION).'
         }
-        if (-not $isWriter) {
-            $missing += 'db_datawriter'
+        elseif (-not $userPresent) {
+            $access = 'UserMissing'
+            $reason = ("Account '{0}' has no user in the OMP database." -f $account)
         }
-        $reason = ("Account '{0}' is missing database role membership ({1}); the app cannot read and write its state." -f $account, ($missing -join ', '))
+        elseif ($null -eq $owner -or $null -eq $isReader -or $null -eq $isWriter) {
+            $access = 'Unmeasured'
+            $reason = 'Database role membership could not be verified.'
+        }
+        else {
+            $access = 'RoleIncomplete'
+            $missing = @()
+            if (-not $isReader) { $missing += 'db_datareader' }
+            if (-not $isWriter) { $missing += 'db_datawriter' }
+            $reason = ("Account '{0}' is missing database role membership ({1})." -f $account, ($missing -join ', '))
+        }
     }
-    $remediation = @(Get-SqlAccessRemediationSql -AccountName $account `
-        -LoginMissing (-not $loginPresent) -UserMissing (-not $userPresent) `
-        -ReaderMissing (-not $isReader) -WriterMissing (-not $isWriter))
+    $remediation = @()
+    if ($access -in 'LoginMissing', 'UserMissing', 'RoleIncomplete') {
+        $createUser = $userPresent -eq $false
+        $remediation = @(Get-SqlAccessRemediationSql -AccountName $account -DatabaseUser $user `
+            -LoginMissing ($loginPresent -eq $false) -UserMissing $createUser `
+            -ReaderMissing ($createUser -or (-not $hasAccess -and $isReader -eq 0)) `
+            -WriterMissing ($createUser -or (-not $hasAccess -and $isWriter -eq 0)))
+    }
+    if ($null -ne $isReader) { $isReader = [bool]$isReader }
+    if ($null -ne $isWriter) { $isWriter = [bool]$isWriter }
     return [pscustomobject]@{
         Account = $account; Access = $access
         LoginPresent = $loginPresent; UserPresent = $userPresent; IsReader = $isReader; IsWriter = $isWriter
@@ -749,7 +797,7 @@ function Merge-SqlAccess {
             $mergedNotes += ("SQL access: account '{0}' (apps: {1}) has no SQL Server login; the apps cannot authenticate. The remediation SQL is listed with the SQL access table." -f $entry.Account, $apps)
         }
         elseif ($entry.Access -eq 'UserMissing') {
-            $mergedNotes += ("SQL access: account '{0}' (apps: {1}) has a SQL Server login but no user in the OMP database. The remediation SQL is listed with the SQL access table." -f $entry.Account, $apps)
+            $mergedNotes += ("SQL access: account '{0}' (apps: {1}) has no user in the OMP database. The remediation SQL is listed with the SQL access table." -f $entry.Account, $apps)
         }
         elseif ($entry.Access -eq 'RoleIncomplete') {
             $mergedNotes += ("SQL access: account '{0}' (apps: {1}) is missing database role membership. The remediation SQL is listed with the SQL access table." -f $entry.Account, $apps)
