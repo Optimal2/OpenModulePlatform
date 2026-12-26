@@ -56,6 +56,8 @@ public static partial class InstallationEngine
     /// Visibility probe for one runtime account. SUSER_ID() and DATABASE_PRINCIPAL_ID()
     /// return NULL both for a missing principal and for one the caller cannot see, so the
     /// probe first establishes whether the caller can see all principals at all.
+    /// The user is found by SID first: the login that owns the database is mapped to
+    /// dbo, so a lookup by name alone reports an existing user as missing.
     /// Executed by the installer; never contains CREATE LOGIN.
     /// </summary>
     internal const string ProbeRuntimeAccountBatchSql = @"
@@ -66,27 +68,37 @@ SELECT
     SUSER_ID(@runtime_user_name),
     CASE WHEN HAS_PERMS_BY_NAME(NULL, 'DATABASE', 'VIEW DEFINITION') = 1
           OR IS_ROLEMEMBER(N'db_owner') = 1 THEN 1 ELSE 0 END,
-    DATABASE_PRINCIPAL_ID(@runtime_user_name);";
+    COALESCE(
+        (SELECT MIN(principal_id) FROM sys.database_principals WHERE sid = SUSER_SID(@runtime_user_name)),
+        DATABASE_PRINCIPAL_ID(@runtime_user_name));";
 
     /// <summary>
     /// Creates the database user and the db_datareader/db_datawriter memberships when the
     /// login exists. Executed by the installer; never contains CREATE LOGIN (logins are an
     /// administrator decision and are only ever printed, never executed).
+    /// A login that already has a user under another name keeps that user (CREATE USER
+    /// would fail with error 15063), and dbo needs no role and cannot be added to one.
     /// </summary>
     internal const string EnsureReaderWriterBatchSql = @"
 DECLARE @UserName sysname = @runtime_user_name;
 DECLARE @Sql nvarchar(max);
+DECLARE @UserId int = COALESCE(
+    (SELECT MIN(principal_id) FROM sys.database_principals WHERE sid = SUSER_SID(@UserName)),
+    DATABASE_PRINCIPAL_ID(@UserName));
 
-IF DATABASE_PRINCIPAL_ID(@UserName) IS NULL
+IF @UserId IS NULL
    AND SUSER_ID(@UserName) IS NOT NULL
 BEGIN
     SET @Sql = N'CREATE USER ' + QUOTENAME(@UserName) +
         N' FOR LOGIN ' + QUOTENAME(@UserName) + N';';
     EXEC sys.sp_executesql @Sql;
+    SET @UserId = DATABASE_PRINCIPAL_ID(@UserName);
 END;
 
-IF DATABASE_PRINCIPAL_ID(@UserName) IS NOT NULL
+IF @UserId <> 1
 BEGIN
+    SET @UserName = USER_NAME(@UserId);
+
     IF ISNULL(IS_ROLEMEMBER(N'db_datareader', @UserName), 0) <> 1
     BEGIN
         SET @Sql = N'ALTER ROLE db_datareader ADD MEMBER ' + QUOTENAME(@UserName) + N';';
@@ -100,7 +112,7 @@ BEGIN
     END;
 END;
 
-SELECT CASE WHEN DATABASE_PRINCIPAL_ID(@UserName) IS NULL THEN 0 ELSE 1 END;";
+SELECT CASE WHEN @UserId IS NULL THEN 0 ELSE 1 END;";
 
     public static async Task<IReadOnlyList<RuntimeDatabaseAccessFinding>> EnsureRuntimeDatabaseAccessAsync(BootstrapConfig config)
     {

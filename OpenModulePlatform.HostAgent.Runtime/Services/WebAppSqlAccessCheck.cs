@@ -24,8 +24,9 @@ public enum WebAppSqlAccessState
 /// <summary>
 /// What the database probe observed for one runtime account. A null
 /// existence flag means "not readable", which is different from missing:
-/// SUSER_ID() and DATABASE_PRINCIPAL_ID() return NULL both for a missing
-/// principal and for a principal the caller cannot see.
+/// SUSER_ID() and sys.database_principals give no answer both for a missing
+/// principal and for a principal the caller cannot see. DatabaseUserName is the
+/// user the login is mapped to, which need not carry the login's name.
 /// </summary>
 public sealed record WebAppSqlAccessObservation(
     string AccountName,
@@ -34,14 +35,16 @@ public sealed record WebAppSqlAccessObservation(
     bool CanSeeDatabasePrincipals,
     bool? UserExists,
     bool IsReader,
-    bool IsWriter);
+    bool IsWriter,
+    string? DatabaseUserName = null);
 
 /// <summary>Classified outcome for one runtime account, for the deployment warning.</summary>
 public sealed record WebAppSqlAccessFinding(
     string AccountName,
     WebAppSqlAccessState State,
     string Detail,
-    WebAppSqlAccessCause? Cause = null);
+    WebAppSqlAccessCause? Cause = null,
+    string? DatabaseUserName = null);
 
 // Names are persisted as params[1] for SqlAccess.Unmeasured.
 public enum WebAppSqlAccessCause
@@ -69,13 +72,25 @@ public static class WebAppSqlAccessCheck
 {
     /// <summary>
     /// Read-only probe for one runtime account. Establishes principal
-    /// visibility first: SUSER_ID() and DATABASE_PRINCIPAL_ID() return NULL
+    /// visibility first: SUSER_ID() and sys.database_principals give no answer
     /// both for a missing principal and for one the caller cannot see, so the
     /// HAS_PERMS_BY_NAME / IS_SRVROLEMEMBER / IS_ROLEMEMBER gates decide
     /// whether NULL means "missing" or "unmeasured". Never contains
     /// CREATE LOGIN, CREATE USER, ALTER ROLE or GRANT.
     /// </summary>
+    /// <remarks>
+    /// The database user is found by SID, because it need not carry the login's
+    /// name: the login that owns the database is mapped to dbo, and a sysadmin
+    /// login enters every database as dbo. dbo and db_owner members can read and
+    /// write everything without the two fixed roles.
+    /// </remarks>
     internal const string ProbeSql = @"
+DECLARE @user_id int =
+    CASE WHEN IS_SRVROLEMEMBER(N'sysadmin', @runtime_user_name) = 1 THEN 1
+         ELSE (SELECT MIN(principal_id) FROM sys.database_principals WHERE sid = SUSER_SID(@runtime_user_name)) END;
+DECLARE @is_owner bit =
+    CASE WHEN @user_id = 1 OR IS_ROLEMEMBER(N'db_owner', USER_NAME(@user_id)) = 1 THEN 1 ELSE 0 END;
+
 SELECT
     CASE WHEN HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW ANY DEFINITION') = 1
           OR IS_SRVROLEMEMBER(N'sysadmin') = 1
@@ -83,9 +98,10 @@ SELECT
     SUSER_ID(@runtime_user_name),
     CASE WHEN HAS_PERMS_BY_NAME(NULL, 'DATABASE', 'VIEW DEFINITION') = 1
           OR IS_ROLEMEMBER(N'db_owner') = 1 THEN 1 ELSE 0 END,
-    DATABASE_PRINCIPAL_ID(@runtime_user_name),
-    ISNULL(IS_ROLEMEMBER(N'db_datareader', @runtime_user_name), 0),
-    ISNULL(IS_ROLEMEMBER(N'db_datawriter', @runtime_user_name), 0);";
+    @user_id,
+    CASE WHEN @is_owner = 1 OR IS_ROLEMEMBER(N'db_datareader', USER_NAME(@user_id)) = 1 THEN 1 ELSE 0 END,
+    CASE WHEN @is_owner = 1 OR IS_ROLEMEMBER(N'db_datawriter', USER_NAME(@user_id)) = 1 THEN 1 ELSE 0 END,
+    USER_NAME(@user_id);";
 
     /// <summary>
     /// Maps the pool identity HostAgent configured (or the pool name alone) to
@@ -175,7 +191,8 @@ SELECT
             return new WebAppSqlAccessFinding(
                 observation.AccountName,
                 WebAppSqlAccessState.RoleMissing,
-                $"'{observation.AccountName}' is missing database role membership ({string.Join(", ", missing)}).");
+                $"'{observation.AccountName}' is missing database role membership ({string.Join(", ", missing)}).",
+                DatabaseUserName: observation.DatabaseUserName);
         }
 
         return new WebAppSqlAccessFinding(
@@ -189,7 +206,7 @@ SELECT
     /// caller may execute this text. Returns empty when there is nothing an
     /// administrator must run (ok, or unmeasured with no verifiable fact).
     /// </summary>
-    public static string BuildRemediationSql(string accountName, WebAppSqlAccessState state)
+    public static string BuildRemediationSql(string accountName, WebAppSqlAccessState state, string? databaseUserName = null)
     {
         var login = QuoteBracket(accountName);
         var lines = new List<string>
@@ -211,8 +228,9 @@ SELECT
                 lines.Add($"ALTER ROLE [db_datawriter] ADD MEMBER {login};");
                 break;
             case WebAppSqlAccessState.RoleMissing:
-                lines.Add($"ALTER ROLE [db_datareader] ADD MEMBER {login};");
-                lines.Add($"ALTER ROLE [db_datawriter] ADD MEMBER {login};");
+                var user = QuoteBracket(databaseUserName ?? accountName);
+                lines.Add($"ALTER ROLE [db_datareader] ADD MEMBER {user};");
+                lines.Add($"ALTER ROLE [db_datawriter] ADD MEMBER {user};");
                 break;
             default:
                 return string.Empty;
@@ -229,7 +247,7 @@ SELECT
     /// </summary>
     public static WebAppSqlAccessWarning? ToWarning(WebAppSqlAccessFinding finding)
     {
-        var sql = BuildRemediationSql(finding.AccountName, finding.State);
+        var sql = BuildRemediationSql(finding.AccountName, finding.State, finding.DatabaseUserName);
         return finding.State switch
         {
             WebAppSqlAccessState.LoginMissing => new WebAppSqlAccessWarning(

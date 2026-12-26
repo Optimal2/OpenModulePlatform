@@ -577,6 +577,16 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 - Deployment drift reads IIS pool identities in PowerShell 7 and checks SQL access by SID, including database owners, renamed users and sysadmins. Visible database access can be verified even when server logins are hidden.
 
 - The Portal now explains why the HostAgent could not verify SQL access for a web app, while preserving older deployment warnings.
+- **HostAgent and installer SQL-access checks recognise the database owner and
+  other mapped users.** Both looked the database user up by the login's name.
+  The login that owns the database is mapped to `dbo`, so an account with full
+  access was reported as `SqlAccess.UserMissing`, the suggested `CREATE USER`
+  failed with error 15063, and the installer ran the same statement when
+  `GrantRuntimeDatabaseAccess` was on. Both now look the user up by SID first.
+  HostAgent also accepts `dbo`, `db_owner` and `sysadmin` as read and write
+  access, names the existing database user in the suggested role SQL, and logs an
+  unchanged finding once instead of every deployment cycle; `LastWarning` is
+  still refreshed every cycle.
 - **Database-principal visibility in the drift SQL-access check.** When a SQL
   Server login is present but the caller lacks database-level `VIEW DEFINITION`
   and `db_owner` membership, the drift script now reports database user and role

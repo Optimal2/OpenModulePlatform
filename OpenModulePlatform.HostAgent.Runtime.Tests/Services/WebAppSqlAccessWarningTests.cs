@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using OpenModulePlatform.HostAgent.Runtime.Models;
 using OpenModulePlatform.HostAgent.Runtime.Services;
@@ -247,6 +248,68 @@ public sealed class WebAppSqlAccessWarningTests : IDisposable
         Assert.Contains(@"""code"":""SqlAccess.LoginMissing""", result.DiagnosticWarningMessage, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task DeployDesiredWebAppsAsync_LogsUnchangedWarningOnce_ButStoresItEveryCycle()
+    {
+        var hasAccess = false;
+        var logger = new CountingLogger();
+        var (service, repository, _) = CreateServiceWithProbe((account, _) =>
+            Task.FromResult(Observation(account,
+                canSeeServerPrincipals: true, loginExists: true,
+                canSeeDatabasePrincipals: true, userExists: hasAccess,
+                isReader: hasAccess, isWriter: hasAccess)), logger);
+        var descriptor = CreateWebAppDeploymentDescriptor();
+        repository.DesiredWebAppDeployments.Add(descriptor);
+
+        async Task<string?> RunCycleAsync()
+        {
+            await service.DeployDesiredWebAppsAsync(descriptor.HostKey, CancellationToken.None);
+            return repository.PublishedWebAppResults.Last().Result.DiagnosticWarningMessage;
+        }
+
+        Assert.Contains("SqlAccess.UserMissing", await RunCycleAsync(), StringComparison.Ordinal);
+        Assert.Contains("SqlAccess.UserMissing", await RunCycleAsync(), StringComparison.Ordinal);
+        Assert.Equal(1, logger.SqlAccessWarnings);
+
+        hasAccess = true;
+        await RunCycleAsync();
+        hasAccess = false;
+        await RunCycleAsync();
+        Assert.Equal(2, logger.SqlAccessWarnings);
+    }
+
+    [Fact]
+    public async Task DeployDesiredWebAppsAsync_LogsRepeatedProbeFailureOnce()
+    {
+        var logger = new CountingLogger();
+        var (service, repository, _) = CreateServiceWithProbe((_, _) =>
+            throw new InvalidOperationException("Probe unavailable"), logger);
+        var descriptor = CreateWebAppDeploymentDescriptor();
+        repository.DesiredWebAppDeployments.Add(descriptor);
+
+        await service.DeployDesiredWebAppsAsync(descriptor.HostKey, CancellationToken.None);
+        await service.DeployDesiredWebAppsAsync(descriptor.HostKey, CancellationToken.None);
+
+        Assert.Equal(1, logger.SqlAccessWarnings);
+    }
+
+    private sealed class CountingLogger : ILogger<WebAppDeploymentService>
+    {
+        public int SqlAccessWarnings { get; private set; }
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel == LogLevel.Warning && formatter(state, exception).Contains("SQL database access", StringComparison.Ordinal))
+            {
+                SqlAccessWarnings++;
+            }
+        }
+    }
+
     private static WebAppSqlAccessObservation Observation(
         string account,
         bool canSeeServerPrincipals, bool? loginExists,
@@ -262,7 +325,8 @@ public sealed class WebAppSqlAccessWarningTests : IDisposable
             isWriter);
 
     private (WebAppDeploymentService Service, FakeOmpHostArtifactRepository Repository, HostAgentSettings Settings) CreateServiceWithProbe(
-        Func<string, CancellationToken, Task<WebAppSqlAccessObservation>> probe)
+        Func<string, CancellationToken, Task<WebAppSqlAccessObservation>> probe,
+        ILogger<WebAppDeploymentService>? logger = null)
     {
         var repository = new FakeOmpHostArtifactRepository();
         var settings = CreateTestSettings();
@@ -272,7 +336,7 @@ public sealed class WebAppSqlAccessWarningTests : IDisposable
             optionsMonitor,
             repository,
             credentialStore: null!,
-            NullLogger<WebAppDeploymentService>.Instance,
+            logger ?? NullLogger<WebAppDeploymentService>.Instance,
             (_, _, _, _) => Task.CompletedTask,
             sqlAccessProbe: probe);
 

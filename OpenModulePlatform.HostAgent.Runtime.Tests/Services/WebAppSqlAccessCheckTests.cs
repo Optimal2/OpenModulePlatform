@@ -123,6 +123,19 @@ public sealed class WebAppSqlAccessCheckTests
     }
 
     [Fact]
+    public void ToWarning_RoleMissingForRenamedUser_NamesTheDatabaseUser()
+    {
+        var finding = WebAppSqlAccessCheck.Classify(Observation(
+            canSeeServerPrincipals: true, loginExists: true,
+            canSeeDatabasePrincipals: true, userExists: true,
+            isReader: true, isWriter: false) with { DatabaseUserName = "Renamed" });
+
+        var sql = WebAppSqlAccessCheck.ToWarning(finding)!.Parameters[1];
+        Assert.Contains("ALTER ROLE [db_datawriter] ADD MEMBER [Renamed];", sql, StringComparison.Ordinal);
+        Assert.DoesNotContain("ADD MEMBER [IIS AppPool", sql, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void ProbeSql_IsReadOnly()
     {
         // The only SQL this check executes. CREATE/ALTER/GRANT must never

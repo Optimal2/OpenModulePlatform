@@ -458,8 +458,11 @@ user, or missing role membership is appended to
 `omp.HostAppDeploymentStates.LastWarning` as a structured `SqlAccess.*` line
 (the Portal renders it with the administrator SQL to run); the deployment
 itself still succeeds. HostAgent never creates logins and never grants
-server-level permissions. Each distinct account is probed once per deployment
-cycle. No database schema change is involved: the check reuses the existing
+server-level permissions. The database user is found by SID, so an account that
+is mapped to `dbo` (the database owner or a `sysadmin` login) or to a user with
+another name is recognised; `dbo` and `db_owner` count as read and write access.
+Each distinct account is probed once per deployment cycle, and an unchanged
+finding is logged once, not every cycle. No database schema change is involved: the check reuses the existing
 `LastWarning` column.
 
 ## Overlay-owned whole files (web apps)

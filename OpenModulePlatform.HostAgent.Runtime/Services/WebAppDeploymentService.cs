@@ -40,6 +40,10 @@ public sealed class WebAppDeploymentService
     private readonly ConcurrentDictionary<Guid, (int ArtifactId, string Version)> _carriedHostOwnedKeyArtifacts = new();
     // The content each app instance has in place without a confirmed readiness answer.
     private readonly ConcurrentDictionary<Guid, (int ArtifactId, string SourceLocalPath, string? ContentSha256, string TargetPath, string? RuntimeName)> _unconfirmedReadiness = new();
+    // The SQL-access warning last logged per runtime account. The check runs every
+    // deployment cycle; log again only when the finding changes. LastWarning is
+    // still stored every cycle.
+    private readonly ConcurrentDictionary<string, string> _loggedSqlAccessWarnings = new(StringComparer.OrdinalIgnoreCase);
 
     public WebAppDeploymentService(
         IOptionsMonitor<HostAgentSettings> settings,
@@ -875,7 +879,11 @@ public sealed class WebAppDeploymentService
                 cache[account] = warning;
             }
 
-            if (warning is not null)
+            if (warning is null)
+            {
+                _loggedSqlAccessWarnings.TryRemove(account, out _);
+            }
+            else if (IsNewSqlAccessWarning(account, warning.ToStoredString()))
             {
                 _logger.LogWarning(
                     "Web app SQL database access warning. AppInstanceId={AppInstanceId}, ArtifactId={ArtifactId}, Warning={Warning}",
@@ -891,11 +899,15 @@ public sealed class WebAppDeploymentService
             // The check is advisory: a probe failure must not fail a deployment
             // that just succeeded. Record unmeasured so the gap stays visible
             // until the next cycle re-checks it.
-            _logger.LogWarning(
-                ex,
-                "Web app SQL database access could not be verified. AppInstanceId={AppInstanceId}, ArtifactId={ArtifactId}",
-                deployment.AppInstanceId,
-                deployment.ArtifactId);
+            if (IsNewSqlAccessWarning(account ?? deployment.AppInstanceKey, $"{ex.GetType().FullName}: {ex.Message}"))
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Web app SQL database access could not be verified. AppInstanceId={AppInstanceId}, ArtifactId={ArtifactId}",
+                    deployment.AppInstanceId,
+                    deployment.ArtifactId);
+            }
+
             return WebAppSqlAccessCheck.ToWarning(new WebAppSqlAccessFinding(
                 account ?? deployment.AppInstanceKey,
                 WebAppSqlAccessState.NotReadable,
@@ -903,6 +915,18 @@ public sealed class WebAppDeploymentService
                     + "Treated as unmeasured, not as ok.",
                 WebAppSqlAccessCause.ProbeFailed))?.ToStoredString();
         }
+    }
+
+    private bool IsNewSqlAccessWarning(string key, string warning)
+    {
+        if (_loggedSqlAccessWarnings.TryGetValue(key, out var logged)
+            && string.Equals(logged, warning, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        _loggedSqlAccessWarnings[key] = warning;
+        return true;
     }
 
     private async Task<WebAppSqlAccessObservation> ProbeSqlAccessAsync(string account, CancellationToken cancellationToken)
@@ -922,7 +946,8 @@ public sealed class WebAppDeploymentService
             canSeeDatabasePrincipals,
             canSeeDatabasePrincipals ? !reader.IsDBNull(3) : null,
             reader.GetInt32(4) == 1,
-            reader.GetInt32(5) == 1);
+            reader.GetInt32(5) == 1,
+            reader.IsDBNull(6) ? null : reader.GetString(6));
     }
 
     /// <summary>
