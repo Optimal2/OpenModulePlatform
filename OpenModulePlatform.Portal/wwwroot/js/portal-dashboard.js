@@ -2219,6 +2219,27 @@
         return webampLoaderPromise;
     }
 
+    // webamp reports a skin it could not load with alert(). Leaving the page while the
+    // skin is on its way cuts it off, and the dialog then blocks the page change. While a
+    // player loads, these messages are counted instead of shown, and
+    // initDashboardWebampPlayer falls back to the classic player. Every other dialog,
+    // and every dialog once the players have loaded, is shown as usual.
+    const webampSkinLoads = { active: 0, failures: 0, caught: false };
+    function catchWebampSkinAlerts() {
+        if (webampSkinLoads.caught) {
+            return;
+        }
+        webampSkinLoads.caught = true;
+        const showAlert = window.alert;
+        window.alert = function (text) {
+            if (webampSkinLoads.active > 0 && /^Failed to (download skin from |parse skin$)/.test(text)) {
+                webampSkinLoads.failures += 1;
+                return;
+            }
+            showAlert.apply(window, arguments);
+        };
+    }
+
     function toWebampTracks(tracks) {
         return tracks.map((track) => ({
             url: track.src,
@@ -2381,6 +2402,9 @@
         state.tracks = await loadMusicPlaylist(player.dataset.playlistUrl);
 
         let webamp;
+        catchWebampSkinAlerts();
+        webampSkinLoads.active += 1;
+        const failuresBefore = webampSkinLoads.failures;
         try {
             webamp = new Webamp({
                 initialSkin: skins.length ? { url: skins[0].url } : undefined,
@@ -2404,7 +2428,8 @@
                 webamp.skinIsLoaded().then(() => true),
                 new Promise((resolve) => setTimeout(() => resolve(false), 8000))
             ]);
-            if (!skinLoaded) {
+            // webamp counts a failed skin as loaded and would show its built-in one.
+            if (!skinLoaded || webampSkinLoads.failures !== failuresBefore) {
                 try { webamp.dispose?.(); } catch { /* best effort */ }
                 mount.hidden = true;
                 mount.classList.remove('dashboard-music-player__webamp--loading');
@@ -2419,6 +2444,8 @@
             player.classList.remove('dashboard-music-player--webamp');
             widget?.classList.remove('dashboard-widget--webamp');
             return false;
+        } finally {
+            webampSkinLoads.active -= 1;
         }
 
         player.__ompWebamp = webamp;

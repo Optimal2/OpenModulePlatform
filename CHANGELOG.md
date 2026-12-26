@@ -568,7 +568,11 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 - Installer and Bootstrapper now ensure reader and writer roles for an existing database
   user even when the SQL Server login check remains unmeasured.
-
+- **Leaving the Portal while the music player loads no longer stops the page change.**
+  Webamp reports a skin it could not load with a blocking `alert()`, and leaving the
+  dashboard during the download cut the skin off. While the player loads, the
+  dashboard now catches that message and falls back to the classic player instead of
+  showing Webamp's built-in skin.
 - **Review of the whole platform.** Corrections in sign-in, Portal pages,
   messages and notifications, HostAgent deployment and recovery, the installer,
   module SQL and the build scripts, with regression tests.

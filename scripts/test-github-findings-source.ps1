@@ -87,7 +87,7 @@ if ($Suite -eq 'All' -or $Suite -eq 'Node') {
         'tests/context-guard-heartbeat.test.cjs', 'tests/omp-live-refresh-reconnect.test.cjs',
         'tests/portal-topbar-favorite-href.test.cjs', 'tests/portal-topbar-summary-refresh.test.cjs',
         'tests/portal-topbar-token-expired-flag.test.cjs', 'tests/portal-dashboard-favorite-href.test.cjs',
-        'tests/message-thread-page-visibility.test.cjs')
+        'tests/message-thread-page-visibility.test.cjs', 'tests/portal-dashboard-webamp-skin.test.cjs')
     $output = Invoke-NativeCheck 'node' $arguments 'Node'
     if ($output -notmatch '(?m)^# tests ([1-9][0-9]*)\s*$' -or
         $output -notmatch '(?m)^# fail 0\s*$' -or $output -notmatch '(?m)^# pass ([1-9][0-9]*)\s*$') {
