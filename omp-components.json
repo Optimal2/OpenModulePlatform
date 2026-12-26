@@ -1,11 +1,11 @@
 {
   "manifestVersion": 1,
   "repositoryKey": "openmoduleplatform",
-  "repositoryVersion": "0.3.1195",
+  "repositoryVersion": "0.3.1196",
   "moduleDefinitions": [
     {
       "moduleKey": "omp_core",
-      "definitionVersion": "0.3.323",
+      "definitionVersion": "0.3.324",
       "path": "omp_core.module-definition.json"
     },
     {
@@ -149,7 +149,7 @@
       "appKey": "omp_hostagent",
       "packageType": "host-agent",
       "targetName": "omp-hostagent",
-      "version": "0.3.364",
+      "version": "0.3.365",
       "minModuleDefinitionVersion": "0.3.321",
       "projectPath": "OpenModulePlatform.HostAgent.WindowsService",
       "relativePathTemplate": "omp-hostagent/hostagent/{version}",

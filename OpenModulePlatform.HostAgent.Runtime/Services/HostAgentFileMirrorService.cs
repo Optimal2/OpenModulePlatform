@@ -85,6 +85,75 @@ public sealed class HostAgentFileMirrorService
         }
     }
 
+    /// <summary>
+    /// Resolves <paramref name="path"/> to the physical location the file system would use,
+    /// following every junction or symlink in the ancestor chain. Only existing entries can
+    /// be links, so missing trailing segments are carried over unchanged -- a target that
+    /// does not exist yet still resolves through the link its parent sits below. Returns
+    /// null when the path cannot be resolved; the caller treats that as a per-mirror skip,
+    /// never as a reason to throw out of the cycle.
+    /// </summary>
+    private static string? TryResolvePhysicalPath(string path)
+    {
+        try
+        {
+            var full = Path.GetFullPath(path);
+            var root = Path.GetPathRoot(full);
+            if (string.IsNullOrEmpty(root))
+            {
+                return null;
+            }
+
+            var resolved = root;
+            foreach (var segment in Path.GetRelativePath(root, full).Split(
+                Path.DirectorySeparatorChar,
+                Path.AltDirectorySeparatorChar,
+                StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (segment == ".")
+                {
+                    continue;
+                }
+
+                var candidate = Path.Join(resolved, segment);
+                FileSystemInfo? entry = null;
+                if (Directory.Exists(candidate))
+                {
+                    entry = new DirectoryInfo(candidate);
+                }
+                else if (File.Exists(candidate))
+                {
+                    entry = new FileInfo(candidate);
+                }
+
+                if (entry is not null)
+                {
+                    var linkTarget = entry.ResolveLinkTarget(returnFinalTarget: true);
+                    if (linkTarget is not null)
+                    {
+                        // A symlink target may be relative; anchor it at the link itself.
+                        resolved = Path.IsPathRooted(linkTarget.FullName)
+                            ? linkTarget.FullName
+                            : Path.GetFullPath(Path.Join(Path.GetDirectoryName(candidate) ?? resolved, linkTarget.FullName));
+                        continue;
+                    }
+                }
+
+                resolved = candidate;
+            }
+
+            return resolved;
+        }
+        catch (Exception ex) when (ex is ArgumentException
+            or NotSupportedException
+            or PathTooLongException
+            or IOException
+            or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
     public Task MirrorConfiguredFilesAsync(CancellationToken cancellationToken)
     {
         var mirrors = _settings.CurrentValue.FileMirrors
@@ -122,8 +191,23 @@ public sealed class HostAgentFileMirrorService
                 // itself, and a target below the source is copied into itself on every cycle.
                 // Checked here and not at startup: an installation that already has such a
                 // mirror must lose that mirror only, not its whole HostAgent.
-                if (OmpPathContainment.IsSameOrChildPath(sourcePath, targetPath)
-                    || OmpPathContainment.IsSameOrChildPath(targetPath, sourcePath))
+                //
+                // Path.GetFullPath resolves ".." but not junctions or symlinks in ancestor
+                // folders, so SourcePath = Link\pages with Link -> Content looks disjoint
+                // from TargetPath = Content while the source is physically inside the target
+                // (and symmetrically the reverse copies the tree into itself). Resolve both
+                // sides to their physical location and check both the configured and the
+                // resolved pairs; either nesting finding skips only this mirror. A path that
+                // cannot be resolved skips the mirror too -- fail closed for that mirror
+                // only -- instead of throwing out of the cycle.
+                var resolvedSource = TryResolvePhysicalPath(sourcePath);
+                var resolvedTarget = TryResolvePhysicalPath(targetPath);
+                if (resolvedSource is null
+                    || resolvedTarget is null
+                    || OmpPathContainment.IsSameOrChildPath(sourcePath, targetPath)
+                    || OmpPathContainment.IsSameOrChildPath(targetPath, sourcePath)
+                    || OmpPathContainment.IsSameOrChildPath(resolvedSource, resolvedTarget)
+                    || OmpPathContainment.IsSameOrChildPath(resolvedTarget, resolvedSource))
                 {
                     RecordFailure(
                         key,
