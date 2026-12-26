@@ -93,6 +93,7 @@ public sealed class WebAppDeploymentService
             hostKey,
             settings.MaxArtifactsPerCycle,
             cancellationToken);
+        _sqlAccessLog.Retain(deployments.Select(app => app.AppInstanceId));
 
         _logger.LogInformation(
             "Resolved desired web app deployments. HostKey={HostKey}, Count={Count}",
@@ -864,7 +865,7 @@ public sealed class WebAppDeploymentService
 
             if (_sqlAccessProbe is null && _sqlConnections is null)
             {
-                return null;
+                return _sqlAccessLog.Observe(_logger, deployment, null);
             }
 
             var observation = _sqlAccessProbe is not null

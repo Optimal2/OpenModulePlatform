@@ -469,7 +469,10 @@ HostAgent still reports the current SQL diagnostic on each deployment cycle.
 It logs the first diagnostic per app instance after a restart and logs again
 when the code, parameters, message or underlying exception type or message
 changes. Unmeasured results and the clearing of a previous diagnostic are
-logged at Information level.
+logged at Information level. If no probe is configured for a resolved
+account, HostAgent logs a previous diagnostic as cleared once. This does
+not verify access. Apps absent from the cycle's desired deployment list
+are forgotten silently. A returning app logs its first diagnostic again.
 The Portal groups unmeasured checks by host and cause with an affected app
 count and one example. These checks alone do not flag an app for attention
 or establish that SQL access works. Other warnings remain on the app row.

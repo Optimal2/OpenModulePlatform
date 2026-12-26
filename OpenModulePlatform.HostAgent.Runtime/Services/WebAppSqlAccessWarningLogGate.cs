@@ -7,6 +7,23 @@ internal sealed class WebAppSqlAccessWarningLogGate
 {
     private readonly Dictionary<Guid, (string Stored, string Message, Type? ErrorType, string? ErrorMessage)> _active = [];
 
+    public void Retain(IEnumerable<Guid> currentAppInstanceIds)
+    {
+        lock (_active)
+        {
+            if (_active.Count == 0)
+                return;
+
+            var current = currentAppInstanceIds.ToHashSet();
+            foreach (var id in _active.Keys)
+            {
+                // Leaving the desired set says nothing about SQL access recovery.
+                if (!current.Contains(id))
+                    _active.Remove(id);
+            }
+        }
+    }
+
     public string? Observe(ILogger logger, WebAppDeploymentDescriptor app, WebAppSqlAccessWarning? warning, Exception? error = null)
     {
         var stored = warning?.ToStoredString();

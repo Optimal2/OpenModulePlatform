@@ -1134,6 +1134,47 @@ public sealed class WebAppDeploymentServiceTests : IDisposable
         Assert.Equal(0, repository.AppLeaseCalls);
     }
 
+    [Fact]
+    public async Task RemovedAppIsForgottenSilentlyAndLogsSameDiagnosticOnReturn()
+    {
+        var logger = new CaptureLogger<WebAppDeploymentService>();
+        var (service, repository, settings) = CreateServiceWithFakeRepository(logger: logger);
+        settings.IisAppPoolUserName = "NetworkService";
+        var app = CreateWebAppDeploymentDescriptor(out _);
+        repository.DesiredWebAppDeployments.Add(app);
+
+        await service.DeployDesiredWebAppsAsync(app.HostKey, default);
+        repository.DesiredWebAppDeployments.Clear();
+        await service.DeployDesiredWebAppsAsync(app.HostKey, default);
+        repository.DesiredWebAppDeployments.Add(app);
+        await service.DeployDesiredWebAppsAsync(app.HostKey, default);
+
+        var rows = logger.Entries.Where(row => row.Message.Contains("SQL database access", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(2, rows.Length);
+        Assert.Equal(rows[0], rows[1]);
+        Assert.Contains("SqlAccess.Unmeasured", rows[0].Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task NoProbeAfterUnresolvedIdentityLogsExactlyOneClear()
+    {
+        var logger = new CaptureLogger<WebAppDeploymentService>();
+        var (service, repository, settings) = CreateServiceWithFakeRepository(logger: logger);
+        var app = CreateWebAppDeploymentDescriptor(out _);
+        repository.DesiredWebAppDeployments.Add(app);
+        settings.IisAppPoolUserName = "NetworkService";
+        await service.DeployDesiredWebAppsAsync(app.HostKey, default);
+        Assert.Contains("IdentityNotResolved", repository.PublishedWebAppResults.Last().Result.DiagnosticWarningMessage, StringComparison.Ordinal);
+
+        settings.IisAppPoolUserName = @"CONTOSO\svc-webapp";
+        await service.DeployDesiredWebAppsAsync(app.HostKey, default);
+        await service.DeployDesiredWebAppsAsync(app.HostKey, default);
+
+        var clear = Assert.Single(logger.Entries, row => row.Message.Contains("SQL database access diagnostic cleared", StringComparison.Ordinal));
+        Assert.Equal(LogLevel.Information, clear.Level);
+        Assert.Contains(app.AppInstanceId.ToString(), clear.Message, StringComparison.Ordinal);
+    }
+
     private (WebAppDeploymentService Service, FakeOmpHostArtifactRepository Repository, HostAgentSettings Settings) CreateServiceWithFakeRepository(
         Func<HostAgentSettings, WebAppDeploymentDescriptor, string?, CancellationToken, Task>? health = null,
         ILogger<WebAppDeploymentService>? logger = null)
