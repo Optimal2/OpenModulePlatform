@@ -575,6 +575,9 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 ### Fixed
 
 - HostAgent now forgets SQL diagnostics for removed web apps and logs a single clear when a resolved account has no configured probe.
+- Deployment diagnostics display unmeasured SQL access as information. A failed
+  account lookup no longer interrupts checks for other accounts.
+
 - Deployment drift reads IIS pool identities in PowerShell 7 and checks SQL access by SID, including database owners, renamed users and sysadmins. Visible database access can be verified even when server logins are hidden.
 
 - The Portal now explains why the HostAgent could not verify SQL access for a web app, while preserving older deployment warnings.

@@ -181,6 +181,44 @@ Describe 'drift SQL access: runtime account resolution' {
     }
 }
 
+BeforeDiscovery {
+    $legacy = '{"code":"SqlAccess.Unmeasured","params":["account"]}'
+    $current = '{"code":"SqlAccess.Unmeasured","params":["account","cause"]}'
+    $cases = @(
+        @{ Name = 'legacy'; Text = $legacy; Info = @($legacy); Warning = '' }
+        @{ Name = 'current'; Text = $current; Info = @($current); Warning = '' }
+        @{ Name = 'mixed'; Text = "$current`r`nproblem`n$legacy"; Info = @($current, $legacy); Warning = 'problem' }
+        @{ Name = 'warning'; Text = 'problem'; Info = @(); Warning = 'problem' }
+    )
+}
+
+Describe 'Deployment detail diagnostics' {
+    BeforeAll {
+        . (Join-Path $PSScriptRoot '../scripts/diagnostics/Get-OmpAppDeploymentDetail.ps1')
+    }
+
+    It 'Detail separates <Name>' -ForEach $cases {
+        $row = Resolve-AppDeploymentDetail ([pscustomobject]@{
+            Status = 'InSync'; LastError = [DBNull]::Value; LastWarning = $Text
+        })
+        $expected = if ($Warning) { 'Warning' } else { 'InSync' }
+        $row.Status | Should -Be $expected
+        $row.LastError | Should -Be $Warning
+        ($row.Information -is [array]) | Should -Be $true
+        $row.Information.Count | Should -Be $Info.Count
+        ($row.Information -join '|') | Should -Be ($Info -join '|')
+    }
+
+    It 'Detail preserves failure' {
+        $row = Resolve-AppDeploymentDetail ([pscustomobject]@{
+            Status = 'Failed'; LastError = 'failure'; LastWarning = '{"code":"SqlAccess.Unmeasured","params":["account"]}'
+        })
+        $row.Status | Should -Be 'Failed'
+        $row.LastError | Should -Be 'failure'
+        $row.Information.Count | Should -Be 1
+    }
+}
+
 Describe 'drift SQL access: end to end through Get-DriftSnapshot' {
     BeforeAll {
         $repositoryRoot = Split-Path -Parent $PSScriptRoot
@@ -237,6 +275,11 @@ Describe 'drift SQL access: end to end through Get-DriftSnapshot' {
             if ($Sql -like '*VIEW ANY DEFINITION*') { return $script:e2eVisibility }
             if ($Sql -like "*'DATABASE', 'VIEW DEFINITION'*") { return $script:e2eDatabaseVisibility }
             if ($Sql -like '*SUSER_ID*') {
+                if ($Parameters['@account'] -eq 'CONTOSO\a-unresolved') {
+                    $failure = [Exception]::new('sensitive provider message')
+                    $failure | Add-Member -NotePropertyName Number -NotePropertyValue 15404
+                    throw [Exception]::new('wrapper', $failure)
+                }
                 if ($script:e2eLoginPresent) { return 1 }
                 return [System.DBNull]::Value
             }
@@ -272,6 +315,39 @@ Describe 'drift SQL access: end to end through Get-DriftSnapshot' {
                 Reason = 'The IIS application pool could not be read on this machine, so the runtime account cannot be resolved.'
             }
         }
+    }
+
+    It 'Drift separates <Name>' -ForEach $cases {
+        Reset-E2EDriftSeam
+        [void]$script:e2eSummary.Columns.Add('AppDiagnostics', [string])
+        $script:e2eSummary.Rows[0].AppDiagnostics = ConvertTo-Json -InputObject @(
+            @{ Rank = 3; AppInstanceKey = 'app'; LastWarning = $Text }
+        )
+        $snapshot = Get-DriftSnapshot
+        $snapshot.Hosts[0].InSync | Should -Be ([int](-not $Warning))
+        $snapshot.Hosts[0].Warnings | Should -Be ([int][bool]$Warning)
+        $snapshot.Converged | Should -Be (-not $Warning)
+        ($snapshot.Information -is [array]) | Should -Be $true
+        $snapshot.Information.Count | Should -Be $Info.Count
+        foreach ($line in $Info) {
+            $snapshot.Information | Should -Contain "webhost / app: $line"
+        }
+    }
+
+    It 'Isolates one account lookup failure' {
+        Reset-E2EDriftSeam
+        $script:e2eIdentity = New-DriftSqlAccessIdentityTable -Rows @(
+            @{ AppInstanceKey = 'a'; ActualRuntimeIdentity = 'CONTOSO\a-unresolved' }
+            @{ AppInstanceKey = 'b'; ActualRuntimeIdentity = 'CONTOSO\b-working' }
+        )
+        $snapshot = Get-DriftSnapshot
+        $snapshot.SqlAccess.Count | Should -Be 2
+        $snapshot.SqlAccess[0].Access | Should -Be 'Unmeasured'
+        $snapshot.SqlAccess[0].Reason | Should -Be 'SQL access check failed (SQL error 15404).'
+        $snapshot.SqlAccess[0].RemediationSql.Count | Should -Be 0
+        $snapshot.SqlAccess[1].Access | Should -Be 'Ok'
+        $snapshot.Converged | Should -Be $true
+        $snapshot.Notes.Count | Should -Be 0
     }
 
     It 'Stays converged when the pool account has a login and a user' {
@@ -315,24 +391,23 @@ Describe 'drift SQL access: end to end through Get-DriftSnapshot' {
         $snapshot.SqlAccess[0].RemediationSql -join "`n" | Should -Not -Match 'CREATE LOGIN'
     }
 
-    It 'Fails convergence as unmeasured when the caller cannot see principals' {
+    It 'Keeps hidden principals informational' {
         Reset-E2EDriftSeam
         $script:e2eVisibility = 0
         $script:e2eDatabaseVisibility = 0
         $snapshot = Get-DriftSnapshot -MaxStateAgeSeconds 300
-        $snapshot.Converged | Should -Be $false
+        $snapshot.Converged | Should -Be $true
         $snapshot.SqlAccess[0].Access | Should -Be 'Unmeasured'
-        $snapshot.Notes -join "`n" | Should -Match 'VIEW ANY DEFINITION'
-        $snapshot.Notes -join "`n" | Should -Match 'unknown is not healthy'
-        $snapshot.Notes -join "`n" | Should -Not -Match 'has no SQL Server login'
-        Get-DriftExitCode -Converged $snapshot.Converged | Should -Be 2
+        $snapshot.SqlAccess[0].Reason | Should -Match 'VIEW ANY DEFINITION'
+        $snapshot.Notes.Count | Should -Be 0
+        Get-DriftExitCode -Converged $snapshot.Converged | Should -Be 0
     }
 
     It 'Reports unmeasured end to end when login is visible, database principals not visible' {
         Reset-E2EDriftSeam
         $script:e2eDatabaseVisibility = 0
         $snapshot = Get-DriftSnapshot -MaxStateAgeSeconds 300
-        $snapshot.Converged | Should -Be $false
+        $snapshot.Converged | Should -Be $true
         $snapshot.SqlAccess[0].Access | Should -Be 'Unmeasured'
         $snapshot.SqlAccess[0].Access | Should -Not -Be 'UserMissing'
         $snapshot.SqlAccess[0].Access | Should -Not -Be 'RoleIncomplete'
@@ -341,11 +416,8 @@ Describe 'drift SQL access: end to end through Get-DriftSnapshot' {
         $snapshot.SqlAccess[0].Reason | Should -Match 'database principals'
         $snapshot.SqlAccess[0].Reason | Should -Match 'VIEW DEFINITION'
         @($snapshot.SqlAccess[0].RemediationSql).Count | Should -Be 0
-        $snapshot.Notes -join "`n" | Should -Match 'database principals'
-        $snapshot.Notes -join "`n" | Should -Match 'unknown is not healthy'
-        $snapshot.Notes -join "`n" | Should -Not -Match 'no user in the OMP database'
-        $snapshot.Notes -join "`n" | Should -Not -Match 'missing database role membership'
-        Get-DriftExitCode -Converged $snapshot.Converged | Should -Be 2
+        $snapshot.Notes.Count | Should -Be 0
+        Get-DriftExitCode -Converged $snapshot.Converged | Should -Be 0
     }
 
     It 'Reports two apps sharing one pool account exactly once' {
@@ -397,11 +469,11 @@ Describe 'drift SQL access: end to end through Get-DriftSnapshot' {
         Reset-E2EDriftSeam
         $script:e2ePoolIdentities = @{}
         $snapshot = Get-DriftSnapshot -MaxStateAgeSeconds 300
-        $snapshot.Converged | Should -Be $false
+        $snapshot.Converged | Should -Be $true
         @($snapshot.SqlAccess).Count | Should -Be 1
         $snapshot.SqlAccess[0].Access | Should -Be 'Unmeasured'
         $snapshot.SqlAccess[0].Account | Should -Be ''
-        $snapshot.Notes -join "`n" | Should -Match 'unknown is not healthy'
+        $snapshot.Notes.Count | Should -Be 0
     }
 }
 
@@ -596,11 +668,8 @@ Describe 'drift SQL access: account check and merge' {
         $check.Reason | Should -Match 'VIEW DEFINITION'
         @($check.RemediationSql).Count | Should -Be 0
         $merged = Merge-SqlAccess -Converged $true -Notes @() -SqlAccess @($check)
-        $merged.Converged | Should -Be $false
-        $merged.Notes -join "`n" | Should -Match 'database principals'
-        $merged.Notes -join "`n" | Should -Match 'unknown is not healthy'
-        $merged.Notes -join "`n" | Should -Not -Match 'no user in the OMP database'
-        $merged.Notes -join "`n" | Should -Not -Match 'missing database role membership'
+        $merged.Converged | Should -Be $true
+        $merged.Notes.Count | Should -Be 0
     }
 
     It 'Reports Unmeasured without claiming anything when the caller cannot see principals' {
@@ -610,12 +679,9 @@ Describe 'drift SQL access: account check and merge' {
         $check.LoginPresent | Should -Be $null
         @($check.RemediationSql).Count | Should -Be 0
         $merged = Merge-SqlAccess -Converged $true -Notes @('earlier note') -SqlAccess @($check)
-        $merged.Converged | Should -Be $false
-        $merged.Notes -join "`n" | Should -Match 'could not be verified'
-        $merged.Notes -join "`n" | Should -Match 'unknown is not healthy'
-        $merged.Notes -join "`n" | Should -Match 'earlier note'
-        $merged.Notes -join "`n" | Should -Match 'VIEW ANY DEFINITION'
-        $merged.Notes -join "`n" | Should -Not -Match 'has no SQL Server login'
-        Get-DriftExitCode -Converged $merged.Converged | Should -Be 2
+        $merged.Converged | Should -Be $true
+        $merged.Notes | Should -Be @('earlier note')
+        $check.Reason | Should -Match 'VIEW ANY DEFINITION'
+        Get-DriftExitCode -Converged $merged.Converged | Should -Be 0
     }
 }

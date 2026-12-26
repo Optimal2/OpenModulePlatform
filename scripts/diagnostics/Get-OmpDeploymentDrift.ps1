@@ -84,8 +84,7 @@
 # ALTER ROLE ... ADD MEMBER [x];). This check only READS: it never executes
 # CREATE LOGIN, CREATE USER, ALTER ROLE or GRANT. A check that cannot be made
 # -- for example, neither server nor database principals are visible --
-# is UNMEASURED, never fine and never missing, and
-# counts against convergence like every other unknown.
+# is UNMEASURED and displayed for information only.
 [CmdletBinding()]
 param(
     [string]$Server = 'localhost',
@@ -113,6 +112,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/DeploymentDiagnostics.ps1"
 
 function Open-Connection {
     $conn = New-Object System.Data.SqlClient.SqlConnection
@@ -762,7 +762,26 @@ function Get-WebAppSqlAccess {
             }
             continue
         }
-        $check = Get-SqlAccountAccess -Connection $Connection -AccountName $first.Account -CanSeeServerPrincipals $canSee
+        try {
+            $check = Get-SqlAccountAccess -Connection $Connection -AccountName $first.Account -CanSeeServerPrincipals $canSee
+        }
+        catch {
+            # ExecuteScalar wraps SqlException. Never expose the provider message.
+            $exception = $_.Exception
+            $reason = 'SQL access check failed.'
+            while ($exception) {
+                if ($exception.PSObject.Properties['Number'] -and $exception.Number -is [int]) {
+                    $reason = "SQL access check failed (SQL error $($exception.Number))."
+                    break
+                }
+                $exception = $exception.InnerException
+            }
+            $check = [pscustomobject]@{
+                Account = $first.Account; Access = 'Unmeasured'; Reason = $reason
+                LoginPresent = $null; UserPresent = $null; IsReader = $null; IsWriter = $null
+                RemediationSql = @()
+            }
+        }
         $records += [pscustomobject]@{
             Account = $check.Account; Kind = $first.Kind; Access = $check.Access
             HostKeys = $hostKeys; AppInstanceKeys = $appKeys; PoolNames = $pools
@@ -775,10 +794,8 @@ function Get-WebAppSqlAccess {
     return @($records | Sort-Object Account)
 }
 
-# Folds SQL access into the convergence verdict. Ok changes nothing; any
-# missing login, missing user or missing role membership fails the gate, and
-# Unmeasured fails it as unknown (a gate that cannot verify access must not
-# pass it). Returns @{ Converged; Notes }.
+# Only measured deficiencies affect convergence. The SQL access table
+# retains unmeasured accounts and their reasons.
 function Merge-SqlAccess {
     param(
         [bool]$Converged,
@@ -788,7 +805,7 @@ function Merge-SqlAccess {
     $merged = $Converged
     $mergedNotes = @($Notes)
     foreach ($entry in @($SqlAccess)) {
-        if ($entry.Access -eq 'Ok') {
+        if ($entry.Access -in 'Ok', 'Unmeasured') {
             continue
         }
         $merged = $false
@@ -811,6 +828,23 @@ function Merge-SqlAccess {
         }
     }
     return [pscustomobject]@{ Converged = $merged; Notes = $mergedNotes }
+}
+
+function Merge-DeploymentDiagnostics {
+    param($Row)
+    if (-not $Row.AppDiagnostics -or $Row.AppDiagnostics -is [DBNull]) { return }
+    $buckets = 'Failed', 'Warnings', 'Pending', 'InSync', 'Unclassified'
+    foreach ($app in (ConvertFrom-Json -InputObject $Row.AppDiagnostics)) {
+        $bucket = $buckets[$app.Rank]
+        $diagnostic = Resolve-DeploymentDiagnostic $bucket $app.LastWarning
+        if ($diagnostic.Status -eq 'Warning' -and $bucket -ne 'Warnings') {
+            $Row.$bucket--
+            $Row.Warnings++
+        }
+        foreach ($line in $diagnostic.Information) {
+            '{0} / {1}: {2}' -f $Row.HostKey, $app.AppInstanceKey, $line
+        }
+    }
 }
 
 function Get-DriftSnapshot {
@@ -893,7 +927,7 @@ WITH DesiredTemplateApps AS
 ),
 ResolvedApps AS
 (
-    SELECT desired.HostId, desired.DesiredArtifactId, desired.DesiredPackageType,
+    SELECT desired.HostId, desired.AppInstanceKey, desired.DesiredArtifactId, desired.DesiredPackageType,
            appInstance.AppInstanceId, appInstance.ArtifactId AS MaterializedArtifactId,
            state.ArtifactId AS RuntimeArtifactId, state.DeploymentState,
            state.LastCheckedUtc, state.LastAppliedUtc, state.LastError,
@@ -926,11 +960,10 @@ ResolvedApps AS
 -- the two scripts must classify the same row the same way.
 Classified AS
 (
-    SELECT HostId, LastCheckedUtc, LastAppliedUtc,
+    SELECT HostId, AppInstanceKey, LastWarning, LastCheckedUtc, LastAppliedUtc,
            CASE
                WHEN DeploymentState = 3 OR LastError IS NOT NULL OR DesiredProvisioningState = 3 THEN 0
-               WHEN DeploymentState = 4 OR HasIdentityWarning = 1 OR DesiredProvisioningState = 4
-                    OR LastWarning IS NOT NULL THEN 1
+               WHEN DeploymentState = 4 OR HasIdentityWarning = 1 OR DesiredProvisioningState = 4 THEN 1
                WHEN AppInstanceId IS NULL
                     OR (DesiredPackageType IN (N'web-app', N'service-app') AND RuntimeArtifactId IS NULL)
                     OR DeploymentState = 0
@@ -959,6 +992,10 @@ Aggregated AS
     GROUP BY HostId
 )
 SELECT h.HostKey,
+       -- Keep the base rank so PowerShell can move only real warnings
+       -- between buckets without losing failures or changing the total.
+       (SELECT c.AppInstanceKey, c.Rank, c.LastWarning FROM Classified c
+        WHERE c.HostId = h.HostId AND c.LastWarning IS NOT NULL FOR JSON PATH) AS AppDiagnostics,
        ISNULL(aggregated.DesiredAppCount, 0) AS DesiredApps,
        ISNULL(aggregated.InSyncAppCount, 0) AS InSync,
        ISNULL(aggregated.PendingAppCount, 0) AS Pending,
@@ -1533,6 +1570,7 @@ ORDER BY HostKey, AppInstanceKey;
         # answering "Converged" to that is answering a question nobody asked. The old code
         # started at $true and only ever cleared it, so checking nothing passed (R7-G11).
         $converged = $summary.Rows.Count -gt 0
+        $information = @()
         $notes = @()
         if ($summary.Rows.Count -eq 0) {
             $notes += 'No enabled host matched the query; nothing was checked, so convergence is unknown.'
@@ -1547,6 +1585,7 @@ ORDER BY HostKey, AppInstanceKey;
         }
 
         foreach ($row in $summary.Rows) {
+            $information += @(Merge-DeploymentDiagnostics $row)
             $rowHostKey = [string]$row.HostKey
             $desiredApps = [int]$row.DesiredApps
             $inSyncApps = [int]$row.InSync
@@ -1622,6 +1661,7 @@ ORDER BY HostKey, AppInstanceKey;
             Converged  = $converged
             MaxStateAgeSeconds = $MaxStateAgeSeconds
             Notes      = $notes
+            Information = $information
             Hosts      = @($summary | Select-Object HostKey, DesiredApps, InSync, Pending, Failed, Warnings, Unclassified, HostAgentDesired, HostAgentCurrent, HostAgentUpgradePending, HostAgentDesiredMissing, HostAgentLastSeenUtc, HostAgentAgeSeconds, OldestAppStateAgeSeconds)
             ArtifactIssues = @($artifacts | Select-Object HostKey, PackageType, TargetName, Version, ProvisioningState, LastError, UpdatedUtc)
             # R12-F8. Emitted whether or not anything is wrong, so the reader can see
@@ -1656,6 +1696,9 @@ function Write-Snapshot {
     Write-Host ("Converged: {0}   ({1}, state freshness limit {2} s)" -f $Snapshot.Converged, $Snapshot.CheckedUtc, $Snapshot.MaxStateAgeSeconds)
     foreach ($note in $Snapshot.Notes) {
         Write-Warning $note
+    }
+    foreach ($line in $Snapshot.Information) {
+        Write-Host "Information: $line"
     }
     Write-Host ''
     $Snapshot.Hosts | Format-Table HostKey, DesiredApps, InSync, Pending, Failed, Warnings, Unclassified, HostAgentDesired, HostAgentCurrent, HostAgentUpgradePending, HostAgentAgeSeconds, OldestAppStateAgeSeconds -AutoSize | Out-String -Width 240 | Write-Host
@@ -1741,7 +1784,7 @@ while ($true) {
         }
         $artifactCount = $snapshot.ArtifactIssues.Count
         $workerCount = $snapshot.WorkerIssues.Count
-        $sqlAccessCount = @($snapshot.SqlAccess | Where-Object { $_ -and ($_.Access -ne 'Ok') }).Count
+        $sqlAccessCount = @($snapshot.SqlAccess | Where-Object { $_ -and ($_.Access -notin 'Ok', 'Unmeasured') }).Count
         Write-Host ("Waiting... apps not in sync: {0}, artifact issues: {1}, worker issues: {2}, SQL access issues: {3}" -f $outstanding, $artifactCount, $workerCount, $sqlAccessCount)
     }
     Start-Sleep -Seconds $PollSeconds

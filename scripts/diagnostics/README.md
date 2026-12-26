@@ -64,15 +64,23 @@ once, listing the apps) with one `SqlAccess` record per account carrying
 `RoleIncomplete`, `Unmeasured`), the using apps and pools, the individual
 findings, the remediation SQL, and a fixed-sentence reason. `LoginMissing`,
 `UserMissing` and `RoleIncomplete` fail convergence. A check that cannot be
-made is `Unmeasured` -- never fine and never missing -- and fails convergence
-as unknown:
+made is `Unmeasured`. It remains visible in `SqlAccess` with its reason and
+no remediation SQL. It neither confirms access nor affects convergence.
+Examples include the following conditions.
 
+- a lookup fails for one account. The reason includes the SQL error number
+  when available, and checks continue for the other accounts.
 - the caller cannot read server principals (needs `VIEW ANY DEFINITION` or
   `sysadmin`/`securityadmin` membership; without it a missing login is
   indistinguishable from an invisible one, so nothing is claimed);
 - the pool identity cannot be read on this machine (run the script on the web
   host, where the IIS `WebAdministration` module sees the pools; anywhere else
   those accounts stay unverified).
+
+Keep `DeploymentDiagnostics.ps1` beside both deployment scripts. They report
+stored `SqlAccess.Unmeasured` lines with one or two string parameters under
+`Information` in JSON and separately in console output. Other warning lines
+still count as warnings. Failures take precedence.
 
 ```powershell
 .\Get-OmpDeploymentDrift.ps1

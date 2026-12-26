@@ -68,9 +68,18 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$conn = New-Object System.Data.SqlClient.SqlConnection
-$conn.ConnectionString = "Server=$Server;Database=$Database;Integrated Security=True;Encrypt=False"
-$conn.Open()
+. "$PSScriptRoot/DeploymentDiagnostics.ps1"
+
+function Resolve-AppDeploymentDetail {
+    param($Row)
+    $diagnostic = Resolve-DeploymentDiagnostic $Row.Status $Row.LastWarning
+    $Row.Status = $diagnostic.Status
+    if ($Row.LastError -is [DBNull] -or $null -eq $Row.LastError) {
+        $Row.LastError = $diagnostic.Warnings
+    }
+    $Row | Select-Object -Property * -ExcludeProperty LastWarning |
+        Add-Member -NotePropertyName Information -NotePropertyValue $diagnostic.Information -PassThru
+}
 
 function Invoke-DetailQuery {
     param($Connection, [string]$Sql)
@@ -83,6 +92,10 @@ function Invoke-DetailQuery {
     Write-Output $table -NoEnumerate
 }
 
+if ($MyInvocation.InvocationName -eq '.') { return }
+$conn = New-Object System.Data.SqlClient.SqlConnection
+$conn.ConnectionString = "Server=$Server;Database=$Database;Integrated Security=True;Encrypt=False"
+$conn.Open()
 try {
     # The identity-check column only exists on newer schemas. Probing for it
     # keeps the script usable against a host that has not been migrated yet,
@@ -185,11 +198,10 @@ Classified AS
            DesiredPackageType AS PackageType,
            DesiredVersion,
            ISNULL(RuntimeVersion, N'-') AS RuntimeVersion,
-           COALESCE(LastError, LastWarning) AS LastError, LastCheckedUtc,
+           LastError, LastWarning, LastCheckedUtc,
            CASE
                WHEN DeploymentState = 3 OR LastError IS NOT NULL OR DesiredProvisioningState = 3 THEN 0
-               WHEN DeploymentState = 4 OR HasIdentityWarning = 1 OR DesiredProvisioningState = 4
-                    OR LastWarning IS NOT NULL THEN 1
+               WHEN DeploymentState = 4 OR HasIdentityWarning = 1 OR DesiredProvisioningState = 4 THEN 1
                WHEN AppInstanceId IS NULL
                     OR (DesiredPackageType IN (N'web-app', N'service-app') AND RuntimeArtifactId IS NULL)
                     OR DeploymentState = 0
@@ -203,9 +215,8 @@ SELECT HostKey, ModuleInstanceKey, AppKey, AppInstanceKey, WorkerInstanceKey, Pa
        DesiredVersion, RuntimeVersion,
        CASE Rank WHEN 0 THEN 'Failed' WHEN 1 THEN 'Warning' WHEN 2 THEN 'Pending'
                  WHEN 3 THEN 'InSync' ELSE 'Unknown' END AS Status,
-       LastError, LastCheckedUtc
+       LastError, LastWarning, LastCheckedUtc
 FROM Classified
-$(if ($PendingOnly) { 'WHERE Rank <> 3' })
 ORDER BY HostKey, Rank, ModuleInstanceKey, AppKey, AppInstanceKey;
 "@
 
@@ -583,7 +594,13 @@ ORDER BY h.HostKey, a.PackageType, a.TargetName, r.RequirementKey;
         # applied here instead of in its WHERE clause.
         $requirementRows = @($requirementRows | Where-Object { $_.Status -ne 'InSync' })
     }
-    $rows = @($appTable | Select-Object $selectColumns) + @($workerTable | Select-Object $selectColumns) + $requirementRows
+    # Apply PendingOnly after promoting real warnings, even on otherwise in-sync apps.
+    $order = @{ Failed = 0; Warning = 1; Pending = 2; InSync = 3; Unknown = 4 }
+    $appRows = @($appTable | Select-Object ($selectColumns + 'LastWarning') |
+        ForEach-Object { Resolve-AppDeploymentDetail $_ } |
+        Where-Object { -not $PendingOnly -or $_.Status -ne 'InSync' } |
+        Sort-Object HostKey, { $order[$_.Status] }, ModuleInstanceKey, AppKey, AppInstanceKey)
+    $rows = $appRows + @($workerTable | Select-Object $selectColumns) + $requirementRows
 
     if ($Json) {
         [pscustomobject]@{
@@ -597,8 +614,8 @@ ORDER BY h.HostKey, a.PackageType, a.TargetName, r.RequirementKey;
             # An empty table means two very different things, and saying which
             # matters: with -PendingOnly it is good news, without it the host
             # filter matched nothing.
-            if ($PendingOnly) { Write-Host 'Inga appar väntar, misslyckades eller varnar. Allt är i synk.' }
-            else { Write-Warning "Inga appar hittades$(if ($HostKey) { " för HostKey '$HostKey'" }). Stämmer värdnamnet?" }
+            if ($PendingOnly) { Write-Host 'No pending, failed or warning apps. All in sync.' }
+            else { Write-Warning "No apps found$(if ($HostKey) { " for HostKey '$HostKey'" }). Check the host name." }
         }
         else {
             # -Width 240: piped into a file or another command the console defaults to
@@ -611,11 +628,16 @@ ORDER BY h.HostKey, a.PackageType, a.TargetName, r.RequirementKey;
             }
             if (@($rows | Where-Object { $_.RuntimeVersion -eq 'unknown' }).Count -gt 0) {
                 Write-Host ''
-                Write-Host "  RuntimeVersion 'unknown' betyder att den körande versionen inte gick att läsa -- se raden i LastError nedan. Den räknas aldrig som att versionen stämmer." -ForegroundColor Yellow
+                Write-Host "  RuntimeVersion 'unknown' means the running version could not be read. See LastError below. It never counts as a match." -ForegroundColor Yellow
             }
             if (@($rows | Where-Object { $_.PackageType -eq 'channel-type' }).Count -gt 0) {
                 Write-Host ''
-                Write-Host "  channel-type-raderna visar vad HostAgenten har provisionerat på värden, inte vad en kanalprocess har laddat. Det är den starkaste utsagan omp kan göra om en kanaltyp." -ForegroundColor Yellow
+                Write-Host "  Channel-type rows show what HostAgent provisioned on the host. The version loaded by a channel process is unknown." -ForegroundColor Yellow
+            }
+            foreach ($app in $appRows) {
+                foreach ($line in $app.Information) {
+                    Write-Host ("  Information: {0} / {1}: {2}" -f $app.HostKey, $app.AppInstanceKey, $line)
+                }
             }
             # LastError comes from a DataTable, so a SQL NULL arrives as
             # [DBNull]::Value -- which PowerShell treats as TRUE. Testing the
