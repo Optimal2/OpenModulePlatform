@@ -12,8 +12,8 @@ Pester tests for the SQL-access check in scripts/diagnostics/Get-OmpDeploymentDr
 A web app whose pool account has no SQL login used to report in sync: the
 drift script never looked at server principals. These suites dot-source the
 shipping script -- its tail runs nothing when dot-sourced -- and prove the
-four states (login present, login missing, database user missing, principals
-not readable) plus shared-identity reporting, with the SQL and IIS lookups
+SQL-access states (including login missing, database user missing, server or
+database principals not readable) plus shared-identity reporting, with the SQL and IIS lookups
 mocked. OMP_DRIFT_SCRIPT_PATH may point the suites at another copy of the
 drift script (the red/green proof runs them against the pre-change script);
 it defaults to the repository copy.
@@ -124,6 +124,7 @@ Describe 'drift SQL access: end to end through Get-DriftSnapshot' {
 
         function Reset-E2EDriftSeam {
             $script:e2eVisibility = 1
+            $script:e2eDatabaseVisibility = 1
             $script:e2eLoginPresent = $true
             $script:e2eUserPresent = $true
             $script:e2eReader = $true
@@ -165,6 +166,7 @@ Describe 'drift SQL access: end to end through Get-DriftSnapshot' {
             if ($Sql -like '*COL_LENGTH*') { return 1 }
             if ($Sql -like '*OBJECT_ID*') { return 1 }
             if ($Sql -like '*VIEW ANY DEFINITION*') { return $script:e2eVisibility }
+            if ($Sql -like "*'DATABASE', 'VIEW DEFINITION'*") { return $script:e2eDatabaseVisibility }
             if ($Sql -like '*SUSER_ID*') {
                 if ($script:e2eLoginPresent) { return 1 }
                 return [System.DBNull]::Value
@@ -255,6 +257,26 @@ Describe 'drift SQL access: end to end through Get-DriftSnapshot' {
         Get-DriftExitCode -Converged $snapshot.Converged | Should -Be 2
     }
 
+    It 'Reports unmeasured end to end when login is visible, database principals not visible' {
+        Reset-E2EDriftSeam
+        $script:e2eDatabaseVisibility = 0
+        $snapshot = Get-DriftSnapshot -MaxStateAgeSeconds 300
+        $snapshot.Converged | Should -Be $false
+        $snapshot.SqlAccess[0].Access | Should -Be 'Unmeasured'
+        $snapshot.SqlAccess[0].Access | Should -Not -Be 'UserMissing'
+        $snapshot.SqlAccess[0].Access | Should -Not -Be 'RoleIncomplete'
+        $snapshot.SqlAccess[0].LoginPresent | Should -Be $true
+        $snapshot.SqlAccess[0].UserPresent | Should -Be $null
+        $snapshot.SqlAccess[0].Reason | Should -Match 'database principals'
+        $snapshot.SqlAccess[0].Reason | Should -Match 'VIEW DEFINITION'
+        @($snapshot.SqlAccess[0].RemediationSql).Count | Should -Be 0
+        $snapshot.Notes -join "`n" | Should -Match 'database principals'
+        $snapshot.Notes -join "`n" | Should -Match 'unknown is not healthy'
+        $snapshot.Notes -join "`n" | Should -Not -Match 'no user in the OMP database'
+        $snapshot.Notes -join "`n" | Should -Not -Match 'missing database role membership'
+        Get-DriftExitCode -Converged $snapshot.Converged | Should -Be 2
+    }
+
     It 'Reports two apps sharing one pool account exactly once' {
         Reset-E2EDriftSeam
         $script:e2eIdentity = New-DriftSqlAccessIdentityTable -Rows @(
@@ -325,9 +347,11 @@ Describe 'drift SQL access: account check and merge' {
         $script:checkUserPresent = $true
         $script:checkIsReader = $true
         $script:checkIsWriter = $true
+        $script:checkDatabaseVisibility = $true
 
         function Invoke-SqlScalar {
             param($Connection, [string]$Sql, [hashtable]$Parameters)
+            if ($Sql -like "*'DATABASE', 'VIEW DEFINITION'*") { return $script:checkDatabaseVisibility }
             if ($Sql -like '*SUSER_ID*') {
                 if ($script:checkLoginPresent) { return 1 }
                 return [System.DBNull]::Value
@@ -346,6 +370,10 @@ Describe 'drift SQL access: account check and merge' {
             }
             throw "unexpected scalar query in test: $Sql"
         }
+    }
+
+    BeforeEach {
+        $script:checkDatabaseVisibility = $true
     }
 
     It 'Reports Ok when the login, user and roles are all present' {
@@ -406,6 +434,31 @@ Describe 'drift SQL access: account check and merge' {
         $check.RemediationSql -join "`n" | Should -Not -Match 'CREATE USER'
         $merged = Merge-SqlAccess -Converged $true -Notes @() -SqlAccess @($check)
         $merged.Converged | Should -Be $false
+    }
+
+    It 'Reports Unmeasured when login visible, database principals not visible' {
+        $script:checkLoginPresent = $true
+        $script:checkUserPresent = $false
+        $script:checkIsReader = $false
+        $script:checkIsWriter = $false
+        $script:checkDatabaseVisibility = $false
+        $check = Get-SqlAccountAccess -Connection $null -AccountName 'CONTOSO\svc-webapp' -CanSeeServerPrincipals $true
+        $check.Access | Should -Be 'Unmeasured'
+        $check.Access | Should -Not -Be 'UserMissing'
+        $check.Access | Should -Not -Be 'RoleIncomplete'
+        $check.LoginPresent | Should -Be $true
+        $check.UserPresent | Should -Be $null
+        $check.IsReader | Should -Be $null
+        $check.IsWriter | Should -Be $null
+        $check.Reason | Should -Match 'database principals'
+        $check.Reason | Should -Match 'VIEW DEFINITION'
+        @($check.RemediationSql).Count | Should -Be 0
+        $merged = Merge-SqlAccess -Converged $true -Notes @() -SqlAccess @($check)
+        $merged.Converged | Should -Be $false
+        $merged.Notes -join "`n" | Should -Match 'database principals'
+        $merged.Notes -join "`n" | Should -Match 'unknown is not healthy'
+        $merged.Notes -join "`n" | Should -Not -Match 'no user in the OMP database'
+        $merged.Notes -join "`n" | Should -Not -Match 'missing database role membership'
     }
 
     It 'Reports Unmeasured without claiming anything when the caller cannot see principals' {

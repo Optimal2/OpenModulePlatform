@@ -547,12 +547,23 @@ $workerVersionProbeSqlSummary = "SELECT CASE WHEN COL_LENGTH('omp.AppInstanceRun
 # without VIEW ANY DEFINITION (or sysadmin/securityadmin) the login check
 # cannot answer and must report UNMEASURED instead of missing.
 $principalVisibilitySql = "SELECT CASE WHEN HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW ANY DEFINITION') = 1 OR IS_SRVROLEMEMBER(N'sysadmin') = 1 OR IS_SRVROLEMEMBER(N'securityadmin') = 1 THEN 1 ELSE 0 END"
+$databasePrincipalVisibilitySql = "SELECT CASE WHEN HAS_PERMS_BY_NAME(NULL, 'DATABASE', 'VIEW DEFINITION') = 1 OR IS_ROLEMEMBER(N'db_owner') = 1 THEN 1 ELSE 0 END"
 
 # Whether the caller can see all server principals. Only the visibility
 # answer travels through here so Pester suites can mock one seam.
 function Test-SqlServerPrincipalVisibility {
     param($Connection)
     $raw = Invoke-SqlScalar -Connection $Connection -Sql $principalVisibilitySql
+    $value = Get-NullableInt $raw
+    return ($null -ne $value) -and ($value -eq 1)
+}
+
+# DATABASE_PRINCIPAL_ID and IS_ROLEMEMBER also hide principals from callers
+# without database-level visibility. Keep this as one mockable seam, matching
+# the server-principal gate and the installer/HostAgent read-only probes.
+function Test-SqlDatabasePrincipalVisibility {
+    param($Connection)
+    $raw = Invoke-SqlScalar -Connection $Connection -Sql $databasePrincipalVisibilitySql
     $value = Get-NullableInt $raw
     return ($null -ne $value) -and ($value -eq 1)
 }
@@ -584,6 +595,14 @@ function Get-SqlAccountAccess {
     }
     $loginRaw = Invoke-SqlScalar -Connection $Connection -Sql 'SELECT SUSER_ID(@account)' -Parameters @{ '@account' = $account }
     $loginPresent = ($null -ne $loginRaw) -and (-not ($loginRaw -is [System.DBNull]))
+    if ($loginPresent -and (-not (Test-SqlDatabasePrincipalVisibility -Connection $Connection))) {
+        return [pscustomobject]@{
+            Account = $account; Access = 'Unmeasured'
+            LoginPresent = $true; UserPresent = $null; IsReader = $null; IsWriter = $null
+            RemediationSql = @()
+            Reason = 'The caller cannot read database principals (VIEW DEFINITION on the database or db_owner membership is required), so the database user and role state cannot be verified -- unknown is not healthy.'
+        }
+    }
     $userRaw = Invoke-SqlScalar -Connection $Connection -Sql 'SELECT DATABASE_PRINCIPAL_ID(@account)' -Parameters @{ '@account' = $account }
     $userPresent = ($null -ne $userRaw) -and (-not ($userRaw -is [System.DBNull]))
     $readerRaw = Invoke-SqlScalar -Connection $Connection -Sql "SELECT ISNULL(IS_ROLEMEMBER(N'db_datareader', @account), 0)" -Parameters @{ '@account' = $account }
