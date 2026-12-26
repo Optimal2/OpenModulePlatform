@@ -50,9 +50,12 @@ Describe 'Deployment drift local SQL Server' {
             $dbo.UserPresent | Should -Be $true
             $dbo.RemediationSql.Count | Should -Be 0
 
+            # Not the server's own service account: IS_ROLEMEMBER cannot resolve
+            # it through Windows and fails with error 15404.
             $login = Invoke-SqlScalar $connection @'
 SELECT TOP (1) name FROM sys.server_principals p
 WHERE type IN ('S','U') AND name NOT LIKE '##%' AND is_disabled = 0
+  AND name NOT LIKE 'NT SERVICE\MSSQL%'
   AND IS_SRVROLEMEMBER('sysadmin', name) = 0
   AND NOT EXISTS (SELECT 1 FROM sys.database_principals d WHERE d.sid = p.sid)
 ORDER BY type, principal_id
