@@ -685,3 +685,19 @@ Describe 'drift SQL access: account check and merge' {
         Get-DriftExitCode -Converged $merged.Converged | Should -Be 0
     }
 }
+
+Describe 'Deployment status SQL ranking' {
+    # The tests above feed a precomputed Rank, so they cannot see the SQL.
+    # LastWarning must not rank a row in SQL: only Resolve-DeploymentDiagnostic
+    # may promote a row, after unmeasured SQL access lines are set aside.
+    It 'Does not rank on LastWarning in <Script>' -ForEach @(
+        @{ Script = 'Get-OmpDeploymentDrift.ps1' }
+        @{ Script = 'Get-OmpAppDeploymentDetail.ps1' }
+    ) {
+        $source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot "../scripts/diagnostics/$Script")
+        $match = [regex]::Match($source, '(?s)Classified AS\s*\(.*?\bEND AS Rank\b')
+        $match.Success | Should -Be $true
+        $match.Value | Should -Match 'LastError IS NOT NULL'
+        $match.Value | Should -Not -Match 'LastWarning\s+IS\s+NOT\s+NULL'
+    }
+}
