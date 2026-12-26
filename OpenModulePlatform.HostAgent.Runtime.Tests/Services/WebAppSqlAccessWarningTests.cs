@@ -118,12 +118,14 @@ public sealed class WebAppSqlAccessWarningTests : IDisposable
         Assert.DoesNotContain("CREATE LOGIN", result.DiagnosticWarningMessage, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task DeployDesiredWebAppsAsync_WhenAccessInPlace_StoresNoSqlAccessWarning()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DeployDesiredWebAppsAsync_WhenAccessInPlace_StoresNoSqlAccessWarning(bool serverVisible)
     {
         var (service, repository, _) = CreateServiceWithProbe((account, _) =>
             Task.FromResult(Observation(account,
-                canSeeServerPrincipals: true, loginExists: true,
+                canSeeServerPrincipals: serverVisible, loginExists: serverVisible ? true : null,
                 canSeeDatabasePrincipals: true, userExists: true,
                 isReader: true, isWriter: true)));
         var descriptor = CreateWebAppDeploymentDescriptor();
@@ -282,20 +284,27 @@ public sealed class WebAppSqlAccessWarningTests : IDisposable
     public async Task DeployDesiredWebAppsAsync_LogsRepeatedProbeFailureOnce()
     {
         var logger = new CountingLogger();
+        var failure = "Probe unavailable";
         var (service, repository, _) = CreateServiceWithProbe((_, _) =>
-            throw new InvalidOperationException("Probe unavailable"), logger);
+            throw new InvalidOperationException(failure), logger);
         var descriptor = CreateWebAppDeploymentDescriptor();
         repository.DesiredWebAppDeployments.Add(descriptor);
 
         await service.DeployDesiredWebAppsAsync(descriptor.HostKey, CancellationToken.None);
         await service.DeployDesiredWebAppsAsync(descriptor.HostKey, CancellationToken.None);
 
-        Assert.Equal(1, logger.SqlAccessWarnings);
+        Assert.Equal(0, logger.SqlAccessWarnings);
+        Assert.Equal(1, logger.SqlAccessInformation);
+
+        failure = "Connection lost";
+        await service.DeployDesiredWebAppsAsync(descriptor.HostKey, CancellationToken.None);
+        Assert.Equal(2, logger.SqlAccessInformation);
     }
 
     private sealed class CountingLogger : ILogger<WebAppDeploymentService>
     {
         public int SqlAccessWarnings { get; private set; }
+        public int SqlAccessInformation { get; private set; }
 
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 
@@ -303,7 +312,11 @@ public sealed class WebAppSqlAccessWarningTests : IDisposable
 
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
-            if (logLevel == LogLevel.Warning && formatter(state, exception).Contains("SQL database access", StringComparison.Ordinal))
+            if (!formatter(state, exception).Contains("SQL database access", StringComparison.Ordinal))
+                return;
+            if (logLevel == LogLevel.Information)
+                SqlAccessInformation++;
+            if (logLevel == LogLevel.Warning)
             {
                 SqlAccessWarnings++;
             }

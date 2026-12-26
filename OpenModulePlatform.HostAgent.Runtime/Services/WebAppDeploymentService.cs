@@ -26,6 +26,7 @@ public sealed class WebAppDeploymentService
     private readonly IOmpHostArtifactRepository _repository;
     private readonly HostAgentCredentialStoreService _credentialStore;
     private readonly ILogger<WebAppDeploymentService> _logger;
+    private readonly WebAppSqlAccessWarningLogGate _sqlAccessLog = new();
     private readonly Func<HostAgentSettings, WebAppDeploymentDescriptor, string?, CancellationToken, Task> _deploymentHealthCheck;
     private readonly ISqlConnectionFactory? _sqlConnections;
     private readonly Func<string, CancellationToken, Task<WebAppSqlAccessObservation>>? _sqlAccessProbe;
@@ -40,10 +41,6 @@ public sealed class WebAppDeploymentService
     private readonly ConcurrentDictionary<Guid, (int ArtifactId, string Version)> _carriedHostOwnedKeyArtifacts = new();
     // The content each app instance has in place without a confirmed readiness answer.
     private readonly ConcurrentDictionary<Guid, (int ArtifactId, string SourceLocalPath, string? ContentSha256, string TargetPath, string? RuntimeName)> _unconfirmedReadiness = new();
-    // The SQL-access warning last logged per runtime account. The check runs every
-    // deployment cycle; log again only when the finding changes. LastWarning is
-    // still stored every cycle.
-    private readonly ConcurrentDictionary<string, string> _loggedSqlAccessWarnings = new(StringComparer.OrdinalIgnoreCase);
 
     public WebAppDeploymentService(
         IOptionsMonitor<HostAgentSettings> settings,
@@ -851,18 +848,18 @@ public sealed class WebAppDeploymentService
                 // remote, and an unknown pool leaves nothing to check: no verifiable
                 // login, so record unmeasured, never ok.
                 var label = string.IsNullOrWhiteSpace(identity.UserName) ? poolName : identity.UserName.Trim();
-                return WebAppSqlAccessCheck.ToWarning(new WebAppSqlAccessFinding(
+                return _sqlAccessLog.Observe(_logger, deployment, WebAppSqlAccessCheck.ToWarning(new WebAppSqlAccessFinding(
                     string.IsNullOrWhiteSpace(label) ? deployment.AppInstanceKey : label,
                     WebAppSqlAccessState.NotReadable,
                     $"Database access for '{label}' could not be verified: the runtime account is a built-in "
                         + "service identity or an unknown pool, so there is no checkable SQL Server login. "
                         + "Treated as unmeasured, not as ok.",
-                    WebAppSqlAccessCause.IdentityNotResolved))?.ToStoredString();
+                    WebAppSqlAccessCause.IdentityNotResolved)));
             }
 
             if (cache is not null && cache.TryGetValue(account, out var cached))
             {
-                return cached?.ToStoredString();
+                return _sqlAccessLog.Observe(_logger, deployment, cached);
             }
 
             if (_sqlAccessProbe is null && _sqlConnections is null)
@@ -879,54 +876,20 @@ public sealed class WebAppDeploymentService
                 cache[account] = warning;
             }
 
-            if (warning is null)
-            {
-                _loggedSqlAccessWarnings.TryRemove(account, out _);
-            }
-            else if (IsNewSqlAccessWarning(account, warning.ToStoredString()))
-            {
-                _logger.LogWarning(
-                    "Web app SQL database access warning. AppInstanceId={AppInstanceId}, ArtifactId={ArtifactId}, Warning={Warning}",
-                    deployment.AppInstanceId,
-                    deployment.ArtifactId,
-                    warning.Message);
-            }
-
-            return warning?.ToStoredString();
+            return _sqlAccessLog.Observe(_logger, deployment, warning);
         }
         catch (Exception ex)
         {
             // The check is advisory: a probe failure must not fail a deployment
             // that just succeeded. Record unmeasured so the gap stays visible
             // until the next cycle re-checks it.
-            if (IsNewSqlAccessWarning(account ?? deployment.AppInstanceKey, $"{ex.GetType().FullName}: {ex.Message}"))
-            {
-                _logger.LogWarning(
-                    ex,
-                    "Web app SQL database access could not be verified. AppInstanceId={AppInstanceId}, ArtifactId={ArtifactId}",
-                    deployment.AppInstanceId,
-                    deployment.ArtifactId);
-            }
-
-            return WebAppSqlAccessCheck.ToWarning(new WebAppSqlAccessFinding(
+            return _sqlAccessLog.Observe(_logger, deployment, WebAppSqlAccessCheck.ToWarning(new WebAppSqlAccessFinding(
                 account ?? deployment.AppInstanceKey,
                 WebAppSqlAccessState.NotReadable,
                 "Database access for the web app runtime account could not be verified: the SQL probe failed. "
                     + "Treated as unmeasured, not as ok.",
-                WebAppSqlAccessCause.ProbeFailed))?.ToStoredString();
+                WebAppSqlAccessCause.ProbeFailed)), ex);
         }
-    }
-
-    private bool IsNewSqlAccessWarning(string key, string warning)
-    {
-        if (_loggedSqlAccessWarnings.TryGetValue(key, out var logged)
-            && string.Equals(logged, warning, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        _loggedSqlAccessWarnings[key] = warning;
-        return true;
     }
 
     private async Task<WebAppSqlAccessObservation> ProbeSqlAccessAsync(string account, CancellationToken cancellationToken)
@@ -947,7 +910,7 @@ public sealed class WebAppDeploymentService
             canSeeDatabasePrincipals ? !reader.IsDBNull(3) : null,
             reader.GetInt32(4) == 1,
             reader.GetInt32(5) == 1,
-            reader.IsDBNull(6) ? null : reader.GetString(6));
+            canSeeDatabasePrincipals && !reader.IsDBNull(3) ? reader.GetString(3) : null);
     }
 
     /// <summary>

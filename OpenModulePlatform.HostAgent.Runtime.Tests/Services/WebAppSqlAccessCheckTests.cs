@@ -20,6 +20,16 @@ public sealed class WebAppSqlAccessCheckTests
         Assert.Null(WebAppSqlAccessCheck.ToWarning(finding));
     }
 
+    [Theory]
+    [InlineData(true, true, WebAppSqlAccessState.Ok)]
+    [InlineData(true, false, WebAppSqlAccessState.RoleMissing)]
+    [InlineData(false, false, WebAppSqlAccessState.UserMissing)]
+    public void Visible_database_decides_when_login_is_hidden(bool user, bool writer, WebAppSqlAccessState expected)
+    {
+        var finding = WebAppSqlAccessCheck.Classify(new(Account, false, null, true, user, true, writer));
+        Assert.Equal(expected, finding.State);
+    }
+
     [Fact]
     public void Classify_LoginMissing_ReturnsLoginMissing()
     {
@@ -90,15 +100,44 @@ public sealed class WebAppSqlAccessCheckTests
         Assert.Equal(string.Empty, WebAppSqlAccessCheck.BuildRemediationSql(Account, finding.State));
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("Mapped]User")]
+    [InlineData("dbo")]
+    public void MissingLogin_UsesVisibleSidMapping(string? user)
+    {
+        var observation = new WebAppSqlAccessObservation(Account, true, false, true, user != null,
+            IsReader: user != null, IsWriter: false, DatabaseUser: user);
+        var warning = WebAppSqlAccessCheck.ToWarning(WebAppSqlAccessCheck.Classify(observation));
+        Assert.NotNull(warning);
+        var sql = warning.Parameters[1];
+        Assert.Contains($"CREATE LOGIN [{Account}]", sql);
+        if (user is null)
+        {
+            Assert.DoesNotContain("IF NOT EXISTS", sql);
+            Assert.Contains($"CREATE USER [{Account}] FOR LOGIN [{Account}]", sql);
+            Assert.Contains($"ALTER ROLE [db_datareader] ADD MEMBER [{Account}]", sql);
+            Assert.Contains($"ALTER ROLE [db_datawriter] ADD MEMBER [{Account}]", sql);
+            return;
+        }
+
+        Assert.DoesNotContain("CREATE USER", sql);
+        Assert.DoesNotContain("db_datareader", sql);
+        if (user == "dbo")
+            Assert.DoesNotContain("ALTER ROLE", sql);
+        else
+            Assert.Contains("ALTER ROLE [db_datawriter] ADD MEMBER [Mapped]]User]", sql);
+    }
+
     [Fact]
-    public void BuildRemediationSql_LoginMissing_PrintsLoginUserAndRoles()
+    public void BuildRemediationSql_LoginMissing_GuardsUnknownUser()
     {
         var sql = WebAppSqlAccessCheck.BuildRemediationSql(Account, WebAppSqlAccessState.LoginMissing);
 
         Assert.Contains("CREATE LOGIN [IIS AppPool\\ExampleApp] FROM WINDOWS;", sql, StringComparison.Ordinal);
-        Assert.Contains("CREATE USER [IIS AppPool\\ExampleApp] FOR LOGIN [IIS AppPool\\ExampleApp];", sql, StringComparison.Ordinal);
-        Assert.Contains("ALTER ROLE [db_datareader] ADD MEMBER [IIS AppPool\\ExampleApp];", sql, StringComparison.Ordinal);
-        Assert.Contains("ALTER ROLE [db_datawriter] ADD MEMBER [IIS AppPool\\ExampleApp];", sql, StringComparison.Ordinal);
+        Assert.Contains($"IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE sid = SUSER_SID(N'{Account}'))", sql);
+        Assert.Contains("CREATE USER", sql);
+        Assert.Contains("ALTER ROLE", sql);
     }
 
     [Fact]
@@ -118,8 +157,10 @@ public sealed class WebAppSqlAccessCheckTests
 
         Assert.DoesNotContain("CREATE LOGIN", sql, StringComparison.Ordinal);
         Assert.DoesNotContain("CREATE USER", sql, StringComparison.Ordinal);
-        Assert.Contains("ALTER ROLE [db_datareader] ADD MEMBER [IIS AppPool\\ExampleApp];", sql, StringComparison.Ordinal);
-        Assert.Contains("ALTER ROLE [db_datawriter] ADD MEMBER [IIS AppPool\\ExampleApp];", sql, StringComparison.Ordinal);
+        Assert.Contains("WHERE sid = @Sid", sql, StringComparison.Ordinal);
+        Assert.Contains("@UserName <> N'dbo'", sql, StringComparison.Ordinal);
+        Assert.Contains("QUOTENAME(@UserName)", sql, StringComparison.Ordinal);
+        Assert.Contains("ALTER ROLE [db_datawriter]", sql, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -128,7 +169,7 @@ public sealed class WebAppSqlAccessCheckTests
         var finding = WebAppSqlAccessCheck.Classify(Observation(
             canSeeServerPrincipals: true, loginExists: true,
             canSeeDatabasePrincipals: true, userExists: true,
-            isReader: true, isWriter: false) with { DatabaseUserName = "Renamed" });
+            isReader: true, isWriter: false) with { DatabaseUser = "Renamed" });
 
         var sql = WebAppSqlAccessCheck.ToWarning(finding)!.Parameters[1];
         Assert.Contains("ALTER ROLE [db_datawriter] ADD MEMBER [Renamed];", sql, StringComparison.Ordinal);

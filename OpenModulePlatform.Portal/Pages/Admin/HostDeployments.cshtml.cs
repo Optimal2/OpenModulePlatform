@@ -365,12 +365,26 @@ public sealed class HostDeploymentsModel : OmpPortalPageModel
     public static bool IsInterestingAppDeployment(HostAppDeploymentStateRow row)
         => row.DeploymentState != 2
            || !string.IsNullOrWhiteSpace(row.LastError)
-           || !string.IsNullOrWhiteSpace(row.LastWarning)
+           || !string.IsNullOrWhiteSpace(HostDeploymentWarningLocalizer.SplitDiagnostics(row.LastWarning).Warnings)
            || string.Equals(row.IdentityCheckStatus, "ManualActionRequired", StringComparison.OrdinalIgnoreCase)
            || string.Equals(row.IdentityCheckStatus, "WaitingForPortalAdminApproval", StringComparison.OrdinalIgnoreCase);
 
-    public string? LocalizeDiagnosticWarning(string? storedWarning)
-        => HostDeploymentWarningLocalizer.Localize(storedWarning, _portalLocalizer);
+    public static string? LocalizeDiagnosticWarning(string? storedWarning, IStringLocalizer localizer)
+        => HostDeploymentWarningLocalizer.Localize(
+            HostDeploymentWarningLocalizer.SplitDiagnostics(storedWarning).Warnings, localizer);
+
+    public static IEnumerable<string> HostSqlInformation(IEnumerable<HostAppDeploymentStateRow> rows, IStringLocalizer localizer)
+    {
+        var entries = rows.SelectMany(row => HostDeploymentWarningLocalizer.SplitDiagnostics(row.LastWarning).Information,
+            (row, info) => new { row.HostId, row.HostKey, row.AppInstanceId, info.Cause, info.Line });
+        foreach (var group in entries.GroupBy(entry => (entry.HostId, entry.Cause)))
+        {
+            var first = group.First();
+            var count = group.Select(entry => entry.AppInstanceId).Distinct().Count();
+            var reason = HostDeploymentWarningLocalizer.Localize(first.Line, localizer);
+            yield return localizer["{0} · Affected apps: {1}. Example: {2}", first.HostKey, count, reason!].Value;
+        }
+    }
 
     public static bool IsInterestingArtifactState(HostArtifactStateRow row)
         => row.ProvisioningState != 2

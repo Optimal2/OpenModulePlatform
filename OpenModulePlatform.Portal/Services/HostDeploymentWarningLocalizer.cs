@@ -31,11 +31,32 @@ public static class HostDeploymentWarningLocalizer
         return string.Join(Environment.NewLine, lines);
     }
 
-    private static string LocalizeLine(string line, IStringLocalizer localizer)
+    public static (string Warnings, List<(string? Cause, string Line)> Information) SplitDiagnostics(string? storedWarning)
+    {
+        List<string> warnings = [];
+        List<(string?, string)> information = [];
+        foreach (var line in (storedWarning ?? "").Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var text = line.TrimEnd('\r');
+            var (code, parameters) = Parse(text);
+            if (code == "SqlAccess.Unmeasured" && parameters.Count is 1 or 2)
+            {
+                information.Add((parameters.ElementAtOrDefault(1), text));
+            }
+            else
+            {
+                warnings.Add(text);
+            }
+        }
+
+        return (string.Join(Environment.NewLine, warnings), information);
+    }
+
+    private static (string? Code, IReadOnlyList<string> Parameters) Parse(string line)
     {
         if (!line.StartsWith('{'))
         {
-            return line;
+            return (null, []);
         }
 
         string? code;
@@ -48,7 +69,7 @@ public static class HostDeploymentWarningLocalizer
                 || !root.TryGetProperty("code", out var codeElement)
                 || codeElement.ValueKind != JsonValueKind.String)
             {
-                return line;
+                return (null, []);
             }
 
             code = codeElement.GetString();
@@ -63,9 +84,15 @@ public static class HostDeploymentWarningLocalizer
         }
         catch (JsonException)
         {
-            return line;
+            return (null, []);
         }
 
+        return (code, parameters);
+    }
+
+    private static string LocalizeLine(string line, IStringLocalizer localizer)
+    {
+        var (code, parameters) = Parse(line);
         return code switch
         {
             "OmpAuth.CookieName.UnexpectedValue" when parameters.Count == 2

@@ -446,24 +446,33 @@ rights can replace a path in that TOCTOU window. `icacls /L` limits traversal of
 a replaced leaf link; it does not prevent replacement of an ancestor directory.
 Deployment-directory ACLs must therefore restrict who can change those paths.
 
-After a web app is deployed (or re-applied), HostAgent checks read-only that
-the Windows account its application pool runs as holds a SQL Server login and
-a user in the OMP database with `db_datareader`/`db_datawriter` membership.
+After a web app is deployed (or re-applied), HostAgent performs a read-only
+SQL access check for the Windows account its application pool runs as.
+HostAgent and the installer match the login SID to the database user, even
+when the names differ. Access is sufficient for `dbo`, members of `db_owner`,
+members of both `db_datareader` and `db_datawriter`, or a `sysadmin` even
+without a database user.
 The account is the configured pool identity (`HostAgent:IisAppPoolUserName` or
 a per-app override), or `IIS AppPool\<pool>` when the pool runs as
-ApplicationPoolIdentity. The probe uses the same visibility gate as the drift
-script: when the HostAgent SQL account cannot read server principals, the
-result is Unmeasured, never ok and never missing. A missing login, missing
+ApplicationPoolIdentity. A visibly missing login takes precedence. When
+server principals are hidden, the probe uses visible database evidence.
+An unresolved check stays Unmeasured. A missing login, missing
 user, or missing role membership is appended to
 `omp.HostAppDeploymentStates.LastWarning` as a structured `SqlAccess.*` line
 (the Portal renders it with the administrator SQL to run); the deployment
 itself still succeeds. HostAgent never creates logins and never grants
-server-level permissions. The database user is found by SID, so an account that
-is mapped to `dbo` (the database owner or a `sysadmin` login) or to a user with
-another name is recognised; `dbo` and `db_owner` count as read and write access.
-Each distinct account is probed once per deployment cycle, and an unchanged
-finding is logged once, not every cycle. No database schema change is involved: the check reuses the existing
+server-level permissions. Each distinct account is probed once per deployment
+cycle. No database schema change is involved: the check reuses the existing
 `LastWarning` column.
+
+HostAgent still reports the current SQL diagnostic on each deployment cycle.
+It logs the first diagnostic per app instance after a restart and logs again
+when the code, parameters, message or underlying exception type or message
+changes. Unmeasured results and the clearing of a previous diagnostic are
+logged at Information level.
+The Portal groups unmeasured checks by host and cause with an affected app
+count and one example. These checks alone do not flag an app for attention
+or establish that SQL access works. Other warnings remain on the app row.
 
 ## Overlay-owned whole files (web apps)
 

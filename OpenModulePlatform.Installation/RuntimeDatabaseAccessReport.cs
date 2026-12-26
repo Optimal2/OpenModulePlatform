@@ -1,3 +1,5 @@
+using OpenModulePlatform.HostAgent.Runtime.Services;
+
 namespace OpenModulePlatform.Installation;
 
 /// <summary>
@@ -18,6 +20,7 @@ public enum RuntimeDatabaseAccessState
     UserMissing,
     NotReadable,
     ExecuteMissing,
+    RoleMissing,
 }
 
 /// <summary>
@@ -46,7 +49,7 @@ public static class RuntimeDatabaseAccessPolicy
 /// <summary>
 /// What the database probe observed for one runtime account. A null
 /// existence flag means "not readable", which is different from missing:
-/// SUSER_ID() and DATABASE_PRINCIPAL_ID() return NULL both for a missing
+/// Login and SID lookups return NULL both for a missing
 /// principal and for a principal the caller cannot see.
 /// </summary>
 public sealed record RuntimeDatabaseAccessObservation(
@@ -54,13 +57,17 @@ public sealed record RuntimeDatabaseAccessObservation(
     bool? LoginExists,
     bool? UserExists,
     bool RequiresExecute,
-    bool? HasExecute);
+    bool? HasExecute,
+    bool IsReader,
+    bool IsWriter,
+    string? DatabaseUser = null);
 
 /// <summary>Classified outcome for one runtime account, for the final summary.</summary>
 public sealed record RuntimeDatabaseAccessFinding(
     string AccountName,
     RuntimeDatabaseAccessState State,
-    string Detail);
+    string Detail,
+    SqlDatabaseUserAccess? DatabaseAccess = null);
 
 /// <summary>
 /// Pure classification and remediation-text generation for runtime database
@@ -71,8 +78,9 @@ public static class RuntimeDatabaseAccessReport
 {
     public static RuntimeDatabaseAccessFinding Classify(RuntimeDatabaseAccessObservation observation)
     {
-
-        if (observation.LoginExists is null)
+        var state = SqlRuntimeAccountAccessRule.Classify(observation.LoginExists, observation.UserExists,
+            observation.IsReader, observation.IsWriter);
+        if (state == WebAppSqlAccessState.NotReadable && observation.LoginExists is null)
         {
             return new RuntimeDatabaseAccessFinding(
                 observation.AccountName,
@@ -82,15 +90,16 @@ public static class RuntimeDatabaseAccessReport
                     + "is required to tell 'missing' from 'not visible'). Treated as unmeasured, not as ok.");
         }
 
-        if (observation.LoginExists == false)
+        if (state == WebAppSqlAccessState.LoginMissing)
         {
             return new RuntimeDatabaseAccessFinding(
                 observation.AccountName,
                 RuntimeDatabaseAccessState.LoginMissing,
-                $"No SQL Server login exists for '{observation.AccountName}'. The installer does not create logins.");
+                $"No SQL Server login exists for '{observation.AccountName}'. The installer does not create logins.",
+                new(observation.UserExists, observation.DatabaseUser, observation.IsReader, observation.IsWriter));
         }
 
-        if (observation.UserExists is null)
+        if (state == WebAppSqlAccessState.NotReadable)
         {
             return new RuntimeDatabaseAccessFinding(
                 observation.AccountName,
@@ -100,12 +109,18 @@ public static class RuntimeDatabaseAccessReport
                     + "'missing' from 'not visible'). Treated as unmeasured, not as ok.");
         }
 
-        if (observation.UserExists == false)
+        if (state == WebAppSqlAccessState.UserMissing)
         {
             return new RuntimeDatabaseAccessFinding(
                 observation.AccountName,
                 RuntimeDatabaseAccessState.UserMissing,
-                $"The SQL Server login for '{observation.AccountName}' exists, but the database has no user for it.");
+                $"No database user maps to the SID of '{observation.AccountName}'.");
+        }
+
+        if (state == WebAppSqlAccessState.RoleMissing)
+        {
+            return new(observation.AccountName, RuntimeDatabaseAccessState.RoleMissing,
+                $"'{observation.AccountName}' lacks database reader or writer membership.");
         }
 
         if (observation.RequiresExecute && observation.HasExecute is null)
@@ -139,7 +154,8 @@ public static class RuntimeDatabaseAccessReport
         string accountName,
         string databaseName,
         RuntimeDatabaseAccessState state,
-        bool requiresExecute)
+        bool requiresExecute,
+        SqlDatabaseUserAccess? databaseAccess = null)
     {
         var login = QuoteBracket(accountName);
         var database = QuoteBracket(databaseName);
@@ -151,11 +167,12 @@ public static class RuntimeDatabaseAccessReport
         switch (state)
         {
             case RuntimeDatabaseAccessState.LoginMissing:
-                lines.Add($"CREATE LOGIN {login} FROM WINDOWS;");
+                lines.AddRange(SqlRuntimeAccountAccessRule.MissingLoginAdvice(
+                    accountName, databaseAccess, databaseName, requiresExecute));
+                break;
+            case RuntimeDatabaseAccessState.RoleMissing:
                 lines.Add($"USE {database};");
-                lines.Add($"CREATE USER {login} FOR LOGIN {login};");
-                lines.Add($"ALTER ROLE [db_datareader] ADD MEMBER {login};");
-                lines.Add($"ALTER ROLE [db_datawriter] ADD MEMBER {login};");
+                lines.Add(WebAppSqlAccessCheck.BuildRemediationSql(accountName, WebAppSqlAccessState.RoleMissing));
                 break;
             case RuntimeDatabaseAccessState.UserMissing:
                 lines.Add($"USE {database};");
@@ -172,7 +189,7 @@ public static class RuntimeDatabaseAccessReport
         }
 
         if (requiresExecute
-            && (state is RuntimeDatabaseAccessState.LoginMissing or RuntimeDatabaseAccessState.UserMissing))
+            && state == RuntimeDatabaseAccessState.UserMissing)
         {
             lines.Add($"GRANT EXECUTE ON SCHEMA::[omp] TO {login};");
         }
@@ -203,7 +220,7 @@ public static class RuntimeDatabaseAccessReport
         foreach (var finding in actionable)
         {
             lines.Add($"WARNING: {finding.AccountName}: {finding.Detail}");
-            var sql = BuildRemediationSql(finding.AccountName, databaseName, finding.State, requiresExecute);
+            var sql = BuildRemediationSql(finding.AccountName, databaseName, finding.State, requiresExecute, finding.DatabaseAccess);
             if (!string.IsNullOrEmpty(sql))
             {
                 lines.Add("  Ask a database administrator to run:");
@@ -215,7 +232,7 @@ public static class RuntimeDatabaseAccessReport
             else
             {
                 lines.Add("  No administrator SQL can be suggested until the check itself is readable; "
-                    + "re-run with a connection that can read server principals.");
+                    + "check SQL permissions and retry.");
             }
         }
 

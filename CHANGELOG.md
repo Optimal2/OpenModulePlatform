@@ -583,10 +583,12 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   access was reported as `SqlAccess.UserMissing`, the suggested `CREATE USER`
   failed with error 15063, and the installer ran the same statement when
   `GrantRuntimeDatabaseAccess` was on. Both now look the user up by SID first.
-  HostAgent also accepts `dbo`, `db_owner` and `sysadmin` as read and write
-  access, names the existing database user in the suggested role SQL, and logs an
-  unchanged finding once instead of every deployment cycle; `LastWarning` is
-  still refreshed every cycle.
+  Both accept `dbo`, `db_owner`, `sysadmin` or both data roles and use visible
+  database evidence when server logins are hidden. An installer SQL error for
+  one account no longer stops the remaining checks. HostAgent names the mapped
+  user in role advice and refreshes `LastWarning` every cycle, logging only
+  changes and clears. The Portal groups unmeasured checks by host and cause
+  as information and keeps actionable warnings on each app.
 - **Database-principal visibility in the drift SQL-access check.** When a SQL
   Server login is present but the caller lacks database-level `VIEW DEFINITION`
   and `db_owner` membership, the drift script now reports database user and role

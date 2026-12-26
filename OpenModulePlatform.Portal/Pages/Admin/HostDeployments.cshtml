@@ -621,6 +621,10 @@
 
 <section id="@AppDeploymentSectionId" class="card section-card section-card--wide section-navigator-target">
     <h3>@L["App deployment state"]</h3>
+    @foreach (var information in HostDeploymentsModel.HostSqlInformation(Model.AppDeploymentStates, L))
+    {
+        <p class="muted">@information</p>
+    }
     <p class="muted">@L["These rows show the latest HostAgent result for each host and app instance. This is usually the most useful view after a desired version has been selected."]</p>
 
     @if (Model.AppDeploymentStates.Count == 0)
@@ -722,13 +726,14 @@
                             }
                         </td>
                         <td>
-                            @if (string.IsNullOrWhiteSpace(row.LastWarning))
+                            @{ var warning = HostDeploymentsModel.LocalizeDiagnosticWarning(row.LastWarning, L); }
+                            @if (string.IsNullOrWhiteSpace(warning))
                             {
                                 <span class="muted">@L["None"]</span>
                             }
                             else
                             {
-                                <button type="button" class="pill pill-warning list-message">@Model.LocalizeDiagnosticWarning(row.LastWarning)</button>
+                                <button type="button" class="pill pill-warning list-message">@warning</button>
                             }
                         </td>
                         <td>

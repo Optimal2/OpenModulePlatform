@@ -52,67 +52,43 @@ public static partial class InstallationEngine
         }
     }
 
-    /// <summary>
-    /// Visibility probe for one runtime account. SUSER_ID() and DATABASE_PRINCIPAL_ID()
-    /// return NULL both for a missing principal and for one the caller cannot see, so the
-    /// probe first establishes whether the caller can see all principals at all.
-    /// The user is found by SID first: the login that owns the database is mapped to
-    /// dbo, so a lookup by name alone reports an existing user as missing.
-    /// Executed by the installer; never contains CREATE LOGIN.
-    /// </summary>
-    internal const string ProbeRuntimeAccountBatchSql = @"
-SELECT
-    CASE WHEN HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW ANY DEFINITION') = 1
-          OR IS_SRVROLEMEMBER(N'sysadmin') = 1
-          OR IS_SRVROLEMEMBER(N'securityadmin') = 1 THEN 1 ELSE 0 END,
-    SUSER_ID(@runtime_user_name),
-    CASE WHEN HAS_PERMS_BY_NAME(NULL, 'DATABASE', 'VIEW DEFINITION') = 1
-          OR IS_ROLEMEMBER(N'db_owner') = 1 THEN 1 ELSE 0 END,
-    COALESCE(
-        (SELECT MIN(principal_id) FROM sys.database_principals WHERE sid = SUSER_SID(@runtime_user_name)),
-        DATABASE_PRINCIPAL_ID(@runtime_user_name));";
+    internal const string ProbeRuntimeAccountBatchSql = SqlRuntimeAccountAccessRule.ProbeSql;
 
-    /// <summary>
-    /// Creates the database user and the db_datareader/db_datawriter memberships when the
-    /// login exists. Executed by the installer; never contains CREATE LOGIN (logins are an
-    /// administrator decision and are only ever printed, never executed).
-    /// A login that already has a user under another name keeps that user (CREATE USER
-    /// would fail with error 15063), and dbo needs no role and cannot be added to one.
-    /// </summary>
-    internal const string EnsureReaderWriterBatchSql = @"
-DECLARE @UserName sysname = @runtime_user_name;
-DECLARE @Sql nvarchar(max);
-DECLARE @UserId int = COALESCE(
-    (SELECT MIN(principal_id) FROM sys.database_principals WHERE sid = SUSER_SID(@UserName)),
-    DATABASE_PRINCIPAL_ID(@UserName));
+    // Recheck the mapping in the write batch in case it changed after the probe.
+    internal const string EnsureReaderWriterBatchSql = SqlRuntimeAccountAccessRule.ResolveSql + """
 
-IF @UserId IS NULL
-   AND SUSER_ID(@UserName) IS NOT NULL
-BEGIN
-    SET @Sql = N'CREATE USER ' + QUOTENAME(@UserName) +
-        N' FOR LOGIN ' + QUOTENAME(@UserName) + N';';
-    EXEC sys.sp_executesql @Sql;
-    SET @UserId = DATABASE_PRINCIPAL_ID(@UserName);
-END;
+        IF @DatabaseVisible = 0 OR @Sid IS NULL
+            SELECT 0;
+        ELSE IF @FullAccess = 1
+            SELECT 1;
+        ELSE
+        BEGIN
+            DECLARE @Sql nvarchar(max);
+            IF @UserName IS NULL AND @ServerVisible = 1 AND @LoginId IS NOT NULL AND @Admin = 0
+            BEGIN
+                SET @Sql = N'CREATE USER ' + QUOTENAME(@runtime_user_name)
+                    + N' FOR LOGIN ' + QUOTENAME(@runtime_user_name) + N';';
+                EXEC sys.sp_executesql @Sql;
+                SET @UserName = (SELECT name FROM sys.database_principals WHERE sid = @Sid);
+            END;
 
-IF @UserId <> 1
-BEGIN
-    SET @UserName = USER_NAME(@UserId);
-
-    IF ISNULL(IS_ROLEMEMBER(N'db_datareader', @UserName), 0) <> 1
-    BEGIN
-        SET @Sql = N'ALTER ROLE db_datareader ADD MEMBER ' + QUOTENAME(@UserName) + N';';
-        EXEC sys.sp_executesql @Sql;
-    END;
-
-    IF ISNULL(IS_ROLEMEMBER(N'db_datawriter', @UserName), 0) <> 1
-    BEGIN
-        SET @Sql = N'ALTER ROLE db_datawriter ADD MEMBER ' + QUOTENAME(@UserName) + N';';
-        EXEC sys.sp_executesql @Sql;
-    END;
-END;
-
-SELECT CASE WHEN @UserId IS NULL THEN 0 ELSE 1 END;";
+            IF @UserName <> N'dbo' AND IS_ROLEMEMBER(N'db_owner', @UserName) = 0
+            BEGIN
+                IF IS_ROLEMEMBER(N'db_datareader', @UserName) = 0
+                BEGIN
+                    SET @Sql = N'ALTER ROLE db_datareader ADD MEMBER ' + QUOTENAME(@UserName) + N';';
+                    EXEC sys.sp_executesql @Sql;
+                END;
+                IF IS_ROLEMEMBER(N'db_datawriter', @UserName) = 0
+                BEGIN
+                    SET @Sql = N'ALTER ROLE db_datawriter ADD MEMBER ' + QUOTENAME(@UserName) + N';';
+                    EXEC sys.sp_executesql @Sql;
+                END;
+            END;
+            SELECT CASE WHEN @UserName IS NOT NULL AND IS_ROLEMEMBER(N'db_datareader', @UserName) = 1
+                AND IS_ROLEMEMBER(N'db_datawriter', @UserName) = 1 THEN 1 ELSE 0 END;
+        END;
+        """;
 
     public static async Task<IReadOnlyList<RuntimeDatabaseAccessFinding>> EnsureRuntimeDatabaseAccessAsync(BootstrapConfig config)
     {
@@ -134,16 +110,31 @@ SELECT CASE WHEN @UserId IS NULL THEN 0 ELSE 1 END;";
         }
 
         InstallOutput.Info("> Runtime database access");
-        await using var connection = new SqlConnection(BuildConnectionString(config.Sql, config.Sql.Database));
-        await connection.OpenAsync();
-
-        var findings = new List<RuntimeDatabaseAccessFinding>(accountNames.Count);
-        foreach (var accountName in accountNames)
+        var connectionString = BuildConnectionString(config.Sql, config.Sql.Database);
+        return await EnsureAccountsAsync(accountNames, async accountName =>
         {
-            findings.Add(await EnsureOneRuntimeAccountAsync(
-                connection,
-                accountName,
-                config.Sql.CommandTimeoutSeconds));
+            await using var connection = new SqlConnection(connectionString);
+            await connection.OpenAsync();
+            return await EnsureOneRuntimeAccountAsync(connection, accountName, config.Sql.CommandTimeoutSeconds);
+        });
+    }
+
+    internal static async Task<IReadOnlyList<RuntimeDatabaseAccessFinding>> EnsureAccountsAsync(
+        IEnumerable<string> accounts, Func<string, Task<RuntimeDatabaseAccessFinding>> ensure)
+    {
+        var findings = new List<RuntimeDatabaseAccessFinding>();
+        foreach (var account in accounts)
+        {
+            try
+            {
+                findings.Add(await ensure(account));
+            }
+            catch (System.Data.Common.DbException error)
+            {
+                var code = error is SqlException sql ? sql.Number : error.ErrorCode;
+                findings.Add(new(account, RuntimeDatabaseAccessState.NotReadable,
+                    $"SQL error {code} while checking or ensuring database access. Access is unmeasured."));
+            }
         }
 
         return findings;
@@ -162,45 +153,24 @@ SELECT CASE WHEN @UserId IS NULL THEN 0 ELSE 1 END;";
         Func<string, Task<bool>> ensureRoles)
     {
         var observation = await probe(ProbeRuntimeAccountBatchSql);
-        var accountName = observation.AccountName;
-
-        if (observation.LoginExists is null && observation.UserExists != true)
+        var finding = RuntimeDatabaseAccessReport.Classify(observation);
+        if (finding.State != RuntimeDatabaseAccessState.RoleMissing
+            && !(finding.State == RuntimeDatabaseAccessState.UserMissing && observation.LoginExists == true))
         {
-            InstallOutput.Info($"  {accountName}: skipped; server principals are not readable, access is unmeasured.");
-            return RuntimeDatabaseAccessReport.Classify(observation);
+            return finding;
         }
 
-        if (observation.LoginExists == false)
+        if (!await ensureRoles(EnsureReaderWriterBatchSql))
         {
-            InstallOutput.Info($"  {accountName}: skipped; no matching SQL login exists.");
-            return RuntimeDatabaseAccessReport.Classify(observation);
+            return new(observation.AccountName, RuntimeDatabaseAccessState.NotReadable,
+                "Database access could not be ensured. Access is unmeasured.");
         }
 
-        if (observation.UserExists is null)
-        {
-            InstallOutput.Info($"  {accountName}: skipped; database principals are not readable, access is unmeasured.");
-            return RuntimeDatabaseAccessReport.Classify(observation);
-        }
-
-        var granted = await ensureRoles(EnsureReaderWriterBatchSql);
-        if (observation.LoginExists is null)
-        {
-            var status = granted ? "db_datareader/db_datawriter ensured" : "database roles could not be ensured";
-            InstallOutput.Info($"  {accountName}: {status}; SQL login is unmeasured.");
-            return RuntimeDatabaseAccessReport.Classify(observation);
-        }
-
-        if (granted)
-        {
-            InstallOutput.Info($"  {accountName}: db_datareader/db_datawriter.");
-            return RuntimeDatabaseAccessReport.Classify(observation with { UserExists = true });
-        }
-
-        InstallOutput.Info($"  {accountName}: skipped; the login exists but no database user could be ensured.");
-        return RuntimeDatabaseAccessReport.Classify(observation with { UserExists = false });
+        InstallOutput.Info($"  {observation.AccountName}: database access ensured.");
+        return RuntimeDatabaseAccessReport.Classify(observation with { UserExists = true, IsReader = true, IsWriter = true });
     }
 
-    private static async Task<RuntimeDatabaseAccessObservation> ProbeRuntimeAccountAsync(
+    internal static async Task<RuntimeDatabaseAccessObservation> ProbeRuntimeAccountAsync(
         SqlConnection connection,
         string accountName,
         int commandTimeoutSeconds,
@@ -215,16 +185,17 @@ SELECT CASE WHEN @UserId IS NULL THEN 0 ELSE 1 END;";
         await using var reader = await command.ExecuteReaderAsync();
         await reader.ReadAsync();
         var canSeeServerPrincipals = reader.GetInt32(0) == 1;
-        var loginSid = reader.IsDBNull(1) ? null : (int?)reader.GetInt32(1);
         var canSeeDatabasePrincipals = reader.GetInt32(2) == 1;
-        var databasePrincipalId = reader.IsDBNull(3) ? null : (int?)reader.GetInt32(3);
 
         return new RuntimeDatabaseAccessObservation(
             accountName,
-            canSeeServerPrincipals ? loginSid.HasValue : null,
-            canSeeDatabasePrincipals ? databasePrincipalId.HasValue : null,
+            canSeeServerPrincipals ? !reader.IsDBNull(1) : null,
+            canSeeDatabasePrincipals ? !reader.IsDBNull(3) : null,
             RuntimeDatabaseAccessPolicy.RequiresExecuteGrant,
-            HasExecute: null);
+            HasExecute: null,
+            IsReader: reader.GetInt32(4) == 1,
+            IsWriter: reader.GetInt32(5) == 1,
+            DatabaseUser: canSeeDatabasePrincipals && !reader.IsDBNull(3) ? reader.GetString(3) : null);
     }
 
     private static async Task<bool> EnsureDatabaseReaderWriterAsync(

@@ -3372,4 +3372,5 @@
   <data name="Database access for '{0}' is unmeasured. The HostAgent cannot read database users." xml:space="preserve"><value>Databasåtkomsten för '{0}' har inte kunnat mätas. HostAgent kan inte läsa databasanvändare.</value></data>
   <data name="Database access for '{0}' is unmeasured. The HostAgent could not determine the SQL login for the application pool." xml:space="preserve"><value>Databasåtkomsten för '{0}' har inte kunnat mätas. HostAgent kunde inte fastställa vilken SQL-inloggning programpoolen använder.</value></data>
   <data name="Database access for '{0}' is unmeasured. The SQL access check failed." xml:space="preserve"><value>Databasåtkomsten för '{0}' har inte kunnat mätas. Kontrollen av SQL-åtkomst misslyckades.</value></data>
+  <data name="{0} · Affected apps: {1}. Example: {2}" xml:space="preserve"><value>{0} · Berörda appar: {1}. Exempel: {2}</value></data>
 </root>

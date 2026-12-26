@@ -1,3 +1,4 @@
+using Microsoft.Data.SqlClient;
 using OpenModulePlatform.Installation;
 
 namespace OpenModulePlatform.Installation.Tests;
@@ -12,7 +13,7 @@ public sealed class RuntimeDatabaseAccessReportTests
     public void Classify_login_and_user_present_is_ok()
     {
         var finding = RuntimeDatabaseAccessReport.Classify(
-            new RuntimeDatabaseAccessObservation(Account, LoginExists: true, UserExists: true, RequiresExecute: false, HasExecute: null));
+            new RuntimeDatabaseAccessObservation(Account, LoginExists: true, UserExists: true, RequiresExecute: false, HasExecute: null, IsReader: true, IsWriter: true));
 
         Assert.Equal(RuntimeDatabaseAccessState.Ok, finding.State);
         Assert.Equal(Account, finding.AccountName);
@@ -22,7 +23,7 @@ public sealed class RuntimeDatabaseAccessReportTests
     public void Classify_missing_login_is_login_missing()
     {
         var finding = RuntimeDatabaseAccessReport.Classify(
-            new RuntimeDatabaseAccessObservation(Account, LoginExists: false, UserExists: null, RequiresExecute: false, HasExecute: null));
+            new RuntimeDatabaseAccessObservation(Account, LoginExists: false, UserExists: null, RequiresExecute: false, HasExecute: null, IsReader: true, IsWriter: true));
 
         Assert.Equal(RuntimeDatabaseAccessState.LoginMissing, finding.State);
         Assert.Contains(Account, finding.Detail, StringComparison.Ordinal);
@@ -32,7 +33,7 @@ public sealed class RuntimeDatabaseAccessReportTests
     public void Classify_login_without_user_is_user_missing()
     {
         var finding = RuntimeDatabaseAccessReport.Classify(
-            new RuntimeDatabaseAccessObservation(Account, LoginExists: true, UserExists: false, RequiresExecute: false, HasExecute: null));
+            new RuntimeDatabaseAccessObservation(Account, LoginExists: true, UserExists: false, RequiresExecute: false, HasExecute: null, IsReader: true, IsWriter: true));
 
         Assert.Equal(RuntimeDatabaseAccessState.UserMissing, finding.State);
         Assert.Contains(Account, finding.Detail, StringComparison.Ordinal);
@@ -42,7 +43,7 @@ public sealed class RuntimeDatabaseAccessReportTests
     public void Classify_unreadable_server_principals_is_not_readable()
     {
         var finding = RuntimeDatabaseAccessReport.Classify(
-            new RuntimeDatabaseAccessObservation(Account, LoginExists: null, UserExists: null, RequiresExecute: false, HasExecute: null));
+            new RuntimeDatabaseAccessObservation(Account, LoginExists: null, UserExists: null, RequiresExecute: false, HasExecute: null, IsReader: true, IsWriter: true));
 
         Assert.Equal(RuntimeDatabaseAccessState.NotReadable, finding.State);
         Assert.Contains("unmeasured", finding.Detail, StringComparison.OrdinalIgnoreCase);
@@ -52,7 +53,7 @@ public sealed class RuntimeDatabaseAccessReportTests
     public void Classify_unreadable_database_principals_is_not_readable()
     {
         var finding = RuntimeDatabaseAccessReport.Classify(
-            new RuntimeDatabaseAccessObservation(Account, LoginExists: true, UserExists: null, RequiresExecute: false, HasExecute: null));
+            new RuntimeDatabaseAccessObservation(Account, LoginExists: true, UserExists: null, RequiresExecute: false, HasExecute: null, IsReader: true, IsWriter: true));
 
         Assert.Equal(RuntimeDatabaseAccessState.NotReadable, finding.State);
         Assert.Contains("unmeasured", finding.Detail, StringComparison.OrdinalIgnoreCase);
@@ -62,7 +63,7 @@ public sealed class RuntimeDatabaseAccessReportTests
     public void Classify_missing_execute_is_execute_missing_when_required()
     {
         var finding = RuntimeDatabaseAccessReport.Classify(
-            new RuntimeDatabaseAccessObservation(Account, LoginExists: true, UserExists: true, RequiresExecute: true, HasExecute: false));
+            new RuntimeDatabaseAccessObservation(Account, LoginExists: true, UserExists: true, RequiresExecute: true, HasExecute: false, IsReader: true, IsWriter: true));
 
         Assert.Equal(RuntimeDatabaseAccessState.ExecuteMissing, finding.State);
     }
@@ -71,21 +72,51 @@ public sealed class RuntimeDatabaseAccessReportTests
     public void Classify_unreadable_execute_is_not_readable_when_required()
     {
         var finding = RuntimeDatabaseAccessReport.Classify(
-            new RuntimeDatabaseAccessObservation(Account, LoginExists: true, UserExists: true, RequiresExecute: true, HasExecute: null));
+            new RuntimeDatabaseAccessObservation(Account, LoginExists: true, UserExists: true, RequiresExecute: true, HasExecute: null, IsReader: true, IsWriter: true));
 
         Assert.Equal(RuntimeDatabaseAccessState.NotReadable, finding.State);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("Mapped]User")]
+    [InlineData("dbo")]
+    public void MissingLogin_UsesVisibleSidMapping(string? user)
+    {
+        var observation = new RuntimeDatabaseAccessObservation(Account, false, user != null,
+            RequiresExecute: true, HasExecute: false, IsReader: user != null, IsWriter: false, DatabaseUser: user);
+        var finding = RuntimeDatabaseAccessReport.Classify(observation);
+        var sql = string.Join(Environment.NewLine,
+            RuntimeDatabaseAccessReport.BuildFinalSummaryLines(Database, [finding], requiresExecute: true));
+        Assert.Contains($"CREATE LOGIN [{Account}]", sql);
+        if (user is null)
+        {
+            Assert.DoesNotContain("IF NOT EXISTS", sql);
+            Assert.Contains($"CREATE USER [{Account}] FOR LOGIN [{Account}]", sql);
+            Assert.Contains($"ALTER ROLE [db_datareader] ADD MEMBER [{Account}]", sql);
+            Assert.Contains($"ALTER ROLE [db_datawriter] ADD MEMBER [{Account}]", sql);
+            Assert.Contains($"GRANT EXECUTE ON SCHEMA::[omp] TO [{Account}]", sql);
+            return;
+        }
+
+        Assert.DoesNotContain("CREATE USER", sql);
+        Assert.DoesNotContain("db_datareader", sql);
+        if (user == "dbo")
+            Assert.DoesNotContain("ALTER ROLE", sql);
+        else
+            Assert.Contains("ALTER ROLE [db_datawriter] ADD MEMBER [Mapped]]User]", sql);
+    }
+
     [Fact]
-    public void Remediation_login_missing_prints_create_login_and_roles()
+    public void Remediation_login_missing_guards_unknown_user()
     {
         var sql = RuntimeDatabaseAccessReport.BuildRemediationSql(
             Account, Database, RuntimeDatabaseAccessState.LoginMissing, requiresExecute: false);
 
         Assert.Contains($"CREATE LOGIN [{Account}] FROM WINDOWS;", sql, StringComparison.Ordinal);
-        Assert.Contains($"CREATE USER [{Account}] FOR LOGIN [{Account}];", sql, StringComparison.Ordinal);
-        Assert.Contains($"ALTER ROLE [db_datareader] ADD MEMBER [{Account}];", sql, StringComparison.Ordinal);
-        Assert.Contains($"ALTER ROLE [db_datawriter] ADD MEMBER [{Account}];", sql, StringComparison.Ordinal);
+        Assert.Contains($"IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE sid = SUSER_SID(N'{Account}'))", sql);
+        Assert.Contains("CREATE USER", sql);
+        Assert.Contains("ALTER ROLE", sql);
     }
 
     [Fact]
@@ -177,7 +208,7 @@ public sealed class RuntimeDatabaseAccessReportTests
     public async Task Unmeasured_login_ensures_roles_only_for_existing_user(bool? userExists)
     {
         var executed = new List<string>();
-        var observation = new RuntimeDatabaseAccessObservation(Account, null, userExists, false, null);
+        var observation = new RuntimeDatabaseAccessObservation(Account, null, userExists, false, null, false, false);
         var finding = await InstallationEngine.EnsureOneRuntimeAccountAsync(
             sql =>
             {
@@ -190,8 +221,12 @@ public sealed class RuntimeDatabaseAccessReportTests
                 return Task.FromResult(true);
             });
 
-        Assert.Equal(RuntimeDatabaseAccessState.NotReadable, finding.State);
-        Assert.Contains("unmeasured", finding.Detail, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(userExists switch
+        {
+            true => RuntimeDatabaseAccessState.Ok,
+            false => RuntimeDatabaseAccessState.UserMissing,
+            null => RuntimeDatabaseAccessState.NotReadable
+        }, finding.State);
         Assert.All(executed, sql => Assert.DoesNotMatch(
             @"(?i)\b(CREATE\s+LOGIN|GRANT|ALTER\s+SERVER\s+ROLE|sp_addsrvrolemember)\b", sql));
         var expected = new List<string> { InstallationEngine.ProbeRuntimeAccountBatchSql };
@@ -216,6 +251,111 @@ public sealed class RuntimeDatabaseAccessReportTests
         Assert.DoesNotContain("GRANT", InstallationEngine.ProbeRuntimeAccountBatchSql, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("GRANT", InstallationEngine.EnsureReaderWriterBatchSql, StringComparison.OrdinalIgnoreCase);
     }
+
+    [Fact]
+    public async Task Account_error_is_reported_and_next_account_is_ensured()
+    {
+        string[] accounts = ["owner", "broken", "alias"];
+        var executed = new List<(string Account, string Sql)>();
+        var findings = await InstallationEngine.EnsureAccountsAsync(accounts, account =>
+            InstallationEngine.EnsureOneRuntimeAccountAsync(sql =>
+            {
+                executed.Add((account, sql));
+                // The shared probe projects effective reader/writer flags for dbo.
+                return Task.FromResult(new RuntimeDatabaseAccessObservation(
+                    account, true, true, false, null, account == "owner", account == "owner"));
+            }, sql =>
+            {
+                executed.Add((account, sql));
+                return account == "broken" ? throw new TestDatabaseException() : Task.FromResult(true);
+            }));
+
+        Assert.Equal([RuntimeDatabaseAccessState.Ok, RuntimeDatabaseAccessState.NotReadable,
+            RuntimeDatabaseAccessState.Ok], findings.Select(f => f.State));
+        Assert.Contains("broken", string.Join(" ", RuntimeDatabaseAccessReport.BuildFinalSummaryLines(
+            Database, findings, false)), StringComparison.Ordinal);
+        Assert.Equal(["owner", "broken", "broken", "alias", "alias"], executed.Select(e => e.Account));
+        Assert.All(executed, e => Assert.DoesNotMatch(
+            @"(?i)\b(CREATE\s+LOGIN|GRANT|ALTER\s+SERVER\s+ROLE|sp_addsrvrolemember)\b", e.Sql));
+        Assert.Equal(InstallationEngine.ProbeRuntimeAccountBatchSql, executed[0].Sql);
+        Assert.Equal(InstallationEngine.EnsureReaderWriterBatchSql, executed[^1].Sql);
+    }
+
+    [SkippableFact]
+    public async Task Installer_preserves_owners_and_ensures_roles_for_the_mapped_user()
+    {
+        var configured = Environment.GetEnvironmentVariable("OMP_TEST_CONNECTION_STRING");
+        var builder = new SqlConnectionStringBuilder(string.IsNullOrWhiteSpace(configured)
+            ? "Server=(local);Integrated Security=true;TrustServerCertificate=true" : configured)
+        {
+            InitialCatalog = "master", Pooling = false
+        };
+        await using var connection = new SqlConnection(builder.ConnectionString);
+        try
+        {
+            await connection.OpenAsync();
+        }
+        catch (SqlException) when (string.IsNullOrWhiteSpace(configured))
+        {
+            Skip.If(true, "Local SQL Server unavailable.");
+            return;
+        }
+
+        async Task<object?> Scalar(string sql)
+        {
+            await using var command = new SqlCommand(sql, connection);
+            return await command.ExecuteScalarAsync();
+        }
+
+        async Task AssertAccess(string login, RuntimeDatabaseAccessState expected)
+        {
+            var observation = await InstallationEngine.ProbeRuntimeAccountAsync(
+                connection, login, 30, InstallationEngine.ProbeRuntimeAccountBatchSql);
+            Assert.Equal(expected, RuntimeDatabaseAccessReport.Classify(observation).State);
+            if (expected == RuntimeDatabaseAccessState.Ok)
+            {
+                var finding = await InstallationEngine.EnsureOneRuntimeAccountAsync(
+                    _ => Task.FromResult(observation), _ => throw new InvalidOperationException("Unexpected role batch."));
+                Assert.Equal(expected, finding.State);
+            }
+        }
+
+        var database = "OmpInstallerAccess_" + Guid.NewGuid().ToString("N");
+        await Scalar($"CREATE DATABASE [{database}];");
+        try
+        {
+            connection.ChangeDatabase(database);
+            await AssertAccess((string)(await Scalar("SELECT SUSER_SNAME();"))!, RuntimeDatabaseAccessState.Ok);
+            const string candidates = """
+                SELECT TOP (1) p.name FROM sys.server_principals p
+                WHERE p.type IN ('S','U') AND p.name NOT LIKE '##%'
+                  AND NOT EXISTS (SELECT 1 FROM sys.database_principals d WHERE d.sid = p.sid)
+                  AND IS_SRVROLEMEMBER('sysadmin', p.name) =
+                """;
+            if (await Scalar(candidates + " 1 ORDER BY p.type, p.principal_id;") is string admin)
+                await AssertAccess(admin, RuntimeDatabaseAccessState.Ok);
+
+            var account = await Scalar(candidates + " 0 ORDER BY p.type, p.principal_id;");
+            Skip.If(account is null, "No existing unmapped non-sysadmin login.");
+            var login = (string)account!;
+            await AssertAccess(login, RuntimeDatabaseAccessState.UserMissing);
+            await Scalar($"CREATE USER [MappedUser] FOR LOGIN [{login.Replace("]", "]]", StringComparison.Ordinal)}];");
+            await Scalar("ALTER ROLE db_owner ADD MEMBER [MappedUser];");
+            await AssertAccess(login, RuntimeDatabaseAccessState.Ok);
+            await Scalar("ALTER ROLE db_owner DROP MEMBER [MappedUser];");
+            await AssertAccess(login, RuntimeDatabaseAccessState.RoleMissing);
+            var result = await InstallationEngine.EnsureOneRuntimeAccountAsync(connection, login, 30);
+            Assert.Equal(RuntimeDatabaseAccessState.Ok, result.State);
+            await AssertAccess(login, RuntimeDatabaseAccessState.Ok);
+        }
+        finally
+        {
+            connection.ChangeDatabase("master");
+            await Scalar($"DROP DATABASE [{database}];");
+        }
+    }
+
+    private sealed class TestDatabaseException : System.Data.Common.DbException;
 
     private sealed class CollectingProgress : IInstallProgress
     {
