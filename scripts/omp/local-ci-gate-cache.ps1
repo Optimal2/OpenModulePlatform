@@ -42,14 +42,14 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $LocalCiGateCacheSchemaVersion = 1
-$LocalCiGateCacheValidatorKey = 'local-ci-v1'
+$LocalCiGateCacheValidatorKey = 'local-ci-v2'
 
 function Get-LocalCiGateCacheRequiredSteps {
     <#
     .SYNOPSIS
         The single definition of the steps a green gate run must have passed.
     .DESCRIPTION
-        Step names must match the Invoke-Step names in scripts/local-ci.ps1
+        Step names must match the New-GateStep names in scripts/local-ci.ps1
         exactly. 'Validate shared file propagation' is the only step allowed
         to be SKIP: it reports NOT MEASURED when a consumer checkout could
         not be measured, which is not a failure. 'Browser UI tests' only runs
@@ -61,10 +61,11 @@ function Get-LocalCiGateCacheRequiredSteps {
     return @(
         'Validate module definitions',
         'Validate module SQL ownership',
-        'Validate component versions',
         'Validate Web.Shared contracts',
         'Validate shared file propagation',
         'Analyze PowerShell scripts',
+        'JavaScript tests',
+        'Validate component versions',
         'Pester script tests',
         'Cross-shell artifact producer determinism',
         'Deterministic publish and artifact package',

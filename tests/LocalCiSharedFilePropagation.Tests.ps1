@@ -287,10 +287,10 @@ Describe 'local-ci shared file propagation' {
         $result.Output | Should -Not -Match 'Shared file propagation: OK'
     }
 
-    It 'wires the validator into local-ci as a NOT MEASURED-aware Invoke-Step' {
+    It 'wires the validator into local-ci as a NOT MEASURED-aware New-GateStep' {
         $localCi = [IO.File]::ReadAllText((Join-Path $repository 'scripts/local-ci.ps1'))
 
-        $localCi | Should -Match "Invoke-Step 'Validate shared file propagation' -NotMeasuredExitCode 3 \{"
+        $localCi | Should -Match "New-GateStep 'Validate shared file propagation' -NotMeasuredExitCode 3 \{"
         $localCi | Should -Match '& \(Join-Path \$repoRoot ''scripts\\omp\\validate-shared-file-propagation\.ps1''\)'
         $localCi | Should -Match 'Write-Host "NOT MEASURED: \$Name"'
     }

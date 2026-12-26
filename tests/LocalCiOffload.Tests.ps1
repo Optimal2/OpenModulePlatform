@@ -11,7 +11,7 @@ Describe 'Local CI test offload' {
         $step = $ast.Find({
             param($node)
             $node -is [Management.Automation.Language.CommandAst] -and
-                $node.GetCommandName() -eq 'Invoke-Step' -and $node.CommandElements[1].Value -eq 'Tests'
+                $node.GetCommandName() -eq 'New-GateStep' -and $node.CommandElements[1].Value -eq 'Tests'
         }, $true).CommandElements[2].ScriptBlock
         # Substitute three fixture projects for the first statement (the project list).
         $runTests = [scriptblock]::Create(($step.EndBlock.Statements | Select-Object -Skip 1) -join "`n")

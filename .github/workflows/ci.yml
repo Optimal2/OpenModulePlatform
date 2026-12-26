@@ -237,6 +237,10 @@ jobs:
         shell: pwsh
         run: .\scripts\omp\validate-webshared-contracts.ps1
 
+      - name: Run JavaScript tests
+        shell: pwsh
+        run: .\scripts\test-github-findings-source.ps1 -Suite Node
+
       - name: Analyze PowerShell scripts (security + PS5.1 compat)
         shell: pwsh
         run: .\scripts\omp\run-script-analyzer.ps1

@@ -31,6 +31,9 @@ Overrides the auto-detected baseline. Rarely needed; the default matches CI.
 Skips build and tests, keeping only the fast validators. For a quick check while
 iterating - never as the gate before a push.
 
+.PARAMETER ContinueOnFailure
+Run all selected steps even after a failure. The gate still fails.
+
 .PARAMETER IncludeUi
 Also runs the database-free Chromium suites, including Context Guard, and requires
 Chromium and every selected test to execute instead of skipping.
@@ -39,7 +42,8 @@ Chromium and every selected test to execute instead of skipping.
 param(
     [string]$BaseCommit = '',
     [switch]$SkipTests,
-    [switch]$IncludeUi
+    [switch]$IncludeUi,
+    [switch]$ContinueOnFailure
 )
 
 Set-StrictMode -Version Latest
@@ -156,12 +160,18 @@ $notMeasuredSteps = New-Object System.Collections.Generic.List[string]
 $localCiStartedUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffffffZ')
 $script:localCiStepResults = @()
 
+function New-GateStep {
+    param([string]$Name, [scriptblock]$Body, [Nullable[int]]$NotMeasuredExitCode)
+    return @{ Name = $Name; Body = $Body; NotMeasuredExitCode = $NotMeasuredExitCode }
+}
+
 function Invoke-Step {
     param(
         [Parameter(Mandatory = $true)][string]$Name,
         [Parameter(Mandatory = $true)][scriptblock]$Body,
         [Nullable[int]]$NotMeasuredExitCode = $null
     )
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
     Write-Host ""
     Write-Host "--- $Name"
     $script:localCiCurrentStep = $Name
@@ -184,14 +194,14 @@ function Invoke-Step {
         if ($null -ne $NotMeasuredExitCode -and (Test-Path 'variable:global:LASTEXITCODE') -and $global:LASTEXITCODE -eq $NotMeasuredExitCode) {
             Write-Host "NOT MEASURED: $Name"
             $script:notMeasuredSteps.Add($Name)
-            $script:localCiStepResults += [pscustomobject]@{ name = $Name; result = 'SKIP' }
+            $script:localCiStepResults += [pscustomobject]@{ name = $Name; result = 'SKIP'; duration_ms = $timer.ElapsedMilliseconds }
             Set-LocalCiRunState -Status 'running' -StepStatus 'not-measured'
             return
         }
         if ((Test-Path 'variable:global:LASTEXITCODE') -and $global:LASTEXITCODE -ne 0) {
             throw "exit code $global:LASTEXITCODE"
         }
-        $script:localCiStepResults += [pscustomobject]@{ name = $Name; result = 'PASS' }
+        $script:localCiStepResults += [pscustomobject]@{ name = $Name; result = 'PASS'; duration_ms = $timer.ElapsedMilliseconds }
         Set-LocalCiRunState -Status 'running' -StepStatus 'passed'
         Write-Host "PASS: $Name"
     }
@@ -199,8 +209,14 @@ function Invoke-Step {
         Set-LocalCiRunState -Status 'running' -StepStatus 'failed'
         Write-Host "FAIL: $Name -- $($_.Exception.Message)"
         Write-Host "MSBuild diagnostics: $env:MSBUILDDEBUGPATH"
-        $script:localCiStepResults += [pscustomobject]@{ name = $Name; result = 'FAIL' }
+        $script:localCiStepResults += [pscustomobject]@{ name = $Name; result = 'FAIL'; duration_ms = $timer.ElapsedMilliseconds }
         $script:failures.Add($Name)
+    }
+    finally {
+        if ($Name -eq 'Build solution') { $script:buildDurationMs = $timer.ElapsedMilliseconds }
+        if ($Name -eq 'Tests' -and $env:LOCAL_CI_OFFLOAD -and -not (Test-Path Env:GITHUB_ACTIONS)) {
+            Write-Host "Tests duration: $($timer.Elapsed)"
+        }
     }
 }
 
@@ -275,197 +291,203 @@ try {
     }
     catch { $treeShaAtStart = '' }
 
-    Invoke-Step 'Validate module definitions' {
-        & (Join-Path $repoRoot 'scripts\omp\validate-module-definitions.ps1')
-    }
-
-    Invoke-Step 'Validate module SQL ownership' {
-        & (Join-Path $repoRoot 'scripts\omp\Test-ModuleSqlGuards.ps1')
-    }
-
-    # The check that caught every broken push. A shared project changed without
-    # its consumers moving fails HERE, not in a mail 90 seconds after the push.
-    Invoke-Step 'Validate component versions' {
-        & (Join-Path $repoRoot 'scripts\omp\validate-component-versions.ps1') -BaseCommit $BaseCommit
-    }
-
-    Invoke-Step 'Validate Web.Shared contracts' {
-        & (Join-Path $repoRoot 'scripts\omp\validate-webshared-contracts.ps1')
-    }
-
-    # Exit 3 means no measured drift, but at least one consumer could not be measured
-    # (for example, no checkout or one behind its recorded upstream). A checkout
-    # without an upstream, including detached HEAD, is measured: stale carried
-    # files there are DRIFT and exit 1. Exit 3 stays visible in the summary
-    # without making a single-checkout CI a platform-gate failure.
-    Invoke-Step 'Validate shared file propagation' -NotMeasuredExitCode 3 {
-        & (Join-Path $repoRoot 'scripts\omp\validate-shared-file-propagation.ps1')
-    }
-
-    Invoke-Step 'Analyze PowerShell scripts' {
-        & (Join-Path $repoRoot 'scripts\omp\run-script-analyzer.ps1')
-    }
-
-    Invoke-Step 'Pester script tests' {
-        # Use the current shell; the pinned runner supports Windows PowerShell and pwsh.
-        & (Join-Path $repoRoot 'scripts\omp\run-script-tests.ps1')
-    }
-
-    if (-not $SkipTests) {
-        Invoke-Step 'Cross-shell artifact producer determinism' {
-            python (Join-Path $repoRoot 'scripts/omp/test-artifact-producers.py') --output (Join-Path $repoRoot ('artifacts/producer-determinism-' + [Guid]::NewGuid().ToString('N')))
+    $quickSteps = @(
+        New-GateStep 'Validate module definitions' {
+            & (Join-Path $repoRoot 'scripts\omp\validate-module-definitions.ps1')
         }
-        Invoke-Step 'Deterministic publish and artifact package' {
-            & (Join-Path $repoRoot 'scripts\omp\test-deterministic-publish.ps1')
-        }
-        Invoke-Step 'Static web assets ordering and content sensitivity' {
-            python (Join-Path $repoRoot 'scripts/omp/test-static-web-assets.py') --output (Join-Path $repoRoot ('artifacts/static-assets-' + [Guid]::NewGuid().ToString('N')))
-        }
-        $buildStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        Invoke-Step 'Build solution' {
-            dotnet build (Join-Path $repoRoot 'OpenModulePlatform.slnx') --configuration Release --nologo -v q -nodeReuse:false -p:UseSharedCompilation=false
-        }
-        $buildStopwatch.Stop()
-        $buildDurationMs = $buildStopwatch.ElapsedMilliseconds
 
-        $testsStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        Invoke-Step 'Tests' {
-            $projects = @(
-                'OpenModulePlatform.HostAgent.Runtime.Tests',
-                'OpenModulePlatform.Portal.Tests',
-                'OpenModulePlatform.Bootstrapper.Tests',
-                'OpenModulePlatform.Installation.Tests',
-                'OpenModulePlatform.Installer.Tests',
-                'OpenModulePlatform.Worker.Abstractions.Tests',
-                'OpenModulePlatform.Worker.ExampleWorkerAppModule.Tests',
-                'OpenModulePlatform.WorkerProcessHost.Tests',
-                'OpenModulePlatform.WorkerManager.WindowsService.Tests',
-                # The analyzer suite used to run only in CI (through the solution
-                # filter); an analyzer regression therefore first showed up after
-                # the push, which is exactly what this gate exists to prevent.
-                'OpenModulePlatform.Web.Shared.Analyzers.Tests',
-                'OpenModulePlatform.Web.ContextGuardModule.Tests'
-            )
-            # Remove stale TRX files so the zero-execution gate below only sees
-            # the current run; old files would mask a run that produced nothing.
-            # Deterministic TRX location owned by local-ci: telemetry reads
-            # Counters from exactly this run; nothing else lives here.
-            $testResultsDirectory = $localCiTrxRoot
-            if (Test-Path -LiteralPath $testResultsDirectory) {
-                Remove-Item -LiteralPath $testResultsDirectory -Recurse -Force
+        New-GateStep 'Validate module SQL ownership' {
+            & (Join-Path $repoRoot 'scripts\omp\Test-ModuleSqlGuards.ps1')
+        }
+
+        New-GateStep 'Validate Web.Shared contracts' {
+            & (Join-Path $repoRoot 'scripts\omp\validate-webshared-contracts.ps1')
+        }
+
+        # Exit 3 means no measured drift, but at least one consumer could not be measured
+        # (for example, no checkout or one behind its recorded upstream). A checkout
+        # without an upstream, including detached HEAD, is measured: stale carried
+        # files there are DRIFT and exit 1. Exit 3 stays visible in the summary
+        # without making a single-checkout CI a platform-gate failure.
+        New-GateStep 'Validate shared file propagation' -NotMeasuredExitCode 3 {
+            & (Join-Path $repoRoot 'scripts\omp\validate-shared-file-propagation.ps1')
+        }
+
+        New-GateStep 'Analyze PowerShell scripts' {
+            & (Join-Path $repoRoot 'scripts\omp\run-script-analyzer.ps1')
+        }
+
+        New-GateStep 'JavaScript tests' {
+            & (Join-Path $repoRoot 'scripts\test-github-findings-source.ps1') -Suite Node
+        }
+    )
+
+    $longSteps = @(
+        New-GateStep 'Validate component versions' {
+            & (Join-Path $repoRoot 'scripts\omp\validate-component-versions.ps1') -BaseCommit $BaseCommit
+        }
+
+        New-GateStep 'Pester script tests' {
+            # Use the current shell; the pinned runner supports Windows PowerShell and pwsh.
+            & (Join-Path $repoRoot 'scripts\omp\run-script-tests.ps1')
+        }
+
+        if (-not $SkipTests) {
+            New-GateStep 'Cross-shell artifact producer determinism' {
+                python (Join-Path $repoRoot 'scripts/omp/test-artifact-producers.py') --output (Join-Path $repoRoot ('artifacts/producer-determinism-' + [Guid]::NewGuid().ToString('N')))
             }
-            $null = New-Item -ItemType Directory -Path $testResultsDirectory
-            $filters = @{}
-            $minimumTrxFiles = $projects.Count
-            if ($env:LOCAL_CI_OFFLOAD -and -not (Test-Path Env:GITHUB_ACTIONS)) {
-                python $env:LOCAL_CI_OFFLOAD $repoRoot $testResultsDirectory
-                if ($LASTEXITCODE -eq 3) {
-                    Write-Host 'No remote tests started. Running all projects locally.'
-                }
-                elseif ($LASTEXITCODE -ne 0) {
-                    throw "Test offload failed (exit $LASTEXITCODE)."
-                }
-                else {
-                    $manifest = Join-Path $testResultsDirectory 'offload.json'
-                    # The pre-push hook runs Windows PowerShell 5.1, which has no System.Text.Json.
-                    $document = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
-                    $maps = @(if ($document -is [Management.Automation.PSCustomObject]) {
-                        $document.PSObject.Properties | Where-Object { $_.Name -ceq 'projects' }
-                    })
-                    if ($maps.Count -ne 1 -or $maps[0].Value -isnot [Management.Automation.PSCustomObject]) {
-                        throw 'Expected a projects object in offload.json.'
-                    }
-                    foreach ($entry in $maps[0].Value.PSObject.Properties) {
-                        if ($projects -cnotcontains $entry.Name) { throw "Unknown offload project: $($entry.Name)" }
-                        if ($entry.Value -isnot [string]) { throw "Invalid filter for $($entry.Name)" }
-                        $filters.Add($entry.Name, $entry.Value)
-                    }
+            New-GateStep 'Deterministic publish and artifact package' {
+                & (Join-Path $repoRoot 'scripts\omp\test-deterministic-publish.ps1')
+            }
+            New-GateStep 'Static web assets ordering and content sensitivity' {
+                python (Join-Path $repoRoot 'scripts/omp/test-static-web-assets.py') --output (Join-Path $repoRoot ('artifacts/static-assets-' + [Guid]::NewGuid().ToString('N')))
+            }
+            New-GateStep 'Build solution' {
+                dotnet build (Join-Path $repoRoot 'OpenModulePlatform.slnx') --configuration Release --nologo -v q -nodeReuse:false -p:UseSharedCompilation=false
+            }
 
-                    # Both TRX readers scan only the top level. Preserve the adapter's
-                    # originals and count exactly one copy per declared project.
-                    $script:testsOffloaded = $filters.Count -gt 0
-                    if ($testsOffloaded) {
-                        $remoteFiles = @(Get-ChildItem -LiteralPath (Join-Path $testResultsDirectory 'offload') -Recurse -File -Filter '*.trx')
-                        foreach ($name in $filters.Keys) {
-                            $files = @($remoteFiles | Where-Object Name -CEQ "$name.trx")
-                            if ($files.Count -ne 1) { throw "Expected one remote TRX for $name." }
-                            Copy-Item -LiteralPath $files[0].FullName -Destination (Join-Path $testResultsDirectory "$name.remote.trx")
-                            if ($filters[$name]) { $minimumTrxFiles++ }
+            New-GateStep 'Tests' {
+                $projects = @(
+                    'OpenModulePlatform.HostAgent.Runtime.Tests',
+                    'OpenModulePlatform.Portal.Tests',
+                    'OpenModulePlatform.Bootstrapper.Tests',
+                    'OpenModulePlatform.Installation.Tests',
+                    'OpenModulePlatform.Installer.Tests',
+                    'OpenModulePlatform.Worker.Abstractions.Tests',
+                    'OpenModulePlatform.Worker.ExampleWorkerAppModule.Tests',
+                    'OpenModulePlatform.WorkerProcessHost.Tests',
+                    'OpenModulePlatform.WorkerManager.WindowsService.Tests',
+                    # The analyzer suite used to run only in CI (through the solution
+                    # filter); an analyzer regression therefore first showed up after
+                    # the push, which is exactly what this gate exists to prevent.
+                    'OpenModulePlatform.Web.Shared.Analyzers.Tests',
+                    'OpenModulePlatform.Web.ContextGuardModule.Tests'
+                )
+                # Remove stale TRX files so the zero-execution gate below only sees
+                # the current run; old files would mask a run that produced nothing.
+                # Deterministic TRX location owned by local-ci: telemetry reads
+                # Counters from exactly this run; nothing else lives here.
+                $testResultsDirectory = $localCiTrxRoot
+                if (Test-Path -LiteralPath $testResultsDirectory) {
+                    Remove-Item -LiteralPath $testResultsDirectory -Recurse -Force
+                }
+                $null = New-Item -ItemType Directory -Path $testResultsDirectory
+                $filters = @{}
+                $minimumTrxFiles = $projects.Count
+                if ($env:LOCAL_CI_OFFLOAD -and -not (Test-Path Env:GITHUB_ACTIONS)) {
+                    python $env:LOCAL_CI_OFFLOAD $repoRoot $testResultsDirectory
+                    if ($LASTEXITCODE -eq 3) {
+                        Write-Host 'No remote tests started. Running all projects locally.'
+                    }
+                    elseif ($LASTEXITCODE -ne 0) {
+                        throw "Test offload failed (exit $LASTEXITCODE)."
+                    }
+                    else {
+                        $manifest = Join-Path $testResultsDirectory 'offload.json'
+                        # The pre-push hook runs Windows PowerShell 5.1, which has no System.Text.Json.
+                        $document = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
+                        $maps = @(if ($document -is [Management.Automation.PSCustomObject]) {
+                            $document.PSObject.Properties | Where-Object { $_.Name -ceq 'projects' }
+                        })
+                        if ($maps.Count -ne 1 -or $maps[0].Value -isnot [Management.Automation.PSCustomObject]) {
+                            throw 'Expected a projects object in offload.json.'
+                        }
+                        foreach ($entry in $maps[0].Value.PSObject.Properties) {
+                            if ($projects -cnotcontains $entry.Name) { throw "Unknown offload project: $($entry.Name)" }
+                            if ($entry.Value -isnot [string]) { throw "Invalid filter for $($entry.Name)" }
+                            $filters.Add($entry.Name, $entry.Value)
+                        }
+
+                        # Both TRX readers scan only the top level. Preserve the adapter's
+                        # originals and count exactly one copy per declared project.
+                        $script:testsOffloaded = $filters.Count -gt 0
+                        if ($testsOffloaded) {
+                            $remoteFiles = @(Get-ChildItem -LiteralPath (Join-Path $testResultsDirectory 'offload') -Recurse -File -Filter '*.trx')
+                            foreach ($name in $filters.Keys) {
+                                $files = @($remoteFiles | Where-Object Name -CEQ "$name.trx")
+                                if ($files.Count -ne 1) { throw "Expected one remote TRX for $name." }
+                                Copy-Item -LiteralPath $files[0].FullName -Destination (Join-Path $testResultsDirectory "$name.remote.trx")
+                                if ($filters[$name]) { $minimumTrxFiles++ }
+                            }
                         }
                     }
                 }
-            }
-            # A skipped project used to read as a passing one: the loop simply
-            # never ran it. A missing csproj means a renamed/moved project, and
-            # that is a hard failure, not a warning: the remaining projects
-            # would still satisfy the zero-execution gate, and the green run
-            # would even stamp the gate cache, silently dropping the project's
-            # coverage from then on.
-            foreach ($project in $projects) {
-                $path = Join-Path $repoRoot ("{0}\{0}.csproj" -f $project)
-                if (-not (Test-Path $path)) {
-                    throw "SKIPPED PROJECT: $project -- no project file at $path. A renamed/moved test project must update this list, not hide."
-                }
-                $filterArgs = @()
-                $logName = "$project.trx"
-                if ($filters.ContainsKey($project)) {
-                    if ($filters[$project] -eq '') { continue }
-                    # Splat directly to the native executable. A 25k filter fits
-                    # CreateProcess but exceeds the command interpreter's limit.
-                    $filterArgs = @('--filter', $filters[$project])
-                    $logName = "$project.local.trx"
-                }
-                # LogFileName names each trx after its project: the default
-                # machine/user/timestamp name lets two projects finishing in
-                # the same second overwrite each other, and named files make
-                # the gate's per-file output readable.
-                dotnet test $path --configuration Release --nologo -v q --no-build -nodeReuse:false -p:UseSharedCompilation=false @filterArgs --logger "trx;LogFileName=$logName" --results-directory $testResultsDirectory
-                if ($LASTEXITCODE -ne 0) { throw "$project failed" }
-                if ($testsOffloaded -and -not (Test-Path -LiteralPath (Join-Path $testResultsDirectory $logName) -PathType Leaf)) {
-                    throw "Missing local result: $logName"
-                }
-            }
-            # Zero-execution gate: VSTest exits 0 even when nothing ran, so a
-            # green step does not prove anything executed. -RequirePerFile is
-            # correct here: every listed project is a non-UI suite that must
-            # run at least one test (the UiTests project is deliberately not
-            # in the list). -MinimumTrxFiles catches a results file that never
-            # got written at all, which the per-file check cannot see.
-            & (Join-Path $repoRoot 'scripts\omp\assert-tests-executed.ps1') -ResultsDirectory $testResultsDirectory -SuiteName 'local tests' -ShowSkipReasons -RequirePerFile -MinimumTrxFiles $minimumTrxFiles
-            if ($LASTEXITCODE -ne 0) { throw "zero-execution gate failed ($LASTEXITCODE)" }
-        }
-        if ($env:LOCAL_CI_OFFLOAD -and -not (Test-Path Env:GITHUB_ACTIONS)) {
-            Write-Host "Tests duration: $($testsStopwatch.Elapsed)"
-        }
-
-        if ($IncludeUi) {
-            Invoke-Step 'Browser UI tests' {
-                $previousUiRequired = $env:OMP_UITESTS_REQUIRED
-                $env:OMP_UITESTS_REQUIRED = '1'
-                try {
-                    $uiProject = Join-Path $repoRoot 'OpenModulePlatform.UiTests\OpenModulePlatform.UiTests.csproj'
-                    $uiOutput = Join-Path $repoRoot 'OpenModulePlatform.UiTests\bin\Release\net10.0'
-                    & (Join-Path $uiOutput 'playwright.ps1') install chromium
-                    if ($LASTEXITCODE -ne 0) { throw "Chromium installation failed ($LASTEXITCODE)" }
-                    $uiResults = Join-Path $localCiTrxRoot 'browser-ui'
-                    if (Test-Path -LiteralPath $uiResults) {
-                        Remove-Item -LiteralPath $uiResults -Recurse -Force
+                # A skipped project used to read as a passing one: the loop simply
+                # never ran it. A missing csproj means a renamed/moved project, and
+                # that is a hard failure, not a warning: the remaining projects
+                # would still satisfy the zero-execution gate, and the green run
+                # would even stamp the gate cache, silently dropping the project's
+                # coverage from then on.
+                foreach ($project in $projects) {
+                    $path = Join-Path $repoRoot ("{0}\{0}.csproj" -f $project)
+                    if (-not (Test-Path $path)) {
+                        throw "SKIPPED PROJECT: $project -- no project file at $path. A renamed/moved test project must update this list, not hide."
                     }
-                    $uiFilter = 'FullyQualifiedName~ModuleFragmentAuthorizationTests|FullyQualifiedName~ContentEditorRoundTripTests|FullyQualifiedName~ContextGuardModuleTests|FullyQualifiedName~RangePickerToTodayTests|FullyQualifiedName~ArtifactUploadFileChoiceTests|FullyQualifiedName~DateTimeSegmentEntryTests|FullyQualifiedName~ExampleServiceAppInstanceEditValidationTests'
-                    dotnet test $uiProject --configuration Release --nologo -v q --no-build -nodeReuse:false -p:UseSharedCompilation=false --filter $uiFilter --logger 'trx;LogFileName=BrowserUi.trx' --results-directory $uiResults
-                    if ($LASTEXITCODE -ne 0) { throw "Browser UI tests failed ($LASTEXITCODE)" }
-                    & (Join-Path $repoRoot 'scripts\omp\assert-tests-executed.ps1') -ResultsDirectory $uiResults -SuiteName 'Browser UI' -ShowSkipReasons -RequirePerFile -MinimumTrxFiles 1 -RequireTestClassPrefix 'OpenModulePlatform.UiTests.ContextGuardModuleTests' -MinimumClassExecuted 17
-                    if ($LASTEXITCODE -ne 0) { throw "Browser UI zero-execution gate failed ($LASTEXITCODE)" }
+                    $filterArgs = @()
+                    $logName = "$project.trx"
+                    if ($filters.ContainsKey($project)) {
+                        if ($filters[$project] -eq '') { continue }
+                        # Splat directly to the native executable. A 25k filter fits
+                        # CreateProcess but exceeds the command interpreter's limit.
+                        $filterArgs = @('--filter', $filters[$project])
+                        $logName = "$project.local.trx"
+                    }
+                    # LogFileName names each trx after its project: the default
+                    # machine/user/timestamp name lets two projects finishing in
+                    # the same second overwrite each other, and named files make
+                    # the gate's per-file output readable.
+                    dotnet test $path --configuration Release --nologo -v q --no-build -nodeReuse:false -p:UseSharedCompilation=false @filterArgs --logger "trx;LogFileName=$logName" --results-directory $testResultsDirectory
+                    if ($LASTEXITCODE -ne 0) { throw "$project failed" }
+                    if ($testsOffloaded -and -not (Test-Path -LiteralPath (Join-Path $testResultsDirectory $logName) -PathType Leaf)) {
+                        throw "Missing local result: $logName"
+                    }
                 }
-                finally {
-                    $env:OMP_UITESTS_REQUIRED = $previousUiRequired
+                # Zero-execution gate: VSTest exits 0 even when nothing ran, so a
+                # green step does not prove anything executed. -RequirePerFile is
+                # correct here: every listed project is a non-UI suite that must
+                # run at least one test (the UiTests project is deliberately not
+                # in the list). -MinimumTrxFiles catches a results file that never
+                # got written at all, which the per-file check cannot see.
+                & (Join-Path $repoRoot 'scripts\omp\assert-tests-executed.ps1') -ResultsDirectory $testResultsDirectory -SuiteName 'local tests' -ShowSkipReasons -RequirePerFile -MinimumTrxFiles $minimumTrxFiles
+                if ($LASTEXITCODE -ne 0) { throw "zero-execution gate failed ($LASTEXITCODE)" }
+            }
+
+            if ($IncludeUi) {
+                New-GateStep 'Browser UI tests' {
+                    $previousUiRequired = $env:OMP_UITESTS_REQUIRED
+                    $env:OMP_UITESTS_REQUIRED = '1'
+                    try {
+                        $uiProject = Join-Path $repoRoot 'OpenModulePlatform.UiTests\OpenModulePlatform.UiTests.csproj'
+                        $uiOutput = Join-Path $repoRoot 'OpenModulePlatform.UiTests\bin\Release\net10.0'
+                        & (Join-Path $uiOutput 'playwright.ps1') install chromium
+                        if ($LASTEXITCODE -ne 0) { throw "Chromium installation failed ($LASTEXITCODE)" }
+                        $uiResults = Join-Path $localCiTrxRoot 'browser-ui'
+                        if (Test-Path -LiteralPath $uiResults) {
+                            Remove-Item -LiteralPath $uiResults -Recurse -Force
+                        }
+                        $uiFilter = 'FullyQualifiedName~ModuleFragmentAuthorizationTests|FullyQualifiedName~ContentEditorRoundTripTests|FullyQualifiedName~ContextGuardModuleTests|FullyQualifiedName~RangePickerToTodayTests|FullyQualifiedName~ArtifactUploadFileChoiceTests|FullyQualifiedName~DateTimeSegmentEntryTests|FullyQualifiedName~ExampleServiceAppInstanceEditValidationTests'
+                        dotnet test $uiProject --configuration Release --nologo -v q --no-build -nodeReuse:false -p:UseSharedCompilation=false --filter $uiFilter --logger 'trx;LogFileName=BrowserUi.trx' --results-directory $uiResults
+                        if ($LASTEXITCODE -ne 0) { throw "Browser UI tests failed ($LASTEXITCODE)" }
+                        & (Join-Path $repoRoot 'scripts\omp\assert-tests-executed.ps1') -ResultsDirectory $uiResults -SuiteName 'Browser UI' -ShowSkipReasons -RequirePerFile -MinimumTrxFiles 1 -RequireTestClassPrefix 'OpenModulePlatform.UiTests.ContextGuardModuleTests' -MinimumClassExecuted 17
+                        if ($LASTEXITCODE -ne 0) { throw "Browser UI zero-execution gate failed ($LASTEXITCODE)" }
+                    }
+                    finally {
+                        $env:OMP_UITESTS_REQUIRED = $previousUiRequired
+                    }
                 }
             }
         }
-    }
-    else {
-        Write-Host ""
-        Write-Host "SKIPPED: build and tests (-SkipTests). Not a substitute for the gate."
+    )
+
+    foreach ($step in $quickSteps) { Invoke-Step @step }
+    foreach ($step in $longSteps) {
+        if ($failures.Count -gt 0 -and -not $ContinueOnFailure) {
+            $script:localCiStepResults += [pscustomobject]@{
+                name = $step.Name; result = 'NOT RUN'; duration_ms = $null
+            }
+            continue
+        }
+        Invoke-Step @step
     }
 
     # --- Telemetry: one compact JSONL line per run. Written AFTER the gate
@@ -473,8 +495,12 @@ try {
     # Write-Warning and can never change the exit code. ---
     $localCiTimer.Stop()
     if ($SkipTests) {
+        Write-Host "SKIPPED: build and tests (-SkipTests). Not a substitute for the gate."
         $telemetryTestStatus = 'skipped'
         $telemetrySkipReason = '-SkipTests: build and tests not run'
+    }
+    elseif ($localCiStepResults.Where({ $_.name -eq 'Tests' -and $_.result -eq 'NOT RUN' }).Count) {
+        $telemetrySkipReason = 'Stopped after an earlier failure'
     }
     else {
         $telemetryTestStatus = if ($failures -contains 'Tests') { 'failed' } else { 'passed' }
@@ -521,7 +547,7 @@ try {
     $telemetryStatus = if ($failures.Count -eq 0) { 'pass' } else { 'fail' }
     try {
         if (Get-Command Write-LocalCiTelemetry -ErrorAction SilentlyContinue) {
-            Write-LocalCiTelemetry -Repo 'OpenModulePlatform' -RepositoryRoot $repoRoot -Status $telemetryStatus -DurationMs $localCiTimer.ElapsedMilliseconds -BuildDurationMs $buildDurationMs -TestStatus $telemetryTestStatus -TestCount $telemetryTestCount -TestSkipReason $telemetrySkipReason -Suites $telemetrySuites
+            Write-LocalCiTelemetry -Repo 'OpenModulePlatform' -RepositoryRoot $repoRoot -Status $telemetryStatus -DurationMs $localCiTimer.ElapsedMilliseconds -BuildDurationMs $buildDurationMs -TestStatus $telemetryTestStatus -TestCount $telemetryTestCount -TestSkipReason $telemetrySkipReason -Suites $telemetrySuites -Steps $localCiStepResults
         }
     }
     catch {
@@ -591,6 +617,9 @@ try {
         exit 0
     }
 
+    foreach ($row in $localCiStepResults) {
+        if ($row.result -eq 'NOT RUN') { Write-Host "  - NOT RUN: $($row.name)" }
+    }
     Write-Host "LOCAL CI FAILED"
     foreach ($failure in $failures) { Write-Host "  - $failure" }
     Set-LocalCiRunState -Status 'failed' -StepStatus 'not-running' -ExitCode 1

@@ -57,6 +57,7 @@ Describe 'Local CI baseline and gate stamp' {
             $null = New-Item -ItemType Directory -Path $omp -Force
             Copy-Item -LiteralPath (Join-Path $source 'scripts\local-ci.ps1') -Destination (Join-Path $root 'scripts\local-ci.ps1')
             Copy-Item -LiteralPath (Join-Path $source 'scripts\omp\local-ci-gate-cache.ps1') -Destination $omp
+            [IO.File]::WriteAllText((Join-Path $root 'scripts/test-github-findings-source.ps1'), 'param([string]$Suite)')
             foreach ($name in @(
                 'validate-module-definitions', 'Test-ModuleSqlGuards', 'validate-webshared-contracts',
                 'validate-shared-file-propagation', 'run-script-analyzer', 'test-deterministic-publish',

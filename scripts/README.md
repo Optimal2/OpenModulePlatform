@@ -12,6 +12,8 @@ still part of the current OMP object/installer model.
   `scripts/omp/bump-version.ps1` instead (see `docs/OMP_COMPONENT_MANIFEST.md`).
 - `local-ci.ps1` is the local validation and pre-push gate;
   `local-ci-telemetry.ps1` supplies its best-effort, non-gate-breaking counters.
+  Run `./test-github-findings-source.ps1 -Suite Node` from this directory for
+  the same JavaScript discovery and execution check used locally and in CI.
 - `setup-hooks.ps1` activates the tracked Git hooks for the local gate.
 - `bootstrap-secret-fields.ps1` defines the portable bootstrap secret fields;
   `protect-bootstrap-config-secrets.ps1` encrypts those values before they are

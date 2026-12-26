@@ -134,10 +134,10 @@ Describe 'Local CI gate cache stamp' {
         $verdict.Reason | Should -Match 'validator_key'
     }
 
-    It 'rejects a stamp whose validator key differs' {
+    It 'rejects the pre-JavaScript gate key even with complete steps' {
         $fixture = New-GateCacheFixture -Base $TestDrive
         $stamp = Read-GateCacheStamp -Path $fixture.Stamp
-        $stamp.validator_key = 'other-key'
+        $stamp.validator_key = 'local-ci-v1'
         New-GateCacheStamp -Stamp $stamp -Path $fixture.Stamp
         $verdict = Test-LocalCiGateStamp -StampPath $fixture.Stamp -ExpectedTreeSha 'tree-sha' -ExpectedBaselineSha 'baseline-sha' -RepositoryRoot $fixture.Root
         $verdict.Accepted | Should -BeFalse
@@ -203,16 +203,17 @@ Describe 'Local CI gate cache stamp' {
         (Read-GateCacheStamp -Path $stamp).schema_version | Should -Be 1
     }
 
-    It 'keeps the required step list in sync with the Invoke-Step names in local-ci.ps1' {
+    It 'keeps the required step list in sync with the New-GateStep names in local-ci.ps1' {
         $ast = (Get-Command (Join-Path $source 'scripts/local-ci.ps1')).ScriptBlock.Ast
         $names = @($ast.FindAll({
             param($node)
             $node -is [Management.Automation.Language.CommandAst] -and
-                $node.GetCommandName() -eq 'Invoke-Step'
+                $node.GetCommandName() -eq 'New-GateStep'
         }, $true) | ForEach-Object {
             $first = $_.CommandElements[1]
             if ($first -is [Management.Automation.Language.StringConstantExpressionAst]) { $first.Value }
         } | Where-Object { $_ })
+        (Get-LocalCiGateCacheRequiredSteps) | Should -Contain 'JavaScript tests'
         $expected = @((Get-LocalCiGateCacheRequiredSteps) + @('Browser UI tests'))
         foreach ($name in $names) { $expected | Should -Contain $name }
         foreach ($name in $expected) { $names | Should -Contain $name }

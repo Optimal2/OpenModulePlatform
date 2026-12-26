@@ -96,6 +96,15 @@ Use the narrowest level that gives real confidence:
 - Formatting hygiene: `git diff --check`
 - Local web visibility: publish/update the runtime, then verify the relevant localhost URL
 
+Local CI finishes all quick checks (module definitions, SQL ownership, Web.Shared
+contracts, shared file propagation, PowerShell analysis and JavaScript tests).
+Any failure stops the gate before component versions. From component versions
+onward, the first failure stops the remaining steps. Use `-ContinueOnFailure`
+to collect all failures. The exit code stays nonzero and no failed run is stamped.
+The JSONL record adds `failed_steps` and ordered `steps` with `name`, `result`
+and `duration_ms`. A step blocked by a failure is `NOT RUN` with null duration.
+Only unmeasured shared file propagation can count as `SKIP` in a green stamp.
+
 Outside GitHub Actions, set `LOCAL_CI_OFFLOAD` to a Python adapter path to split the
 `scripts/local-ci.ps1` Tests step. The adapter receives the repository root and results
 directory. On success it writes `offload/<project>.trx` and an `offload.json` projects

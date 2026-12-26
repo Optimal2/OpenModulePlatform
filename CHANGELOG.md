@@ -17,6 +17,10 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Added
 
+- Local and hosted CI discover and run `tests/*.test.cjs`. Local CI records
+  step durations and failures, finishes all quick checks before stopping on
+  failure, and supports `-ContinueOnFailure` for full diagnostics.
+
 - **Post-deployment SQL-access check for web app runtime accounts.**
   After HostAgent deploys (or re-applies) a web app, it resolves the Windows
   account the IIS application pool runs as and checks it read-only against the

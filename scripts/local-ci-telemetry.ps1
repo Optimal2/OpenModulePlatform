@@ -209,7 +209,8 @@ function Write-LocalCiTelemetry {
         [string]$TestSkipReason = '',
 
         [Parameter(Mandatory = $false)]
-        [object[]]$Suites = @()
+        [object[]]$Suites = @(),
+        [object[]]$Steps = @()
     )
 
     # Throws on failure; the caller's try/catch turns that into a visible
@@ -258,6 +259,8 @@ function Write-LocalCiTelemetry {
         test_count        = $TestCount
         test_skip_reason  = $TestSkipReason
         suites            = @($Suites)
+        steps             = @($Steps)
+        failed_steps      = @($Steps | Where-Object result -EQ 'FAIL' | ForEach-Object { $_.name })
     }
     $json = ConvertTo-Json -InputObject $record -Compress -Depth 8
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
