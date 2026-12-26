@@ -52,47 +52,28 @@ public static partial class InstallationEngine
         }
     }
 
-    public static async Task EnsureRuntimeDatabaseAccessAsync(BootstrapConfig config)
-    {
-        if (!config.Sql.GrantRuntimeDatabaseAccess)
-        {
-            return;
-        }
+    /// <summary>
+    /// Visibility probe for one runtime account. SUSER_ID() and DATABASE_PRINCIPAL_ID()
+    /// return NULL both for a missing principal and for one the caller cannot see, so the
+    /// probe first establishes whether the caller can see all principals at all.
+    /// Executed by the installer; never contains CREATE LOGIN.
+    /// </summary>
+    internal const string ProbeRuntimeAccountBatchSql = @"
+SELECT
+    CASE WHEN HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW ANY DEFINITION') = 1
+          OR IS_SRVROLEMEMBER(N'sysadmin') = 1
+          OR IS_SRVROLEMEMBER(N'securityadmin') = 1 THEN 1 ELSE 0 END,
+    SUSER_ID(@runtime_user_name),
+    CASE WHEN HAS_PERMS_BY_NAME(NULL, 'DATABASE', 'VIEW DEFINITION') = 1
+          OR IS_ROLEMEMBER(N'db_owner') = 1 THEN 1 ELSE 0 END,
+    DATABASE_PRINCIPAL_ID(@runtime_user_name);";
 
-        var accountNames = ResolveRuntimeAccountNames(config)
-            .SelectMany(ResolveWindowsAccountNameCandidates)
-            .Where(static accountName => !IsBuiltInServiceIdentity(accountName))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(static accountName => accountName, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-
-        if (accountNames.Count == 0)
-        {
-            return;
-        }
-
-        InstallOutput.Info("> Runtime database access");
-        await using var connection = new SqlConnection(BuildConnectionString(config.Sql, config.Sql.Database));
-        await connection.OpenAsync();
-
-        foreach (var accountName in accountNames)
-        {
-            var granted = await EnsureDatabaseReaderWriterAsync(
-                connection,
-                accountName,
-                config.Sql.CommandTimeoutSeconds);
-            InstallOutput.Info(granted
-                ? $"  {accountName}: db_datareader/db_datawriter."
-                : $"  {accountName}: skipped; no matching SQL login exists.");
-        }
-    }
-
-    internal static async Task<bool> EnsureDatabaseReaderWriterAsync(
-        SqlConnection connection,
-        string accountName,
-        int commandTimeoutSeconds)
-    {
-        const string sql = @"
+    /// <summary>
+    /// Creates the database user and the db_datareader/db_datawriter memberships when the
+    /// login exists. Executed by the installer; never contains CREATE LOGIN (logins are an
+    /// administrator decision and are only ever printed, never executed).
+    /// </summary>
+    internal const string EnsureReaderWriterBatchSql = @"
 DECLARE @UserName sysname = @runtime_user_name;
 DECLARE @Sql nvarchar(max);
 
@@ -121,7 +102,112 @@ END;
 
 SELECT CASE WHEN DATABASE_PRINCIPAL_ID(@UserName) IS NULL THEN 0 ELSE 1 END;";
 
-        await using var command = new SqlCommand(sql, connection)
+    public static async Task<IReadOnlyList<RuntimeDatabaseAccessFinding>> EnsureRuntimeDatabaseAccessAsync(BootstrapConfig config)
+    {
+        if (!config.Sql.GrantRuntimeDatabaseAccess)
+        {
+            return [];
+        }
+
+        var accountNames = ResolveRuntimeAccountNames(config)
+            .SelectMany(ResolveWindowsAccountNameCandidates)
+            .Where(static accountName => !IsBuiltInServiceIdentity(accountName))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(static accountName => accountName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (accountNames.Count == 0)
+        {
+            return [];
+        }
+
+        InstallOutput.Info("> Runtime database access");
+        await using var connection = new SqlConnection(BuildConnectionString(config.Sql, config.Sql.Database));
+        await connection.OpenAsync();
+
+        var findings = new List<RuntimeDatabaseAccessFinding>(accountNames.Count);
+        foreach (var accountName in accountNames)
+        {
+            findings.Add(await EnsureOneRuntimeAccountAsync(
+                connection,
+                accountName,
+                config.Sql.CommandTimeoutSeconds));
+        }
+
+        return findings;
+    }
+
+    internal static async Task<RuntimeDatabaseAccessFinding> EnsureOneRuntimeAccountAsync(
+        SqlConnection connection,
+        string accountName,
+        int commandTimeoutSeconds)
+    {
+        var observation = await ProbeRuntimeAccountAsync(connection, accountName, commandTimeoutSeconds);
+
+        if (observation.LoginExists is null)
+        {
+            InstallOutput.Info($"  {accountName}: skipped; server principals are not readable, access is unmeasured.");
+            return RuntimeDatabaseAccessReport.Classify(observation);
+        }
+
+        if (observation.LoginExists == false)
+        {
+            InstallOutput.Info($"  {accountName}: skipped; no matching SQL login exists.");
+            return RuntimeDatabaseAccessReport.Classify(observation);
+        }
+
+        if (observation.UserExists is null)
+        {
+            InstallOutput.Info($"  {accountName}: skipped; database principals are not readable, access is unmeasured.");
+            return RuntimeDatabaseAccessReport.Classify(observation);
+        }
+
+        var granted = await EnsureDatabaseReaderWriterAsync(
+            connection,
+            accountName,
+            commandTimeoutSeconds);
+        if (granted)
+        {
+            InstallOutput.Info($"  {accountName}: db_datareader/db_datawriter.");
+            return RuntimeDatabaseAccessReport.Classify(observation with { UserExists = true });
+        }
+
+        InstallOutput.Info($"  {accountName}: skipped; the login exists but no database user could be ensured.");
+        return RuntimeDatabaseAccessReport.Classify(observation with { UserExists = false });
+    }
+
+    internal static async Task<RuntimeDatabaseAccessObservation> ProbeRuntimeAccountAsync(
+        SqlConnection connection,
+        string accountName,
+        int commandTimeoutSeconds)
+    {
+        await using var command = new SqlCommand(ProbeRuntimeAccountBatchSql, connection)
+        {
+            CommandTimeout = commandTimeoutSeconds
+        };
+        command.Parameters.AddWithValue("@runtime_user_name", accountName);
+
+        await using var reader = await command.ExecuteReaderAsync();
+        await reader.ReadAsync();
+        var canSeeServerPrincipals = reader.GetInt32(0) == 1;
+        var loginSid = reader.IsDBNull(1) ? null : (int?)reader.GetInt32(1);
+        var canSeeDatabasePrincipals = reader.GetInt32(2) == 1;
+        var databasePrincipalId = reader.IsDBNull(3) ? null : (int?)reader.GetInt32(3);
+
+        return new RuntimeDatabaseAccessObservation(
+            accountName,
+            canSeeServerPrincipals ? loginSid.HasValue : null,
+            canSeeDatabasePrincipals ? databasePrincipalId.HasValue : null,
+            RuntimeDatabaseAccessPolicy.RequiresExecuteGrant,
+            HasExecute: null);
+    }
+
+    internal static async Task<bool> EnsureDatabaseReaderWriterAsync(
+        SqlConnection connection,
+        string accountName,
+        int commandTimeoutSeconds)
+    {
+        await using var command = new SqlCommand(EnsureReaderWriterBatchSql, connection)
         {
             CommandTimeout = commandTimeoutSeconds
         };

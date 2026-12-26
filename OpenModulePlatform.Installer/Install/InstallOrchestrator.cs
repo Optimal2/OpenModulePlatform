@@ -137,14 +137,21 @@ public static class InstallOrchestrator
         OperatorCredentialApplier.Apply(request.Config, request.OperatorPassword);
         var previousOutput = InstallOutput.Current;
         InstallOutput.Current = progress;
+        IReadOnlyList<RuntimeDatabaseAccessFinding> runtimeAccessFindings = [];
         try
         {
-            await RunSharedInstallChainAsync(request, progress, cancellationToken);
+            runtimeAccessFindings = await RunSharedInstallChainAsync(request, progress, cancellationToken);
         }
         finally
         {
             InstallOutput.Current = previousOutput;
         }
+
+        RuntimeDatabaseAccessReport.WriteFinalSummary(
+            progress,
+            request.Config.Sql.Database,
+            runtimeAccessFindings,
+            RuntimeDatabaseAccessPolicy.RequiresExecuteGrant);
 
         // 5. Wait for the HostAgent's first successful sync, then probe the portal.
         var config = request.Config;
@@ -219,17 +226,18 @@ public static class InstallOrchestrator
     /// RunBootstrapAsync, minus CreateDatabaseIfConfiguredAsync: the database
     /// must already exist (verified by the prerequisite check).
     /// </summary>
-    internal static async Task RunSharedInstallChainAsync(
+    internal static async Task<IReadOnlyList<RuntimeDatabaseAccessFinding>> RunSharedInstallChainAsync(
         InstallRequest request,
         IInstallProgress progress,
         CancellationToken cancellationToken)
     {
         var config = request.Config;
+        IReadOnlyList<RuntimeDatabaseAccessFinding> runtimeAccessFindings = [];
         if (config.Sql.Enabled)
         {
             await InstallationEngine.RunSqlAsync(config, request.ConfigPath, request.PayloadRoot);
             await InstallationEngine.ImportModuleDefinitionsAsync(config, request.PayloadRoot);
-            await InstallationEngine.EnsureRuntimeDatabaseAccessAsync(config);
+            runtimeAccessFindings = await InstallationEngine.EnsureRuntimeDatabaseAccessAsync(config);
         }
 
         var preparedConfigurationFiles = InstallationEngine.PrepareArtifacts(
@@ -246,6 +254,8 @@ public static class InstallOrchestrator
             InstallationEngine.EnsureRuntimeFilesystemAccess(config);
             await InstallationEngine.InstallHostAgentAsync(config, request.PayloadRoot);
         }
+
+        return runtimeAccessFindings;
     }
 
     /// <summary>What <c>--dry-run</c> prints: the same decisions, as "would" lines.</summary>

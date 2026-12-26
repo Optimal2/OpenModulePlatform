@@ -103,6 +103,14 @@ Install then, in order:
    `http` — then shows the success summary or the exact failing step with the
    log path.
 
+A runtime account whose SQL Server login is missing (or whose database user
+is missing, or whose access cannot be verified) does not fail the install,
+but it ends as a `WARNING` in the final summary: the account name plus the
+SQL an administrator can run (`CREATE LOGIN ... FROM WINDOWS;`,
+`CREATE USER ... FOR LOGIN ...;`, the `db_datareader` / `db_datawriter`
+memberships). The installer never creates logins itself. A check that cannot
+be made is reported as unmeasured, never as ok and never as missing.
+
 Every step is written to a timestamped log file next to the executable.
 UI text is English or Swedish, picked from the OS display language.
 Unexpected failures (UI thread, background exceptions, malformed JSON) are

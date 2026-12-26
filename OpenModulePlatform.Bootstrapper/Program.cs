@@ -165,12 +165,13 @@ internal static partial class Program
                 return 2;
             }
 
+            IReadOnlyList<RuntimeDatabaseAccessFinding> runtimeAccessFindings = [];
             if (config.Sql.Enabled)
             {
                 await CreateDatabaseIfConfiguredAsync(config);
                 await RunSqlAsync(config, configPath, payloadRoot);
                 await ImportModuleDefinitionsAsync(config, payloadRoot);
-                await EnsureRuntimeDatabaseAccessAsync(config);
+                runtimeAccessFindings = await EnsureRuntimeDatabaseAccessAsync(config);
             }
 
             var preparedArtifactConfigurationFiles = PrepareArtifacts(
@@ -188,6 +189,11 @@ internal static partial class Program
                 await InstallHostAgentAsync(config, payloadRoot);
             }
 
+            RuntimeDatabaseAccessReport.WriteFinalSummary(
+                InstallOutput.Current,
+                config.Sql.Database,
+                runtimeAccessFindings,
+                RuntimeDatabaseAccessPolicy.RequiresExecuteGrant);
             Console.WriteLine();
             Console.WriteLine("OpenModulePlatform bootstrap completed.");
             return 0;
@@ -227,6 +233,7 @@ internal static partial class Program
             WritePlan(config, configPath, payloadRoot);
             WriteArtifactSelectionMessages(artifactSelectionMessages);
 
+            IReadOnlyList<RuntimeDatabaseAccessFinding> runtimeAccessFindings = [];
             if (config.Sql.Enabled)
             {
                 await ImportModuleDefinitionsAsync(
@@ -234,7 +241,7 @@ internal static partial class Program
                     payloadRoot,
                     onlyNewerOrChanged: true,
                     trustSameVersion: trustVersionNumbers);
-                await EnsureRuntimeDatabaseAccessAsync(config);
+                runtimeAccessFindings = await EnsureRuntimeDatabaseAccessAsync(config);
             }
 
             var preparedArtifactConfigurationFiles = PrepareArtifacts(
@@ -283,6 +290,11 @@ internal static partial class Program
                 }
             }
 
+            RuntimeDatabaseAccessReport.WriteFinalSummary(
+                InstallOutput.Current,
+                config.Sql.Database,
+                runtimeAccessFindings,
+                RuntimeDatabaseAccessPolicy.RequiresExecuteGrant);
             Console.WriteLine();
             Console.WriteLine("OpenModulePlatform upgrade/complete completed.");
             return 0;

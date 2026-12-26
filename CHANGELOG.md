@@ -25,6 +25,13 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   memberships present. A missing login or user is drift with the administrator
   SQL to run by hand; an unverifiable check (no principal visibility, pool
   unreadable here) is `Unmeasured`, never silently healthy.
+- **Runtime database access warnings in the final summary.** The installer and
+  the Bootstrapper now end with a `WARNING` naming every runtime account whose
+  SQL Server login is missing, whose database user is missing, or whose access
+  could not be verified, together with the `CREATE LOGIN` / `CREATE USER` /
+  role SQL an administrator can run. A check that cannot be made is reported as
+  unmeasured, never as ok. The installer still never creates logins itself.
+
 - **Opt-in To/Today action in the shared range picker.** A host with
   `data-omp-daterange` can set `data-to-today="true"` to show a localized Today
   button beside the To field. It changes only the to-date draft, respects the
