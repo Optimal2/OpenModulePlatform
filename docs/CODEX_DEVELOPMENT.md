@@ -110,8 +110,9 @@ Only unmeasured shared file propagation can count as `SKIP` in a green stamp.
 `scripts/local-ci.ps1 -Lanes 3` runs the same quick checks sequentially, then
 starts three hidden Windows PowerShell or pwsh processes using the current
 engine. An explicit argument overrides `OMP_LOCAL_CI_LANES`. The default
-`1` keeps the original order (versions, Pester, determinism checks, build,
-tests, optional UI). Only 1 and 3 are valid. A two-lane schedule would need
+`1` runs the long steps sequentially after the quick checks (component
+versions, Pester, producer determinism, deterministic publish, static web
+assets, build, tests, optional UI). Only 1 and 3 are valid. A two-lane schedule would need
 a separate grouping and is rejected. With `-SkipTests`, only versions and
 Pester follow the quick checks and the gate cannot stamp.
 

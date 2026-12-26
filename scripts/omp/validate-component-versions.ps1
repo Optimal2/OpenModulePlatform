@@ -97,7 +97,7 @@ function Build-WebSharedForBinaryIdentity {
 
     $pathMap = '{0}={1}' -f $RepositoryRoot.TrimEnd('\', '/'), '/_/openmoduleplatform'
     & dotnet build $ProjectPath `
-        -nodeReuse:false -p:UseSharedCompilation=false `
+        -p:UseSharedCompilation=false `
         -c Release `
         -o $OutputRoot `
         --verbosity minimal `
