@@ -210,7 +210,8 @@ function Write-LocalCiTelemetry {
 
         [Parameter(Mandatory = $false)]
         [object[]]$Suites = @(),
-        [object[]]$Steps = @()
+        [object[]]$Steps = @(),
+        [int]$Lanes = 1
     )
 
     # Throws on failure; the caller's try/catch turns that into a visible
@@ -259,6 +260,7 @@ function Write-LocalCiTelemetry {
         test_count        = $TestCount
         test_skip_reason  = $TestSkipReason
         suites            = @($Suites)
+        lanes             = $Lanes
         steps             = @($Steps)
         failed_steps      = @($Steps | Where-Object result -EQ 'FAIL' | ForEach-Object { $_.name })
     }

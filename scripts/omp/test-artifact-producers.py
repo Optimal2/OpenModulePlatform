@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import zipfile
 
 repo = Path(__file__).resolve().parents[2]
@@ -19,14 +20,24 @@ env['TEMP'] = env['TMP'] = str(output / 'temp')
 Path(env['TEMP']).mkdir()
 
 def run(command):
-    result = subprocess.run(command, cwd=repo, env=env, capture_output=True, text=True, timeout=600)
+    result = subprocess.run(command, cwd=repo, env=env, capture_output=True, text=True, timeout=600,
+                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if result.returncode:
         raise RuntimeError(f'{command}\n{result.stdout}\n{result.stderr}')
     return result.stdout
 
 project = repo / 'scripts/dev/ArtifactDeterminismProbe/ArtifactDeterminismProbe.csproj'
-print(run(['dotnet', 'build', str(project), '-c', 'Release', '--nologo', '-v', 'q']), flush=True)
-probe = project.parent / 'bin/Release/net10.0/ArtifactDeterminismProbe.dll'
+# Hosted CI also supports --output inside the checkout, where MSBuild
+# deliberately rejects isolated build roots.
+if repo in output.parents:
+    probe_temp = tempfile.TemporaryDirectory(prefix='omp-probe-')
+    isolated = Path(probe_temp.name).resolve()
+else:
+    isolated = output / 'isolated'
+print(run(['dotnet', 'build', str(project), '-c', 'Release', '--nologo', '-v', 'q',
+           '-nodeReuse:false', '-p:UseSharedCompilation=false',
+           f'-p:OmpIsolatedBuildRoot={isolated}']), flush=True)
+probe = isolated / 'bin/ArtifactDeterminismProbe/Release/net10.0/ArtifactDeterminismProbe.dll'
 results = []
 for shell, producer in [('powershell.exe', 'installer'), ('powershell.exe', 'canonical'),
                         ('pwsh', 'installer'), ('pwsh', 'canonical'), ('dotnet', 'csharp')]:
@@ -47,7 +58,7 @@ for shell, producer in [('powershell.exe', 'installer'), ('powershell.exe', 'can
     if producer == 'csharp':
         run(['dotnet', str(probe), 'pack', str(root)])
     else:
-        run([shell, '-NoProfile', '-File', str(repo / 'scripts/dev/pack-determinism-fixture.ps1'),
+        run([shell, '-NoProfile', '-NonInteractive', '-File', str(repo / 'scripts/dev/pack-determinism-fixture.ps1'),
              '-Root', str(root), '-Producer', producer])
     hashes = json.loads(run(['dotnet', str(probe), 'hash', str(root)]))
     # Independent reader verifies CRCs and both archive layers, not just equality

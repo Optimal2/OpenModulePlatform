@@ -16,6 +16,7 @@ root = args.output.resolve()
 root.mkdir(parents=True, exist_ok=False)
 (root / 'temp').mkdir()
 env = os.environ.copy()
+run_hidden = {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)}
 env['TEMP'] = env['TMP'] = str(root / 'temp')
 repo = Path(__file__).resolve().parents[2]
 project = ET.Element('Project')
@@ -50,11 +51,12 @@ def normalize(name, data):
     path = root / f'{name}.json'
     path.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
     command = ['dotnet', 'msbuild', str(root / 'normalize.proj'), '-nologo', '-v:minimal',
+               '-nodeReuse:false', '-p:UseSharedCompilation=false',
                '-t:OmpNormalizeStaticWebAssetsPublishEndpointsLastModified',
                f'-p:StaticWebAssetEndpointsPublishManifestPath={path}']
-    subprocess.run(command, check=True, timeout=120, env=env)
+    subprocess.run(command, check=True, timeout=120, env=env, **run_hidden)
     content = path.read_bytes()
-    subprocess.run(command, check=True, timeout=120, env=env)
+    subprocess.run(command, check=True, timeout=120, env=env, **run_hidden)
     assert content == path.read_bytes(), 'Normalization is not idempotent'
     return content
 
@@ -109,9 +111,10 @@ for name in ['platform', 'consumer with spaces']:
     project_path.write_bytes((repo / 'build/DeterministicRazor/DeterministicRazor.csproj').read_bytes())
     result = subprocess.run([
         'dotnet', 'msbuild', str(project_path), '-nologo',
+        '-nodeReuse:false', '-p:UseSharedCompilation=false',
         '-getProperty:BaseIntermediateOutputPath,BaseOutputPath,PathMap',
         f'-p:OmpIsolatedBuildRoot={root / "isolated"}'
-    ], check=True, capture_output=True, text=True, timeout=120, env=env)
+    ], check=True, capture_output=True, text=True, timeout=120, env=env, **run_hidden)
     properties = json.loads(result.stdout)['Properties']
     for key in ['BaseIntermediateOutputPath', 'BaseOutputPath']:
         path = Path(properties[key]).resolve()
@@ -171,9 +174,10 @@ fixture = consumer_root / 'template'
 def build_consumer(source, isolated):
     subprocess.run([
         'dotnet', 'build', str(source / 'consumer.csproj'),
+        '-nodeReuse:false', '-p:UseSharedCompilation=false',
         '-c', 'Release', '--nologo',
         '-p:OmpIsolatedBuildRoot=' + str(isolated),
-    ], check=True, capture_output=True, text=True, timeout=300, env=env)
+    ], check=True, capture_output=True, text=True, timeout=300, env=env, **run_hidden)
 
 
 consumer_bytes = {}

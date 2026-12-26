@@ -36,6 +36,8 @@ function git {
         $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $originalAppData = $env:APPDATA
         $originalScratch = $env:AO_JOB_SCRATCH
+        $originalLanes = $env:OMP_LOCAL_CI_LANES
+        $env:OMP_LOCAL_CI_LANES = $null
         $env:APPDATA = $root
         $env:AO_JOB_SCRATCH = $root
         $scripts = Join-Path $root 'scripts'
@@ -53,6 +55,143 @@ function git {
     AfterEach {
         $env:APPDATA = $originalAppData
         $env:AO_JOB_SCRATCH = $originalScratch
+        $env:OMP_LOCAL_CI_LANES = $originalLanes
+    }
+
+    It 'defaults to one lane in the original sequential order' {
+        $run = Invoke-FixtureGate
+        $run.Code | Should -Be 0
+        $run.Record.lanes | Should -Be 1
+        $run.Record.steps[6..12].name | Should -Be @(
+            'Validate component versions','Pester script tests','Cross-shell artifact producer determinism',
+            'Deterministic publish and artifact package','Static web assets ordering and content sensitivity',
+            'Build solution','Tests')
+    }
+
+    It 'rejects invalid lanes <_> before initialization' -ForEach @('0','-1','2','banana','4') {
+        $value = $_
+        { & $fixtureGate -Lanes $value } | Should -Throw '*Lanes must be 1*'
+        Test-Path (Join-Path $root 'TestResults') | Should -BeFalse
+    }
+
+    Context 'Parallel workers' {
+        BeforeEach {
+            $env:OMP_LOCAL_CI_LANES = '3'
+            foreach ($file in 'local-ci-lanes.ps1','LocalCiLane.cs') { Copy-Item (Join-Path $source $file) $scripts }
+            $start = $gate.IndexOf('        if ($Name -eq ''JavaScript tests'')')
+            $end = $gate.IndexOf('        if ($null -ne $NotMeasuredExitCode', $start)
+            $stub = @'
+        if ($LaneDirectory) {
+            $id = Split-Path -Leaf $LaneDirectory
+            $mode = [IO.File]::ReadAllText((Join-Path $repoRoot 'mode'))
+            if ($mode -eq 'green') {
+                if ($Name -eq 'Tests') { $script:testsOffloaded = $true }
+            }
+            elseif ($mode -eq 'continue') {
+                if ($id -eq 'b' -and !$script:localCiStepResults.Count) { throw 'continue fixture' }
+            }
+            else {
+                $info = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+                $info.UseShellExecute = $false
+                $info.CreateNoWindow = $true
+                $info.Arguments = '-NoProfile -NonInteractive -File "' + (Join-Path $repoRoot 'sleep.ps1') + '"'
+                $child = [Diagnostics.Process]::Start($info)
+                [IO.File]::WriteAllText((Join-Path $repoRoot "$id.pid"), "$PID,$($child.Id)")
+                $timer = [Diagnostics.Stopwatch]::StartNew()
+                while (@(Get-ChildItem $repoRoot -Filter '*.pid').Count -lt 3 -and $timer.Elapsed.TotalSeconds -lt 10) {
+                    Start-Sleep -Milliseconds 50
+                }
+                if ($mode -eq $id) { throw "fixture failed in $id" }
+                if ($mode -eq 'crash' -and $id -eq 'b') { [Environment]::Exit(17) }
+                if ($mode -eq 'missing' -and $id -eq 'b') { [Environment]::Exit(0) }
+                Start-Sleep -Seconds 30
+            }
+        }
+
+'@
+            [IO.File]::WriteAllText($fixtureGate, $gate.Substring(0,$start) + $stub + $gate.Substring($end))
+            Set-Content (Join-Path $root 'sleep.ps1') 'Start-Sleep -Seconds 45'
+        }
+
+        It 'fails closed and reaps workers and descendants for <_>' -ForEach @('a','b','c','crash','missing','timeout') {
+            $mode = $_
+            [IO.File]::WriteAllText((Join-Path $root 'mode'), $mode)
+            $limit = if ($mode -eq 'timeout') { 10 } else { 25 }
+            $output = & $fixtureGate -LaneTimeoutSeconds $limit *>&1
+            $LASTEXITCODE | Should -Be 1
+            $log = $output -join "`n"
+            $files = @(Get-ChildItem $root -Filter '*.pid')
+            $files.Count | Should -Be 3 -Because $log
+            foreach ($file in $files) {
+                foreach ($number in ([IO.File]::ReadAllText($file.FullName) -split ',')) {
+                    Get-Process -Id $number -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+                }
+            }
+            Test-Path (Join-Path $root 'stamped') | Should -BeFalse
+            if ($mode -eq 'timeout') { $log | Should -Match 'timed out' }
+            elseif ($mode -in 'missing','crash') { $log | Should -Match 'missing or unsuccessful result' }
+            else { $log | Should -Match "fixture failed in $mode" }
+            if ($mode -eq 'b') {
+                $log | Should -Match 'NOT RUN: Pester script tests'
+                $log | Should -Match 'NOT RUN: Build solution'
+            }
+        }
+
+        It 'reaps all lane trees when the gate parent exits abruptly' {
+            [IO.File]::WriteAllText((Join-Path $root 'mode'), 'sleep')
+            $info = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+            $info.UseShellExecute = $false
+            $info.CreateNoWindow = $true
+            $info.RedirectStandardOutput = $true
+            $info.Arguments = '-NoProfile -NonInteractive -File "' + $fixtureGate + '"'
+            $parent = [Diagnostics.Process]::Start($info)
+            try {
+                for ($i = 0; $i -lt 200; $i++) {
+                    $files = @(Get-ChildItem $root -Filter '*.pid')
+                    if ($files.Count -eq 3 -or $parent.HasExited) { break }
+                    Start-Sleep -Milliseconds 100
+                }
+                $files.Count | Should -Be 3
+                $children = foreach ($file in $files) {
+                    foreach ($number in ([IO.File]::ReadAllText($file.FullName) -split ',')) {
+                        Get-Process -Id $number -ErrorAction Stop
+                    }
+                }
+            }
+            finally {
+                if (!$parent.HasExited) { $parent.Kill() }
+                $parent.WaitForExit(5000) | Should -BeTrue
+                $parent.Dispose()
+            }
+            foreach ($child in $children) { $child.WaitForExit(5000) | Should -BeTrue }
+            Test-Path (Join-Path $root 'stamped') | Should -BeFalse
+        }
+
+        It 'merges each result once and stamps a complete run' {
+            [IO.File]::WriteAllText((Join-Path $root 'mode'), 'green')
+            $run = Invoke-FixtureGate
+            $run.Code | Should -Be 0 -Because $run.Log
+            $run.Record.lanes | Should -Be 3
+            $run.Record.steps.Count | Should -Be 13
+            @($run.Record.steps.name | Sort-Object -Unique).Count | Should -Be 13
+            Test-Path (Join-Path $root 'stamped') | Should -BeTrue
+        }
+
+        It 'continues all lanes after a version failure on request' {
+            [IO.File]::WriteAllText((Join-Path $root 'mode'), 'continue')
+            $run = Invoke-FixtureGate -ContinueAll
+            $run.Code | Should -Be 1
+            $run.Record.failed_steps | Should -Be @('Validate component versions')
+            @($run.Record.steps | Where-Object result -EQ PASS).Count | Should -Be 12
+        }
+
+        It 'runs only versions and Pester after quick checks with SkipTests' {
+            [IO.File]::WriteAllText((Join-Path $root 'mode'), 'green')
+            $output = & $fixtureGate -SkipTests *>&1
+            $LASTEXITCODE | Should -Be 0 -Because ($output -join "`n")
+            ($output -join "`n") | Should -Not -Match 'Starting lane c'
+            Test-Path (Join-Path $root 'stamped') | Should -BeFalse
+        }
     }
 
     It 'reports every quick failure and records NOT RUN without stamping or reading stale TRX' {

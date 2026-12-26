@@ -105,6 +105,38 @@ The JSONL record adds `failed_steps` and ordered `steps` with `name`, `result`
 and `duration_ms`. A step blocked by a failure is `NOT RUN` with null duration.
 Only unmeasured shared file propagation can count as `SKIP` in a green stamp.
 
+### Optional parallel local CI
+
+`scripts/local-ci.ps1 -Lanes 3` runs the same quick checks sequentially, then
+starts three hidden Windows PowerShell or pwsh processes using the current
+engine. An explicit argument overrides `OMP_LOCAL_CI_LANES`. The default
+`1` keeps the original order (versions, Pester, determinism checks, build,
+tests, optional UI). Only 1 and 3 are valid. A two-lane schedule would need
+a separate grouping and is rejected. With `-SkipTests`, only versions and
+Pester follow the quick checks and the gate cannot stamp.
+
+| Group | Writes and coordination |
+| --- | --- |
+| Quick checks | The SQL guard builds under the temporary `omp-module-sql-guard/<caller hash>` root before any lane starts. |
+| A · Pester | Pester owns its module restore, temporary worker directories, TestDrive and disposable Git fixtures. SafeToClean uses fixture artifacts. IsolatedBuildRoot creates a stray file under the EventPublisher.Abstractions project's excluded `artifacts` folder and queries MSBuild properties/items. SQL guard suites use isolated validator outputs. |
+| B · Versions and determinism | Check 11 builds archived Web.Shared sources in temporary directories. Producer, publish and static asset fixtures use separate subdirectories of the external B directory. Both probe builds use absolute `OmpIsolatedBuildRoot` paths, including the producer's HostAgent.Runtime reference. Publish builds use copied sources. Static asset consumer fixtures use temporary sources. These checks run serially with node reuse and shared compilation disabled. |
+| C · Solution and tests | The build owns solution `obj` and `bin`. Tests consume those binaries sequentially and own `TestResults/local-ci`, including offload results, plus `OMP_TEST_TEMP_ROOT` (default `TestResults/omp-test-temp`). With `-IncludeUi`, the browser step uses the UiTests output and writes `browser-ui` under the same results root. |
+
+Use an external scratch directory (`AO_JOB_SCRATCH` or system temporary
+directory). Each parallel worker has a separate `omp-ci-<run id>/<lane>`
+directory for its log, run marker, step snapshots and `MSBUILDDEBUGPATH`.
+The shared NuGet cache retains its normal locking. Run only one gate per
+checkout. The parent merges snapshots in sequential order, writes one JSONL
+record with the configured `lanes` count and applies the existing stamp rules.
+The cache key and required steps are identical for both schedules.
+
+Each worker starts inside its own Windows Job Object (Windows 10 or later).
+Closing the parent's handle terminates that process tree even on parent exit.
+`-LaneTimeoutSeconds` sets the per-worker limit (default 3600, range 1–86400).
+A timeout, abnormal exit or missing result fails the gate. The parent prints
+failed worker logs and stops peers unless `-ContinueOnFailure` was requested.
+Interrupted peer steps without a completed snapshot appear as `NOT RUN`.
+
 Outside GitHub Actions, set `LOCAL_CI_OFFLOAD` to a Python adapter path to split the
 `scripts/local-ci.ps1` Tests step. The adapter receives the repository root and results
 directory. On success it writes `offload/<project>.trx` and an `offload.json` projects

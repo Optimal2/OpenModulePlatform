@@ -43,11 +43,18 @@ param(
     [string]$BaseCommit = '',
     [switch]$SkipTests,
     [switch]$IncludeUi,
-    [switch]$ContinueOnFailure
+    [switch]$ContinueOnFailure,
+    [string]$Lanes = $(if ($env:OMP_LOCAL_CI_LANES) { $env:OMP_LOCAL_CI_LANES } else { '1' }),
+    [ValidateRange(1, 86400)][int]$LaneTimeoutSeconds = 3600,
+    [Parameter(DontShow)][string]$LaneDirectory
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($Lanes -notin '1','3') { throw 'Lanes must be 1 (sequential) or 3 (parallel).' }
+if ($Lanes -eq '3' -or $LaneDirectory) {
+    . (Join-Path $PSScriptRoot 'local-ci-lanes.ps1')
+}
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($repoRoot)) {
@@ -106,6 +113,16 @@ else {
 # the current step and a null exit code; normal exits replace it with the verdict.
 $localCiRunId = [Guid]::NewGuid().ToString('N')
 $localCiRunRoot = Join-Path $repoRoot "TestResults\local-ci-runs\$localCiRunId"
+$scratch = if ($env:AO_JOB_SCRATCH) { $env:AO_JOB_SCRATCH } else { [IO.Path]::GetTempPath() }
+$laneRoot = Join-Path $scratch "omp-ci-$localCiRunId"
+$artifactRoot = Join-Path $laneRoot 'b'
+if ($LaneDirectory) {
+    $localCiRunRoot = $LaneDirectory
+    $artifactRoot = $LaneDirectory
+    if ((Split-Path -Leaf $LaneDirectory) -eq 'b') {
+        $env:TEMP = $env:TMP = $LaneDirectory
+    }
+}
 $null = New-Item -ItemType Directory -Path $localCiRunRoot -Force
 $localCiCurrentStep = 'initialization'
 function Set-LocalCiRunState {
@@ -285,7 +302,7 @@ try {
     # recorded here, before the first step, may be stamped as tested.
     $treeShaAtStart = ''
     try {
-        if (-not (git -C $repoRoot status --porcelain 2>$null)) {
+        if (!$LaneDirectory -and -not (git -C $repoRoot status --porcelain 2>$null)) {
             $treeShaAtStart = (git -C $repoRoot rev-parse 'HEAD^{tree}' 2>$null)
         }
     }
@@ -334,13 +351,13 @@ try {
 
         if (-not $SkipTests) {
             New-GateStep 'Cross-shell artifact producer determinism' {
-                python (Join-Path $repoRoot 'scripts/omp/test-artifact-producers.py') --output (Join-Path $repoRoot ('artifacts/producer-determinism-' + [Guid]::NewGuid().ToString('N')))
+                python (Join-Path $repoRoot 'scripts/omp/test-artifact-producers.py') --output (Join-Path $artifactRoot 'producer')
             }
             New-GateStep 'Deterministic publish and artifact package' {
-                & (Join-Path $repoRoot 'scripts\omp\test-deterministic-publish.ps1')
+                & (Join-Path $repoRoot 'scripts\omp\test-deterministic-publish.ps1') -OutputRoot (Join-Path $artifactRoot 'publish')
             }
             New-GateStep 'Static web assets ordering and content sensitivity' {
-                python (Join-Path $repoRoot 'scripts/omp/test-static-web-assets.py') --output (Join-Path $repoRoot ('artifacts/static-assets-' + [Guid]::NewGuid().ToString('N')))
+                python (Join-Path $repoRoot 'scripts/omp/test-static-web-assets.py') --output (Join-Path $artifactRoot 'assets')
             }
             New-GateStep 'Build solution' {
                 dotnet build (Join-Path $repoRoot 'OpenModulePlatform.slnx') --configuration Release --nologo -v q -nodeReuse:false -p:UseSharedCompilation=false
@@ -479,15 +496,23 @@ try {
         }
     )
 
+    if ($LaneDirectory) { Invoke-LocalCiWorker; throw 'Worker returned without a verdict' }
     foreach ($step in $quickSteps) { Invoke-Step @step }
-    foreach ($step in $longSteps) {
-        if ($failures.Count -gt 0 -and -not $ContinueOnFailure) {
-            $script:localCiStepResults += [pscustomobject]@{
-                name = $step.Name; result = 'NOT RUN'; duration_ms = $null
+    if ($Lanes -eq '3' -and (!$failures.Count -or $ContinueOnFailure)) {
+        $localCiCurrentStep = 'Parallel lanes'
+        Set-LocalCiRunState -Status running -StepStatus running
+        Invoke-LocalCiLanes
+    }
+    else {
+        foreach ($step in $longSteps) {
+            if ($failures.Count -gt 0 -and -not $ContinueOnFailure) {
+                $script:localCiStepResults += [pscustomobject]@{
+                    name = $step.Name; result = 'NOT RUN'; duration_ms = $null
+                }
+                continue
             }
-            continue
+            Invoke-Step @step
         }
-        Invoke-Step @step
     }
 
     # --- Telemetry: one compact JSONL line per run. Written AFTER the gate
@@ -547,7 +572,7 @@ try {
     $telemetryStatus = if ($failures.Count -eq 0) { 'pass' } else { 'fail' }
     try {
         if (Get-Command Write-LocalCiTelemetry -ErrorAction SilentlyContinue) {
-            Write-LocalCiTelemetry -Repo 'OpenModulePlatform' -RepositoryRoot $repoRoot -Status $telemetryStatus -DurationMs $localCiTimer.ElapsedMilliseconds -BuildDurationMs $buildDurationMs -TestStatus $telemetryTestStatus -TestCount $telemetryTestCount -TestSkipReason $telemetrySkipReason -Suites $telemetrySuites -Steps $localCiStepResults
+            Write-LocalCiTelemetry -Repo 'OpenModulePlatform' -RepositoryRoot $repoRoot -Status $telemetryStatus -DurationMs $localCiTimer.ElapsedMilliseconds -BuildDurationMs $buildDurationMs -TestStatus $telemetryTestStatus -TestCount $telemetryTestCount -TestSkipReason $telemetrySkipReason -Suites $telemetrySuites -Steps $localCiStepResults -Lanes $Lanes
         }
     }
     catch {

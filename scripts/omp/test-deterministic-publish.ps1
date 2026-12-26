@@ -45,9 +45,10 @@ try {
     # Exercise the local/installer contract even on a GitHub Actions runner.
     $env:GITHUB_ACTIONS = 'false'
     $probeProject = Join-Path $repoRoot 'scripts/dev/PublishMetadataProbe/PublishMetadataProbe.csproj'
-    & dotnet build $probeProject -c Release --nologo -v q *> (Join-Path $OutputRoot 'metadata-probe.log')
+    $probeRoot = Join-Path $OutputRoot 'probe'
+    & dotnet build $probeProject -c Release --nologo -v q -nodeReuse:false -p:UseSharedCompilation=false "-p:OmpIsolatedBuildRoot=$probeRoot" *> (Join-Path $OutputRoot 'metadata-probe.log')
     if ($LASTEXITCODE -ne 0) { throw "Metadata probe build failed: $OutputRoot/metadata-probe.log" }
-    $probe = Join-Path $repoRoot 'scripts/dev/PublishMetadataProbe/bin/Release/net10.0/PublishMetadataProbe.dll'
+    $probe = Join-Path $probeRoot 'bin/PublishMetadataProbe/Release/net10.0/PublishMetadataProbe.dll'
     $projectPaths = @{
         WorkerProcessHost = 'OpenModulePlatform.WorkerProcessHost/OpenModulePlatform.WorkerProcessHost.csproj'
         Portal = 'OpenModulePlatform.Portal/OpenModulePlatform.Portal.csproj'
@@ -88,7 +89,8 @@ try {
             Write-Host "Publishing $projectName ($leg)..."
             $publish = Join-Path $root "publish/$projectName"
             $arguments = @('publish', (Join-Path $source $projectPaths[$projectName]),
-                '-c', 'Release', '-o', $publish, '--nologo', '--verbosity', 'minimal')
+                '-c', 'Release', '-o', $publish, '--nologo', '--verbosity', 'minimal',
+                '-nodeReuse:false', '-p:UseSharedCompilation=false')
             if ($UseIsolatedBuildRoots -and $leg -ne 'first') {
                 $arguments += '-p:OmpIsolatedBuildRoot=' + (Join-Path $root 'isolated')
             }

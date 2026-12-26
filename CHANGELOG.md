@@ -17,6 +17,10 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Added
 
+- Local CI supports three optional parallel lanes after the quick checks.
+  The default remains sequential. Parallel runs isolate probe outputs, stop
+  sibling processes on failure and merge step timings into one gate record.
+
 - Local and hosted CI discover and run `tests/*.test.cjs`. Local CI records
   step durations and failures, finishes all quick checks before stopping on
   failure, and supports `-ContinueOnFailure` for full diagnostics.
