@@ -15,14 +15,6 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   CVE-2026-136568, CVE-2026-136581). The recommended server runtime shown by
   the Portal advisory follows the same band.
 
-### Fixed
-
-- **Database-principal visibility in the drift SQL-access check.** When a SQL
-  Server login is present but the caller lacks database-level `VIEW DEFINITION`
-  and `db_owner` membership, the drift script now reports database user and role
-  access as `Unmeasured`, with no remediation SQL, instead of claiming a missing
-  user or incomplete roles.
-
 ### Added
 
 - **Post-deployment SQL-access check for web app runtime accounts.**
@@ -575,7 +567,11 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 ### Fixed
 
 - The Portal now explains why the HostAgent could not verify SQL access for a web app, while preserving older deployment warnings.
-
+- **Database-principal visibility in the drift SQL-access check.** When a SQL
+  Server login is present but the caller lacks database-level `VIEW DEFINITION`
+  and `db_owner` membership, the drift script now reports database user and role
+  access as `Unmeasured`, with no remediation SQL, instead of claiming a missing
+  user or incomplete roles.
 - Installer and Bootstrapper now ensure reader and writer roles for an existing database
   user even when the SQL Server login check remains unmeasured.
 - **Leaving the Portal while the music player loads no longer stops the page change.**
