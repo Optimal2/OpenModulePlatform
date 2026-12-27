@@ -599,6 +599,18 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Fixed
 
+- **Bootstrapper selective publish passes the canonical platform root.**
+  The Bootstrapper's selective `dotnet publish` now passes
+  `-p:OpenModulePlatformRoot=<canonical platform root>` for a component whose
+  source root is not the platform itself, and omits it for the platform
+  self-build, mirroring `scripts/omp/build-repository-objects.ps1`
+  (`Find-OmpRepositoryRoot` plus the self-build suppression). Platform-root
+  precedence is explicit configured root, then `OMP_PLATFORM_ROOT`, then
+  `OpenModulePlatformRoot`, then the component source root, then the sibling
+  `OpenModulePlatform` checkout; a candidate only counts when it contains
+  `scripts/deployment/new-omp-artifact-package.ps1`. Both paths are
+  canonicalised (full path, link-target resolution, trailing separators
+  trimmed) and compared case-insensitively.
 - HostAgent now forgets SQL diagnostics for removed web apps and logs a single clear when a resolved account has no configured probe.
 - Deployment diagnostics display unmeasured SQL access as information. A failed
   account lookup no longer interrupts checks for other accounts.

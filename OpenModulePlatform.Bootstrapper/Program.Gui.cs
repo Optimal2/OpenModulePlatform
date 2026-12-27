@@ -5074,7 +5074,10 @@ internal static partial class Program
                 if (projectFile is not null)
                 {
                     lines.Add($"  BUILD   {component.ComponentKey}: publishing {GetDisplayPath(component.SourceRoot, projectFile)}.");
-                    var arguments = BuildDeterministicDotNetPublishArguments(component, projectFile, publishRoot);
+                    var platformRoot = SelectivePublishPlatformRoot.ResolvePublishPlatformRoot(
+                        component.SourceRoot,
+                        ResolveDeveloperSourceRoot(throwIfMissing: false));
+                    var arguments = SelectivePublishPlatformRoot.BuildDeterministicDotNetPublishArguments(component, projectFile, publishRoot, platformRoot);
                     arguments = restores.PreparePublish(component.SourceRoot, component.RepositoryKey, arguments, signing is not null);
 
                     using var publish = new PackageTiming($"dotnet-restore-publish {component.ComponentKey}");
@@ -5221,45 +5224,6 @@ internal static partial class Program
             }
 
             return Path.Join(component.SourceRoot, "artifacts");
-        }
-
-        private static string[] BuildDeterministicDotNetPublishArguments(
-            ManifestComponent component,
-            string projectFile,
-            string publishRoot)
-        {
-            var sourceRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(component.SourceRoot));
-            if (string.IsNullOrWhiteSpace(sourceRoot))
-            {
-                throw new InvalidOperationException("Component source root could not be resolved for deterministic publish.");
-            }
-
-            var pathMapRoot = "/_/" + SanitizeMsBuildPathMapSegment(component.RepositoryKey);
-
-            return
-            [
-                "publish",
-                projectFile,
-                "-c",
-                "Release",
-                "-o",
-                publishRoot,
-                "--nologo",
-                "--verbosity",
-                "minimal",
-                "-p:ContinuousIntegrationBuild=true",
-                "-p:Deterministic=true",
-                $"-p:PathMap={sourceRoot}={pathMapRoot}"
-            ];
-        }
-
-        private static string SanitizeMsBuildPathMapSegment(string value)
-        {
-            var chars = value.Trim()
-                .Select(static ch => char.IsLetterOrDigit(ch) || ch is '.' or '_' or '-' ? ch : '-')
-                .ToArray();
-            var sanitized = new string(chars).Trim('-');
-            return string.IsNullOrWhiteSpace(sanitized) ? "repository" : sanitized;
         }
 
         private static string? ResolveComponentProjectFile(ManifestComponent component)
