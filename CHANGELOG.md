@@ -20,7 +20,7 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 - **Automatic global universal package retention.** After a refresh-and-stage build
   has been staged successfully, the Bootstrapper keeps the three newest automatic
   global package zips by default. The host profile's top-level
-  `KeepGlobalUniversalPackages` integer changes the limit; `0` disables pruning and
+  `KeepGlobalUniversalPackages` setting accepts `null` for the default. `0` disables pruning and
   invalid values refuse the run. Cleanup is name-timestamp ordered, limited to exact
   global package/content-list names in the exports folder, fail-open for locked files,
   and never touches `__core`, host/customer variants, subfolders, or reparse points.

@@ -57,7 +57,7 @@ Set the optional top-level integer in the selected host profile `bootstrap.json`
 }
 ```
 
-The default is `3`, and the newly built package counts toward the limit. `0` disables
+An absent or `null` setting keeps `3` packages, including the newly built one. `0` disables
 pruning. A negative, fractional, non-numeric, or otherwise invalid value refuses the
 refresh-and-stage operation before refresh or build; silently treating a typo as
 "disabled" could resume unbounded exports growth.

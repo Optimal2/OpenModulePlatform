@@ -257,6 +257,72 @@ public sealed class GlobalPackageRetentionTests : IDisposable
     }
 
     [Fact]
+    public void NullHostProfileSettingDefaultsToThree()
+    {
+        var config = DeserializeConfig("""{"KeepGlobalUniversalPackages":null}""");
+
+        Assert.True(GlobalPackageRetention.TryResolveKeepCount(config, out var keep, out var error));
+        Assert.Equal(3, keep);
+        Assert.Null(error);
+    }
+
+    [Fact]
+    public void SuccessfulStagePrunesOldExports()
+    {
+        WritePackage("20261201-0100", 1, 2);
+        WritePackage("20261201-0200", 3);
+        var importRoot = Path.Join(_testRoot, "import");
+        var source = PackagePath("20261201-0200");
+
+        var staged = Program.StageGlobalPackage(source, importRoot, 1, _ => { });
+
+        Assert.NotNull(staged);
+        Assert.Equal(Path.Join(importRoot, Path.GetFileName(source)), staged);
+        Assert.Equal(File.ReadAllBytes(source), File.ReadAllBytes(staged));
+        AssertPackageNames("20261201-0200");
+        Assert.False(File.Exists(ListPath("20261201-0100")));
+    }
+
+    [Fact]
+    public void RefusedStagePreservesOldExportsAndExistingTarget()
+    {
+        WritePackage("20261201-0100", 1, 2);
+        WritePackage("20261201-0200", 3);
+        var importRoot = Directory.CreateDirectory(Path.Join(_testRoot, "import")).FullName;
+        var source = PackagePath("20261201-0200");
+        var target = Path.Join(importRoot, Path.GetFileName(source));
+        File.WriteAllText(target, "existing");
+
+        var staged = Program.StageGlobalPackage(source, importRoot, 1, _ => { });
+
+        Assert.Null(staged);
+        Assert.Equal("existing", File.ReadAllText(target));
+        AssertPackageNames("20261201-0100", "20261201-0200");
+        Assert.True(File.Exists(ListPath("20261201-0100")));
+    }
+
+    [Fact]
+    public void ThrowingRetentionLoggerPreservesSuccessfulStage()
+    {
+        WritePackage("20261201-0100", 1, 2);
+        WritePackage("20261201-0200", 3);
+        var source = PackagePath("20261201-0200");
+        var messages = new List<string>();
+
+        var staged = Program.StageGlobalPackage(source, Path.Join(_testRoot, "import"), 1, message =>
+        {
+            messages.Add(message);
+            throw new IOException("Progress unavailable");
+        });
+
+        Assert.NotNull(staged);
+        Assert.Equal(File.ReadAllBytes(source), File.ReadAllBytes(staged));
+        Assert.Contains(messages, message => message.Contains("WARN: Global package retention: Progress unavailable"));
+        Assert.Contains(messages, message => message.Contains("removed 1 package(s) and 1 content list(s)"));
+        Assert.DoesNotContain(messages, message => message.Contains("could not remove"));
+    }
+
+    [Fact]
     public void FailedBuildDoesNotPruneExistingExports()
         => RunOnStaThread(() =>
         {

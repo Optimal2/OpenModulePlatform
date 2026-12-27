@@ -1897,40 +1897,11 @@ internal static partial class Program
                 return new RefreshAndStagePackageResult(1, result.PackagePath, result.ItemCount, null, false, false);
             }
 
-            Directory.CreateDirectory(importRoot);
-            var importTarget = Path.Join(importRoot, Path.GetFileName(outputPath));
-            if (File.Exists(importTarget))
+            var importTarget = StageGlobalPackage(outputPath, importRoot, keepGlobalPackages, Report);
+            if (importTarget is null)
             {
-                Report($"> Refusing to stage: {importTarget} already exists and would be overwritten.");
                 return new RefreshAndStagePackageResult(1, result.PackagePath, result.ItemCount, null, false, false);
             }
-
-            try
-            {
-                using var stage = new PackageTiming("staging");
-                NoOverwriteFile.Copy(outputPath, importTarget);
-            }
-            catch (OutputFileExistsException ex)
-            {
-                // The check above lost a race with another stage of the same name.
-                Report($"> Refusing to stage: {ex.Message}");
-                return new RefreshAndStagePackageResult(1, result.PackagePath, result.ItemCount, null, false, false);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                Report($"> Could not stage {importTarget}: {ex.Message}");
-                return new RefreshAndStagePackageResult(1, result.PackagePath, result.ItemCount, null, false, false);
-            }
-
-            Report($"> Step 3/3 stage: staged package in HostAgent import folder: {importTarget}");
-
-            // Prune only after both build and no-overwrite staging succeeded. Run it
-            // before the optional import watch so a slow HostAgent cannot delay cleanup;
-            // an import failure later does not undo the successful build and stage.
-            GlobalPackageRetention.Execute(
-                exportsRoot,
-                keepGlobalPackages,
-                message => Report("> " + message));
 
             var importEnabled = IsHostAgentArtifactImportEnabled();
             if (!importEnabled)
@@ -7244,6 +7215,70 @@ ORDER BY ar.ArtifactId DESC;
             .OrderBy(static item => item.Kind, StringComparer.OrdinalIgnoreCase)
             .ThenBy(static item => item.PackagePath, StringComparer.OrdinalIgnoreCase)
             .ToArray();
+    }
+
+    internal static string? StageGlobalPackage(
+        string outputPath,
+        string importRoot,
+        int keepGlobalPackages,
+        Action<string> report)
+    {
+        Directory.CreateDirectory(importRoot);
+        var importTarget = Path.Join(importRoot, Path.GetFileName(outputPath));
+        try
+        {
+            using var stage = new PackageTiming("staging");
+            NoOverwriteFile.Copy(outputPath, importTarget);
+        }
+        catch (OutputFileExistsException ex)
+        {
+            report($"> Refusing to stage: {ex.Message}");
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            report($"> Could not stage {importTarget}: {ex.Message}");
+            return null;
+        }
+
+        // A broken progress sink must not look like a failed deletion or undo staging.
+        void ReportWarning(Exception error)
+        {
+            try
+            {
+                report($"> WARN: Global package retention: {error.Message}");
+            }
+            catch (Exception logError)
+            {
+                System.Diagnostics.Debug.WriteLine(logError);
+            }
+        }
+
+        void ReportSafely(string message)
+        {
+            try
+            {
+                report("> " + message);
+            }
+            catch (Exception ex)
+            {
+                ReportWarning(ex);
+            }
+        }
+
+        ReportSafely($"Step 3/3 stage: staged package in HostAgent import folder: {importTarget}");
+
+        // Only prune after the no-overwrite copy succeeds, before the optional import watch.
+        try
+        {
+            GlobalPackageRetention.Execute(Path.GetDirectoryName(outputPath)!, keepGlobalPackages, ReportSafely);
+        }
+        catch (Exception ex)
+        {
+            ReportWarning(ex);
+        }
+
+        return importTarget;
     }
 
     private const string AutomaticUniversalPackagePrefix = "omp-universal__global__";

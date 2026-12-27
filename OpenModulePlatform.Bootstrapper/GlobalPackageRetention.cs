@@ -51,7 +51,7 @@ internal static class GlobalPackageRetention
 
         var setting = config.ExtensionData.FirstOrDefault(pair =>
             string.Equals(pair.Key, KeepPropertyName, StringComparison.OrdinalIgnoreCase));
-        if (setting.Key is null)
+        if (setting.Key is null || setting.Value.ValueKind == JsonValueKind.Null)
         {
             return true;
         }
@@ -207,7 +207,7 @@ internal static class GlobalPackageRetention
 
         log(
             $"Global package retention: removed {removedPackages} package(s) and {removedLists} content list(s), "
-            + $"freed {freedBytes} byte(s); keep limit {keepCount}." );
+            + $"freed {freedBytes} byte(s); keep limit {keepCount}.");
         return new RetentionResult(removedPackages, removedLists, freedBytes);
     }
 
