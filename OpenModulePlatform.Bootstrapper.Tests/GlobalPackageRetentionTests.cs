@@ -1,0 +1,355 @@
+using System.Reflection;
+using System.Runtime.ExceptionServices;
+using System.Text.Json;
+using OpenModulePlatform.Installation;
+
+namespace OpenModulePlatform.Bootstrapper.Tests;
+
+public sealed class GlobalPackageRetentionTests : IDisposable
+{
+    private readonly string _testRoot = Path.Join(
+        Environment.GetEnvironmentVariable("OMP_TEST_TEMP_ROOT") ?? Path.GetTempPath(),
+        "omp-global-package-retention-" + Guid.NewGuid().ToString("N"));
+
+    public GlobalPackageRetentionTests() => Directory.CreateDirectory(_testRoot);
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_testRoot))
+            {
+                Directory.Delete(_testRoot, recursive: true);
+            }
+        }
+        catch (IOException ex)
+        {
+            System.Diagnostics.Debug.WriteLine(ex);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            System.Diagnostics.Debug.WriteLine(ex);
+        }
+    }
+
+    [Fact]
+    public void MoreThanTheLimitRemovesOnlyTheOldestPackagesAndReportsBytes()
+    {
+        WritePackage("20261201-0100", 11, 2);
+        WritePackage("20261201-0200", 22, 3);
+        WritePackage("20261201-0300", 33, 4);
+        WritePackage("20261201-0400", 44, 5);
+        WritePackage("20261201-0500", 55);
+        var lines = new List<string>();
+
+        var result = GlobalPackageRetention.Execute(_testRoot, 3, lines.Add);
+
+        Assert.Equal(2, result.RemovedPackageCount);
+        Assert.Equal(2, result.RemovedContentListCount);
+        Assert.Equal(38, result.FreedBytes);
+        AssertPackageNames(
+            "20261201-0300",
+            "20261201-0400",
+            "20261201-0500");
+        Assert.Contains(lines, line => line.Contains("removed 2 package(s) and 2 content list(s), freed 38 byte(s)", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(3)]
+    [InlineData(2)]
+    public void ExactlyOrFewerThanTheLimitKeepsEveryPackage(int packageCount)
+    {
+        string[] timestamps = ["20261201-0100", "20261201-0200", "20261201-0300"];
+        for (var index = 0; index < packageCount; index++)
+        {
+            WritePackage(timestamps[index], 10);
+        }
+
+        var result = GlobalPackageRetention.Execute(_testRoot, 3, _ => { });
+
+        Assert.Equal(0, result.RemovedPackageCount);
+        Assert.Equal(packageCount, Directory.GetFiles(_testRoot, "*.zip").Length);
+        for (var index = 0; index < packageCount; index++)
+        {
+            Assert.True(File.Exists(PackagePath(timestamps[index])));
+        }
+    }
+
+    [Fact]
+    public void OtherPackageFamiliesAndNearMissNamesAreNeverTouched()
+    {
+        WritePackage("20261201-0100", 1);
+        WritePackage("20261201-0200", 1);
+        var protectedNames = new[]
+        {
+            "omp-universal__global__20261201-0000__core.zip",
+            "omp-universal__norrbotten__20261201-0000.zip",
+            "omp-universal-nll__20261201-0000.zip",
+            "omp-universal__global__20261301-0000.zip",
+            "omp-universal__global__20261201-0000.zip.backup",
+            "prefix-omp-universal__global__20261201-0000.zip",
+            "omp-universal__global__20261201-0000.INNEHALL.TXT"
+        };
+        foreach (var name in protectedNames)
+        {
+            File.WriteAllBytes(Path.Join(_testRoot, name), [1]);
+        }
+
+        GlobalPackageRetention.Execute(_testRoot, 1, _ => { });
+
+        Assert.False(File.Exists(PackagePath("20261201-0100")));
+        foreach (var name in protectedNames)
+        {
+            Assert.True(File.Exists(Path.Join(_testRoot, name)), name);
+        }
+    }
+
+    [Fact]
+    public void ListsFollowPackagesAndOnlyOldOrphanListsAreRemoved()
+    {
+        File.WriteAllBytes(ListPath("20261201-0000"), [1]);
+        WritePackage("20261201-0100", 10, 1);
+        WritePackage("20261201-0200", 10, 1);
+        File.WriteAllBytes(ListPath("20261201-0230"), [1]);
+        WritePackage("20261201-0300", 10, 1);
+        WritePackage("20261201-0400", 10); // The newest list may not have been written yet.
+
+        var result = GlobalPackageRetention.Execute(_testRoot, 3, _ => { });
+
+        Assert.Equal(1, result.RemovedPackageCount);
+        Assert.Equal(2, result.RemovedContentListCount);
+        Assert.False(File.Exists(ListPath("20261201-0000")));
+        Assert.False(File.Exists(ListPath("20261201-0100")));
+        Assert.True(File.Exists(ListPath("20261201-0200")));
+        Assert.True(File.Exists(ListPath("20261201-0230")));
+        Assert.True(File.Exists(ListPath("20261201-0300")));
+        Assert.True(File.Exists(PackagePath("20261201-0400")));
+    }
+
+    [Fact]
+    public void NoPackagesMeansNoOrphanListBoundaryAndNothingIsRemoved()
+    {
+        File.WriteAllBytes(ListPath("20261201-0000"), [1]);
+
+        var result = GlobalPackageRetention.Execute(_testRoot, 3, _ => { });
+
+        Assert.Equal(0, result.RemovedContentListCount);
+        Assert.True(File.Exists(ListPath("20261201-0000")));
+    }
+
+    [Fact]
+    public void ALockedPackageProducesAWarningAndKeepsItsList()
+    {
+        WritePackage("20261201-0100", 10, 2);
+        WritePackage("20261201-0200", 10);
+        WritePackage("20261201-0300", 10);
+        WritePackage("20261201-0400", 10);
+        var lines = new List<string>();
+        using var locked = new FileStream(
+            PackagePath("20261201-0100"),
+            FileMode.Open,
+            FileAccess.ReadWrite,
+            FileShare.None);
+
+        var result = GlobalPackageRetention.Execute(_testRoot, 3, lines.Add);
+
+        Assert.Equal(0, result.RemovedPackageCount);
+        Assert.Equal(0, result.RemovedContentListCount);
+        Assert.True(File.Exists(PackagePath("20261201-0100")));
+        Assert.True(File.Exists(ListPath("20261201-0100")));
+        Assert.Contains(lines, line => line.StartsWith("WARN:", StringComparison.Ordinal)
+            && line.Contains("20261201-0100.zip", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ZeroDisablesPruning()
+    {
+        WritePackage("20261201-0100", 10, 2);
+        WritePackage("20261201-0200", 10);
+        File.WriteAllBytes(ListPath("20261201-0000"), [1]);
+        var lines = new List<string>();
+
+        var result = GlobalPackageRetention.Execute(_testRoot, 0, lines.Add);
+
+        Assert.Equal(new GlobalPackageRetention.RetentionResult(0, 0, 0), result);
+        Assert.Equal(4, Directory.GetFiles(_testRoot).Length);
+        Assert.Contains(lines, line => line.Contains("disabled", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void OrderingUsesTheNameInsteadOfModificationTime()
+    {
+        WritePackage("20261201-0100", 10);
+        WritePackage("20261201-0200", 10);
+        WritePackage("20261201-0300", 10);
+        File.SetLastWriteTimeUtc(PackagePath("20261201-0100"), new DateTime(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        File.SetLastWriteTimeUtc(PackagePath("20261201-0300"), new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+
+        GlobalPackageRetention.Execute(_testRoot, 2, _ => { });
+
+        Assert.False(File.Exists(PackagePath("20261201-0100")));
+        Assert.True(File.Exists(PackagePath("20261201-0200")));
+        Assert.True(File.Exists(PackagePath("20261201-0300")));
+    }
+
+    [Fact]
+    public void SubfoldersAreNotEnumerated()
+    {
+        WritePackage("20261201-0200", 10);
+        var nested = Path.Join(_testRoot, "nested");
+        Directory.CreateDirectory(nested);
+        var nestedPackage = Path.Join(nested, Path.GetFileName(PackagePath("20261201-0100")));
+        File.WriteAllBytes(nestedPackage, [1]);
+
+        GlobalPackageRetention.Execute(_testRoot, 1, _ => { });
+
+        Assert.True(File.Exists(nestedPackage));
+    }
+
+    [Fact]
+    public void VersionSelectionStillAdvancesAfterPruningAndConsultsProcessedImports()
+    {
+        WritePackage("20261201-0900", 1);
+        WritePackage("20261201-1000", 1);
+        WritePackage("20261201-1100", 1);
+        WritePackage("20261201-1200", 1);
+        var processed = Path.Join(_testRoot, "processed");
+        Directory.CreateDirectory(processed);
+        File.WriteAllBytes(
+            Path.Join(processed, "archive-omp-universal__global__20261201-1300.zip"),
+            [1]);
+
+        GlobalPackageRetention.Execute(_testRoot, 2, _ => { });
+        var next = Program.NextAutomaticUniversalPackageVersion(
+            new DateTime(2026, 12, 1, 12, 30, 0, DateTimeKind.Utc),
+            [_testRoot, processed]);
+
+        Assert.False(File.Exists(PackagePath("20261201-0900")));
+        Assert.True(File.Exists(PackagePath("20261201-1200")));
+        Assert.Equal("20261201-1301", next);
+    }
+
+    [Fact]
+    public void HostProfileSettingDefaultsToThreeAndZeroIsAccepted()
+    {
+        var absent = DeserializeConfig("{}");
+        var zero = DeserializeConfig("{\"KeepGlobalUniversalPackages\":0}");
+
+        Assert.True(GlobalPackageRetention.TryResolveKeepCount(absent, out var defaultKeep, out var defaultError));
+        Assert.Equal(3, defaultKeep);
+        Assert.Null(defaultError);
+        Assert.True(GlobalPackageRetention.TryResolveKeepCount(zero, out var zeroKeep, out var zeroError));
+        Assert.Equal(0, zeroKeep);
+        Assert.Null(zeroError);
+    }
+
+    [Theory]
+    [InlineData("-1")]
+    [InlineData("1.5")]
+    [InlineData("\"3\"")]
+    public void InvalidHostProfileSettingIsRefusedClearly(string jsonValue)
+    {
+        var config = DeserializeConfig($"{{\"KeepGlobalUniversalPackages\":{jsonValue}}}");
+
+        Assert.False(GlobalPackageRetention.TryResolveKeepCount(config, out _, out var error));
+        Assert.Contains(GlobalPackageRetention.KeepPropertyName, error, StringComparison.Ordinal);
+        Assert.Contains("non-negative integer", error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FailedBuildDoesNotPruneExistingExports()
+        => RunOnStaThread(() =>
+        {
+            var payloadRoot = Path.Join(_testRoot, "payload");
+            var exports = Path.Join(payloadRoot, "exports");
+            Directory.CreateDirectory(exports);
+            var oldPackage = Path.Join(exports, "omp-universal__global__20261201-0100.zip");
+            var oldList = Path.Join(exports, "omp-universal__global__20261201-0000.innehall.txt");
+            File.WriteAllBytes(oldPackage, [1]);
+            File.WriteAllBytes(oldList, [1]);
+            var configPath = Path.Join(_testRoot, "bootstrap.json");
+            var config = new BootstrapConfig();
+            using var form = Assert.IsAssignableFrom<IDisposable>(Activator.CreateInstance(
+                typeof(Program).GetNestedType("InstallerForm", BindingFlags.NonPublic)!,
+                Array.Empty<BootstrapConfigProfile>(),
+                config,
+                configPath,
+                payloadRoot,
+                CliOptions.Parse(["--config", configPath]),
+                false));
+            var previousContext = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(null);
+            try
+            {
+                var method = form.GetType().GetMethod(
+                    "RefreshAndStageGlobalPackageCoreAsync",
+                    BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!;
+                var task = Assert.IsAssignableFrom<Task>(method.Invoke(
+                    form,
+                    new object?[] { null, false, true, 0, false }));
+                task.GetAwaiter().GetResult();
+                var result = task.GetType().GetProperty("Result")!.GetValue(task)!;
+                var exitCode = (int)result.GetType().GetProperty("ExitCode")!.GetValue(result)!;
+
+                Assert.Equal(1, exitCode);
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(previousContext);
+            }
+
+            Assert.True(File.Exists(oldPackage));
+            Assert.True(File.Exists(oldList));
+        });
+
+    private static BootstrapConfig DeserializeConfig(string json)
+        => JsonSerializer.Deserialize<BootstrapConfig>(json, BootstrapConfigLoader.SerializerOptions)!;
+
+    private void WritePackage(string timestamp, int packageBytes, int? listBytes = null)
+    {
+        File.WriteAllBytes(PackagePath(timestamp), new byte[packageBytes]);
+        if (listBytes.HasValue)
+        {
+            File.WriteAllBytes(ListPath(timestamp), new byte[listBytes.Value]);
+        }
+    }
+
+    private string PackagePath(string timestamp)
+        => Path.Join(_testRoot, $"omp-universal__global__{timestamp}.zip");
+
+    private string ListPath(string timestamp)
+        => Path.Join(_testRoot, $"omp-universal__global__{timestamp}.innehall.txt");
+
+    private void AssertPackageNames(params string[] timestamps)
+    {
+        var actual = Directory.GetFiles(_testRoot, "*.zip")
+            .Select(Path.GetFileName)
+            .OrderBy(static name => name, StringComparer.Ordinal)
+            .ToArray();
+        var expected = timestamps
+            .Select(timestamp => $"omp-universal__global__{timestamp}.zip")
+            .OrderBy(static name => name, StringComparer.Ordinal)
+            .ToArray();
+        Assert.Equal(expected, actual);
+    }
+
+    private static void RunOnStaThread(Action action)
+    {
+        ExceptionDispatchInfo? failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                failure = ExceptionDispatchInfo.Capture(ex);
+            }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        failure?.Throw();
+    }
+}

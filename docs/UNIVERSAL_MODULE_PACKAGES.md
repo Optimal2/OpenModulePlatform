@@ -40,6 +40,43 @@ refresh saves the cache atomically and prunes entries it did not use. The
 `[source-hashes]` line reports hits, misses and unusable entries, and
 `source-stamp <componentKey>` timing lines show the per-component cost.
 
+## Automatic global package retention
+
+A successful refresh-and-stage prunes old automatic global packages from the direct
+files in `<payloadRoot>/exports` immediately after the new zip has been copied to the
+HostAgent import folder. It runs before the optional import wait, so a slow import does
+not delay cleanup. A refused or failed refresh, build, or staging operation does not
+prune anything. A later import-watch failure also does not undo a successful build and
+stage, so its already-completed retention remains valid.
+
+Set the optional top-level integer in the selected host profile `bootstrap.json`:
+
+```json
+{
+  "KeepGlobalUniversalPackages": 3
+}
+```
+
+The default is `3`, and the newly built package counts toward the limit. `0` disables
+pruning. A negative, fractional, non-numeric, or otherwise invalid value refuses the
+refresh-and-stage operation before refresh or build; silently treating a typo as
+"disabled" could resume unbounded exports growth.
+
+Retention recognizes only the complete, case-sensitive names
+`omp-universal__global__yyyyMMdd-HHmm.zip` and
+`omp-universal__global__yyyyMMdd-HHmm.innehall.txt`, with a culture-invariant exact
+date parse. It orders by that name timestamp, never by file modification time. It does
+not recurse and skips reparse points. Other package families, including `__core` and
+host/customer variants, and every near-miss name are left alone.
+
+A content list is deleted with its package when the package itself is deleted. An
+orphan list is deleted only when its timestamp is older than the oldest kept package;
+a list for a kept package or a newer orphan stays. The newest package's list may be
+missing because external packaging tooling can write it after the installer exits.
+Locked or otherwise undeletable files produce warnings without changing the operation's
+exit code. If a package cannot be deleted, its paired list is kept. The log ends with a
+summary of removed packages, content lists, and bytes freed.
+
 ## Manifest
 
 Every universal package must contain this file at the zip root:

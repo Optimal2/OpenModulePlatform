@@ -1682,6 +1682,15 @@ internal static partial class Program
                 }
             }
 
+            if (!GlobalPackageRetention.TryResolveKeepCount(
+                    _config,
+                    out var keepGlobalPackages,
+                    out var retentionConfigError))
+            {
+                Report($"> Refusing to refresh and stage: {retentionConfigError}");
+                return new RefreshAndStagePackageResult(1, null, 0, null, false, false);
+            }
+
             // The release identity gate and component signing run inside the
             // refresh (SyncDeveloperPackageObjectsCoreAsync): skipping it in a
             // signed run would stage content the release never gated or signed.
@@ -1914,6 +1923,14 @@ internal static partial class Program
             }
 
             Report($"> Step 3/3 stage: staged package in HostAgent import folder: {importTarget}");
+
+            // Prune only after both build and no-overwrite staging succeeded. Run it
+            // before the optional import watch so a slow HostAgent cannot delay cleanup;
+            // an import failure later does not undo the successful build and stage.
+            GlobalPackageRetention.Execute(
+                exportsRoot,
+                keepGlobalPackages,
+                message => Report("> " + message));
 
             var importEnabled = IsHostAgentArtifactImportEnabled();
             if (!importEnabled)
