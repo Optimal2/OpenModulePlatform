@@ -124,6 +124,17 @@ public sealed class RuntimeProcessTargetProvider : IRuntimeProcessTargetProvider
         return complete;
     }
 
+    /// <summary>
+    /// The filter that picks WorkerManager services out of the running-service listing:
+    /// the built-in WorkerManager prefixes plus the configured legacy ones.
+    /// </summary>
+    internal static Func<string, bool> CreateWorkerManagerServiceFilter(HostAgentSettings settings)
+    {
+        var prefixes = HostAgentServiceNames.GetWorkerManagerPrefixes(settings);
+        return serviceName => !string.IsNullOrWhiteSpace(serviceName)
+            && HostAgentJobProcessor.IsServiceNameWithKnownPrefix(serviceName, prefixes);
+    }
+
     private bool AddRunningWorkerManagerServiceTargets(
         List<RuntimeIntegrityProcessTarget> targets,
         HashSet<string> seenHealthKeys)
@@ -135,6 +146,7 @@ public sealed class RuntimeProcessTargetProvider : IRuntimeProcessTargetProvider
         }
 
         var complete = true;
+        var isWorkerManagerService = CreateWorkerManagerServiceFilter(_settings.CurrentValue);
         try
         {
             using var searcher = new ManagementObjectSearcher(
@@ -144,10 +156,7 @@ public sealed class RuntimeProcessTargetProvider : IRuntimeProcessTargetProvider
                 try
                 {
                     var serviceName = service["Name"]?.ToString() ?? string.Empty;
-                    if (string.IsNullOrWhiteSpace(serviceName)
-                        || !HostAgentJobProcessor.IsServiceNameWithKnownPrefix(
-                            serviceName,
-                            HostAgentJobProcessor.KnownWorkerManagerServiceNamePrefixes))
+                    if (!isWorkerManagerService(serviceName))
                     {
                         continue;
                     }

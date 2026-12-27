@@ -1140,8 +1140,8 @@ public sealed class ServiceAppDeploymentService
         }
 
         if (string.Equals(serviceName, settings.ServiceName, StringComparison.OrdinalIgnoreCase)
-            || HostAgentJobProcessor.IsServiceNameWithKnownPrefix(serviceName, HostAgentServiceNames.KnownHostAgentServiceNamePrefixes)
-            || HostAgentJobProcessor.IsServiceNameWithKnownPrefix(serviceName, HostAgentJobProcessor.KnownWorkerManagerServiceNamePrefixes))
+            || HostAgentJobProcessor.IsServiceNameWithKnownPrefix(serviceName, HostAgentServiceNames.GetHostAgentPrefixes(settings))
+            || HostAgentJobProcessor.IsServiceNameWithKnownPrefix(serviceName, HostAgentServiceNames.GetWorkerManagerPrefixes(settings)))
         {
             return $"Refusing to remove '{serviceName}': it is a HostAgent or WorkerManager service.";
         }

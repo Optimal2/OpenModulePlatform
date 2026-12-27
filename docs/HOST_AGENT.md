@@ -1301,6 +1301,47 @@ The HostAgent-first package builder emits a normal bootstrap HostAgent zip for
 first install and a standard `host-agent` artifact package for later
 self-upgrades.
 
+### Legacy service-name prefixes
+
+HostAgent recognises its own services and WorkerManager services by service-name
+prefix. The built-in prefixes are `OMP.HostAgent` and `OpenModulePlatform.HostAgent`
+for HostAgent, and `OMP.WorkerManager` and `OpenModulePlatform.WorkerManager` for
+WorkerManager; `HostAgent:SelfUpgrade:ServiceNamePrefix` is added to the HostAgent
+list. A host whose services were installed under an older prefix lists that prefix in
+one of two optional settings:
+
+| Setting (HostAgent appsettings) | Type | Default | Used by |
+| --- | --- | --- | --- |
+| `HostAgent:LegacyHostAgentServiceNamePrefixes` | string array | `[]` | Self-upgrade (superseded-service cleanup, protected install directories), maintenance scan and cleanup (HostAgent leftovers, service deletion scope, orphan sweep and duplicate-twin detection), disabled service-app removal. |
+| `HostAgent:LegacyWorkerManagerServiceNamePrefixes` | string array | `[]` | Maintenance scan and cleanup (WorkerManager leftovers, service deletion scope, orphan directory and service sweeps), service-app rename cleanup and disabled service-app removal, runtime-integrity process targets. |
+
+A service named exactly like a listed prefix, or starting with the prefix followed by
+a dot (`Legacy.HostAgent.1.2.3`), is treated like a built-in one: never reported or
+removed as an orphan service app, and included where HostAgent or WorkerManager services
+are enumerated. Entries are trimmed, a trailing dot is ignored, and comparison is
+case-insensitive. An empty list changes nothing.
+
+```json
+{
+  "HostAgent": {
+    "LegacyHostAgentServiceNamePrefixes": [ "Legacy.HostAgent" ],
+    "LegacyWorkerManagerServiceNamePrefixes": [ "Legacy.WorkerManager" ]
+  }
+}
+```
+
+The installation profile (bootstrap configuration) has the same two optional lists
+under `HostAgent`: `HostAgent.LegacyHostAgentServiceNamePrefixes` and
+`HostAgent.LegacyWorkerManagerServiceNamePrefixes` (JSON keys are case-insensitive,
+for example `hostAgent.legacyHostAgentServiceNamePrefixes`). The installer and the
+bootstrapper use the HostAgent list to detect an existing HostAgent (already-installed
+check, install-or-update intent, duplicate-service handling). When the installer writes
+the HostAgent appsettings it merges both profile lists into the matching
+`HostAgent:Legacy*ServiceNamePrefixes` values already in the file: a value already
+present is kept on every upgrade, even when the profile does not repeat it, and nothing
+is written while both sides are empty. Self-upgrade carries the current settings into
+the new version, so the lists survive a self-upgrade as well.
+
 ## Operator runbook
 
 This section is for operators who need to recover from common HostAgent failure

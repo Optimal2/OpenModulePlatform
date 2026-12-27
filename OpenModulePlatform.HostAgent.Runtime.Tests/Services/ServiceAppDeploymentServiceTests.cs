@@ -820,7 +820,7 @@ public sealed class ServiceAppDeploymentServiceTests : IDisposable
     [InlineData("OMP.HostAgent")]
     [InlineData("OMP.HostAgent.v2")]
     [InlineData("OMP.WorkerManager")]
-    [InlineData("EMP.WorkerManager.v2")]
+    [InlineData("OpenModulePlatform.WorkerManager.v2")]
     public void ValidateRemoval_RefusesHostAgentAndWorkerManagerNames(string serviceName)
     {
         using var root = new TempRoot();
@@ -847,6 +847,45 @@ public sealed class ServiceAppDeploymentServiceTests : IDisposable
 
         Assert.NotNull(refusal);
         Assert.Contains("HostAgent or WorkerManager", refusal, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("Legacy.HostAgent.v2", true)]
+    [InlineData("Legacy.WorkerManager.v2", true)]
+    [InlineData("Legacy.HostAgent.v2", false)]
+    [InlineData("Legacy.WorkerManager.v2", false)]
+    public void ValidateRemoval_RefusesLegacyNamesOnlyWhenConfigured(string serviceName, bool configured)
+    {
+        using var root = new TempRoot();
+        var targetPath = Path.Join(root.Path, serviceName);
+        var candidate = new DisabledServiceAppServiceDescriptor
+        {
+            AppInstanceId = Guid.NewGuid(),
+            AppInstanceKey = $"test-app-{Guid.NewGuid():N}",
+            IsEnabled = false,
+            DesiredState = 0,
+            InstallPath = targetPath,
+            RuntimeName = serviceName,
+            TargetPath = targetPath
+        };
+        var settings = CreateRemovalSettings(root.Path);
+        if (configured)
+        {
+            settings.LegacyHostAgentServiceNamePrefixes = ["Legacy.HostAgent"];
+            settings.LegacyWorkerManagerServiceNamePrefixes = ["Legacy.WorkerManager"];
+        }
+
+        var refusal = ServiceAppDeploymentService.ValidateDisabledServiceAppServiceRemoval(
+            settings,
+            candidate,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+            Array.Empty<HostRuntimeFootprint>(),
+            "STOPPED",
+            Path.Join(targetPath, $"{serviceName}.exe"),
+            out _);
+
+        var refusedAsPlatformService = refusal?.Contains("HostAgent or WorkerManager", StringComparison.OrdinalIgnoreCase) == true;
+        Assert.Equal(configured, refusedAsPlatformService);
     }
 
     [Fact]

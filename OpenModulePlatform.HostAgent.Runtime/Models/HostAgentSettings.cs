@@ -12,6 +12,24 @@ public sealed class HostAgentSettings
 
     public string TakeoverFromServiceName { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Additional HostAgent service-name prefixes (for example "Legacy.HostAgent") that
+    /// self-upgrade, deletion scope and orphan cleanup must recognise as HostAgent
+    /// services, next to the built-in "OMP.HostAgent" and "OpenModulePlatform.HostAgent"
+    /// and the configured SelfUpgrade:ServiceNamePrefix. Use it on hosts whose services
+    /// were installed under an older prefix. Empty by default.
+    /// </summary>
+    public string[] LegacyHostAgentServiceNamePrefixes { get; set; } = [];
+
+    /// <summary>
+    /// Additional WorkerManager service-name prefixes (for example "Legacy.WorkerManager")
+    /// that service-app deployment, naming, runtime process targets and maintenance must
+    /// recognise as WorkerManager services, next to the built-in "OMP.WorkerManager" and
+    /// "OpenModulePlatform.WorkerManager". Use it on hosts whose services were installed
+    /// under an older prefix. Empty by default.
+    /// </summary>
+    public string[] LegacyWorkerManagerServiceNamePrefixes { get; set; } = [];
+
     public string? HostKey { get; set; }
 
     public string? HostName { get; set; }

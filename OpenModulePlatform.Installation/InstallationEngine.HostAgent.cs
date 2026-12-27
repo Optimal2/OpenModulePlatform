@@ -72,7 +72,10 @@ public static partial class InstallationEngine
                 throw new DirectoryNotFoundException($"HostAgent package folder was not found: {sourceDirectory}");
             }
 
-            var hostAgentServices = EnumerateHostAgentWindowsServices(serviceIdentity.ServiceNamePrefix, installPath);
+            var hostAgentServices = EnumerateHostAgentWindowsServices(
+                serviceIdentity.ServiceNamePrefix,
+                hostAgent.LegacyHostAgentServiceNamePrefixes,
+                installPath);
             var duplicateServices = new List<WindowsServiceCandidate>();
             foreach (var service in hostAgentServices)
             {
@@ -496,6 +499,15 @@ public static partial class InstallationEngine
             hostAgentSettings.Remove("ServiceAppIdentityOverrides");
         }
 
+        MergeLegacyServiceNamePrefixes(
+            hostAgentSettings,
+            nameof(HostAgentSettings.LegacyHostAgentServiceNamePrefixes),
+            hostAgent.LegacyHostAgentServiceNamePrefixes);
+        MergeLegacyServiceNamePrefixes(
+            hostAgentSettings,
+            nameof(HostAgentSettings.LegacyWorkerManagerServiceNamePrefixes),
+            hostAgent.LegacyWorkerManagerServiceNamePrefixes);
+
         var selfUpgrade = GetOrCreateJsonObject(hostAgentSettings, "SelfUpgrade");
         selfUpgrade["InstallRoot"] = hostAgent.ServicesRoot;
         selfUpgrade["ServiceNamePrefix"] = serviceIdentity.ServiceNamePrefix;
@@ -509,6 +521,50 @@ public static partial class InstallationEngine
         credentialStore["ProtectionScope"] = credentialPlan.StoreSettings.ProtectionScope;
         credentialStore["EntropyPurpose"] = credentialPlan.StoreSettings.EntropyPurpose;
     }
+
+    /// <summary>
+    /// Writes a legacy service-name prefix list into the HostAgent settings as the union of
+    /// the values already there and the configured ones. A value already present is never
+    /// dropped: a host installed under an older prefix keeps recognising its services
+    /// through an upgrade even when the installation profile does not repeat the list.
+    /// The key is matched case-insensitively, as configuration binding does, and written
+    /// back under its canonical name; an empty union leaves the settings untouched.
+    /// </summary>
+    internal static void MergeLegacyServiceNamePrefixes(
+        JsonObject hostAgentSettings,
+        string settingName,
+        IEnumerable<string>? configuredPrefixes)
+    {
+        var existingKeys = hostAgentSettings
+            .Select(static property => property.Key)
+            .Where(key => key.Equals(settingName, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        var existingValues = existingKeys
+            .SelectMany(key => ReadJsonStringValues(hostAgentSettings[key]))
+            .ToArray();
+        var merged = HostAgentServiceNames.NormalizePrefixes(existingValues.Concat(configuredPrefixes ?? []));
+        if (merged.Length == 0)
+        {
+            return;
+        }
+
+        foreach (var key in existingKeys)
+        {
+            hostAgentSettings.Remove(key);
+        }
+
+        hostAgentSettings[settingName] = new JsonArray(merged.Select(static value => (JsonNode?)JsonValue.Create(value)).ToArray());
+    }
+
+    private static IEnumerable<string?> ReadJsonStringValues(JsonNode? node)
+        => node switch
+        {
+            JsonArray array => array.SelectMany(ReadJsonStringValues),
+            // Configuration binding also accepts an object keyed "0", "1", ... as a list.
+            JsonObject obj => obj.Select(static property => property.Value).SelectMany(ReadJsonStringValues),
+            JsonValue value when value.TryGetValue<string>(out var text) => [text],
+            _ => []
+        };
 
     /// <param name="existingSettings">
     /// The settings file that the plan replaces, if any. A profile normally has its secrets

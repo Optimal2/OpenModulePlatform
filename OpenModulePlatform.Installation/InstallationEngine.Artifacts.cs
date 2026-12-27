@@ -1155,7 +1155,7 @@ SELECT (SELECT COUNT(1) FROM @changes),
             return;
         }
 
-        if (HostAgentServiceWithPrefixExists(identity.ServiceNamePrefix))
+        if (HostAgentServiceWithPrefixExists(identity.ServiceNamePrefix, config.HostAgent.LegacyHostAgentServiceNamePrefixes))
         {
             InstallOutput.Info(
                 $"> HostAgent service '{identity.ServiceName}' is missing, but another HostAgent service is present; full install/update will configure '{identity.ServiceName}' from this profile and may remove target-path duplicates.");

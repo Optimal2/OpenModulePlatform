@@ -146,7 +146,7 @@ public sealed class OrphanServiceAppDirectoryCleanupTests
 
     [Theory]
     [InlineData("OMP.WorkerManager")]
-    [InlineData("EMP.WorkerManager.v2")]
+    [InlineData("OpenModulePlatform.WorkerManager.v2")]
     public void ValidateCleanup_RefusesWorkerManagerDirectory(string folderName)
     {
         using var root = new TempDirectory();
@@ -159,6 +159,41 @@ public sealed class OrphanServiceAppDirectoryCleanupTests
             workerManagerDirectory);
 
         Assert.NotNull(refusal);
+    }
+
+    [Fact]
+    public void ValidateCleanup_RefusesConfiguredLegacyWorkerManagerDirectory()
+    {
+        using var root = new TempDirectory();
+        var workerManagerDirectory = CreateSubDirectory(root.Path, "Legacy.WorkerManager.v2");
+        var settings = CreateSettings(root.Path);
+        settings.LegacyWorkerManagerServiceNamePrefixes = ["Legacy.WorkerManager"];
+
+        var refusal = HostAgentJobProcessor.ValidateOrphanServiceAppDirectoryCleanup(
+            settings,
+            Array.Empty<ServiceAppDeploymentDescriptor>(),
+            Array.Empty<ServiceAppServiceCandidate>(),
+            workerManagerDirectory);
+
+        Assert.NotNull(refusal);
+        Assert.Contains("protected platform service", refusal, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ValidateCleanup_DoesNotProtectUnconfiguredLegacyWorkerManagerDirectory()
+    {
+        using var root = new TempDirectory();
+        var directory = CreateSubDirectory(root.Path, "Legacy.WorkerManager.v2");
+
+        var refusal = HostAgentJobProcessor.ValidateOrphanServiceAppDirectoryCleanup(
+            CreateSettings(root.Path),
+            Array.Empty<ServiceAppDeploymentDescriptor>(),
+            Array.Empty<ServiceAppServiceCandidate>(),
+            directory);
+
+        Assert.True(
+            refusal is null || !refusal.Contains("protected platform service", StringComparison.Ordinal),
+            $"An unconfigured prefix must not be protected as a platform service: {refusal}");
     }
 
     [Fact]

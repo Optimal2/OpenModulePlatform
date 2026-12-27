@@ -276,7 +276,7 @@ internal static partial class Program
                     await RefreshExistingHostAgentRuntimeSettingsAsync(config, identity);
                     Console.WriteLine("> HostAgent service already exists; refreshed runtime settings and credential store.");
                 }
-                else if (HostAgentServiceWithPrefixExists(identity.ServiceNamePrefix))
+                else if (OtherHostAgentServiceExists(config, identity))
                 {
                     EnsureRuntimeFilesystemAccess(config);
                     Console.WriteLine(
@@ -713,6 +713,21 @@ BEGIN
     THROW 53220, @message, 1;
 END;
 """;
+
+    /// <summary>
+    /// Whether a HostAgent service other than the profile's own is installed: one with a
+    /// built-in HostAgent prefix, the profile's prefix, a legacy prefix from
+    /// HostAgent:LegacyHostAgentServiceNamePrefixes in the profile, or the HostAgent
+    /// executable. Self-upgrade then completes the move instead of a second install.
+    /// </summary>
+    internal static bool OtherHostAgentServiceExists(
+        BootstrapConfig config,
+        HostAgentBootstrapServiceIdentity identity,
+        Func<IEnumerable<WindowsServiceCandidate>>? enumerateServices = null)
+        => HostAgentServiceWithPrefixExists(
+            identity.ServiceNamePrefix,
+            config.HostAgent.LegacyHostAgentServiceNamePrefixes,
+            enumerateServices);
 
     private static readonly string[] ProductOwnedServiceNamePrefixes =
     [

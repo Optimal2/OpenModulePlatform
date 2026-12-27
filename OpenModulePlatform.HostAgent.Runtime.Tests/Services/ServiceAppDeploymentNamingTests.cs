@@ -456,6 +456,40 @@ public sealed class ServiceAppDeploymentNamingTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void EvaluateRenameCleanup_ProtectsLegacyWorkerManagerNameOnlyWhenConfigured(bool configured)
+    {
+        var settings = CreateSettings();
+        if (configured)
+        {
+            settings.LegacyWorkerManagerServiceNamePrefixes = ["Legacy.WorkerManager"];
+        }
+
+        var deployment = CreateDeployment(
+            appInstanceId: Guid.NewGuid(),
+            installationName: "OMP.xSample2.Backend",
+            deployedRuntimeName: "Legacy.WorkerManager.v2");
+        var resolved = new Dictionary<Guid, string>
+        {
+            [deployment.AppInstanceId] = "OMP.xSample2.Backend"
+        };
+
+        var result = ServiceAppDeploymentNaming.EvaluateRenameCleanup(
+            settings,
+            deployment,
+            "xSample2.Backend.exe",
+            "OMP.xSample2.Backend",
+            @"E:\OMP\Services\OMP.xSample2.Backend",
+            resolved,
+            []);
+
+        var protectedAsWorkerManager = result.ServiceSkipReason?.Contains("WorkerManager service name", StringComparison.Ordinal) == true;
+        Assert.Equal(configured, protectedAsWorkerManager);
+        Assert.Equal(!configured, result.ShouldRemoveOldService);
+    }
+
+    [Theory]
     // Twin matches the canonical executable name (legacy generic-resolution name).
     [InlineData("xSample2.Backend", "OMP.xSample2.Backend", "E:\\OMP\\Services\\OMP.xSample2.Backend\\xSample2.Backend.exe", true)]
     // Twin is the canonical name without its first prefix segment.

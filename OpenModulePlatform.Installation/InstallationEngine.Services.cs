@@ -167,7 +167,14 @@ public static partial class InstallationEngine
         return result.ExitCode == 0;
     }
 
-    internal static bool HostAgentServiceWithPrefixExists(string serviceNamePrefix)
+    /// <param name="enumerateServices">
+    /// The installed services to inspect; null lists this machine's services. Tests pass a
+    /// fixed listing.
+    /// </param>
+    internal static bool HostAgentServiceWithPrefixExists(
+        string serviceNamePrefix,
+        IEnumerable<string>? legacyServiceNamePrefixes,
+        Func<IEnumerable<WindowsServiceCandidate>>? enumerateServices = null)
     {
         var prefix = ResolveHostAgentServiceNamePrefix(serviceNamePrefix);
         if (string.IsNullOrWhiteSpace(prefix))
@@ -175,18 +182,22 @@ public static partial class InstallationEngine
             return false;
         }
 
-        return EnumerateHostAgentWindowsServices(prefix, installPath: null).Count > 0;
+        return EnumerateHostAgentWindowsServices(prefix, legacyServiceNamePrefixes, installPath: null, enumerateServices).Count > 0;
     }
 
     internal static IReadOnlyList<WindowsServiceCandidate> EnumerateHostAgentWindowsServices(
         string serviceNamePrefix,
-        string? installPath)
+        IEnumerable<string>? legacyServiceNamePrefixes,
+        string? installPath,
+        Func<IEnumerable<WindowsServiceCandidate>>? enumerateServices = null)
     {
-        var prefixes = GetKnownHostAgentServiceNamePrefixes(serviceNamePrefix);
-        return EnumerateWindowsServiceNames()
-            .Select(serviceName => new WindowsServiceCandidate(
-                serviceName,
-                GetWindowsServiceExecutablePath(serviceName)))
+        var prefixes = GetKnownHostAgentServiceNamePrefixes(serviceNamePrefix, legacyServiceNamePrefixes);
+        var services = enumerateServices?.Invoke()
+            ?? EnumerateWindowsServiceNames()
+                .Select(serviceName => new WindowsServiceCandidate(
+                    serviceName,
+                    GetWindowsServiceExecutablePath(serviceName)));
+        return services
             .Where(service =>
                 IsKnownHostAgentServiceName(service.Name, prefixes)
                 || IsHostAgentWindowsServiceExecutable(service.ExecutablePath, installPath))
@@ -194,17 +205,19 @@ public static partial class InstallationEngine
             .ToArray();
     }
 
-    internal static IReadOnlySet<string> GetKnownHostAgentServiceNamePrefixes(string serviceNamePrefix)
-    {
-        var prefixes = new HashSet<string>(KnownHostAgentServiceNamePrefixes, StringComparer.OrdinalIgnoreCase);
-        var prefix = ResolveHostAgentServiceNamePrefix(serviceNamePrefix);
-        if (!string.IsNullOrWhiteSpace(prefix))
-        {
-            prefixes.Add(prefix);
-        }
-
-        return prefixes;
-    }
+    /// <summary>
+    /// The HostAgent prefixes an installed service may carry: the runtime's built-in
+    /// list (one shared source, <see cref="HostAgentServiceNames"/>), the legacy prefixes
+    /// configured in the installation profile
+    /// (<see cref="HostAgentInstallOptions.LegacyHostAgentServiceNamePrefixes"/>), and the
+    /// profile's own service-name prefix.
+    /// </summary>
+    internal static IReadOnlySet<string> GetKnownHostAgentServiceNamePrefixes(
+        string serviceNamePrefix,
+        IEnumerable<string>? legacyServiceNamePrefixes)
+        => HostAgentServiceNames.GetKnownPrefixes(
+            ResolveHostAgentServiceNamePrefix(serviceNamePrefix),
+            legacyServiceNamePrefixes);
 
     internal static bool IsKnownHostAgentServiceName(string serviceName, IEnumerable<string> serviceNamePrefixes)
         // The independent alarm service shares the prefix but is not a HostAgent: its

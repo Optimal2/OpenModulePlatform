@@ -15,11 +15,42 @@ public sealed class HostAgentServiceDeletionScopeTests
 
     [Theory]
     [InlineData("OMP.HostAgent.0.3.1")]
-    [InlineData("EMP.HostAgent")]
     [InlineData("OpenModulePlatform.HostAgent.1.0.0")]
     public void HostAgentName_IsAllowedWithoutExecutablePath(string serviceName)
     {
         Assert.Null(Evaluate(serviceName, executablePath: null));
+    }
+
+    [Theory]
+    [InlineData("Legacy.HostAgent")]
+    [InlineData("Legacy.HostAgent.0.9.0")]
+    public void ConfiguredLegacyHostAgentPrefix_IsAllowedWithoutExecutablePath(string serviceName)
+    {
+        var settings = CreateSettings();
+        settings.LegacyHostAgentServiceNamePrefixes = ["Legacy.HostAgent"];
+
+        Assert.Null(Evaluate(serviceName, executablePath: null, settings: settings));
+    }
+
+    [Fact]
+    public void UnconfiguredLegacyHostAgentPrefix_IsRefusedWithoutExecutablePath()
+    {
+        var reason = Evaluate("Legacy.HostAgent", executablePath: null);
+
+        Assert.NotNull(reason);
+        Assert.Contains("could not be read", reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ConfiguredLegacyWorkerManagerPrefix_IsTreatedAsWorkerManager()
+    {
+        var executable = Path.Join(TestRoot, "LegacyWorkerManager", "WorkerManager.exe");
+        var settings = CreateSettings();
+        settings.LegacyWorkerManagerServiceNamePrefixes = ["Legacy.WorkerManager"];
+
+        // Outside the services root, so only the WorkerManager rule can allow it.
+        Assert.Null(Evaluate("Legacy.WorkerManager.Old", executable, runningWorkerManagers: [executable], settings: settings));
+        Assert.NotNull(Evaluate("Legacy.WorkerManager.Old", executable, runningWorkerManagers: [executable]));
     }
 
     [Fact]

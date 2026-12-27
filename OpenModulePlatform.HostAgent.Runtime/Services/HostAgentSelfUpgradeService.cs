@@ -424,7 +424,7 @@ public sealed class HostAgentSelfUpgradeService
         }
 
         var serviceNamePrefix = ResolveServiceNamePrefix(settings, desired);
-        foreach (var service in EnumerateSupersededHostAgentServices(serviceNamePrefix))
+        foreach (var service in EnumerateSupersededHostAgentServices(settings, serviceNamePrefix))
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (string.Equals(service.Name, _process.ServiceName, StringComparison.OrdinalIgnoreCase))
@@ -1228,7 +1228,9 @@ public sealed class HostAgentSelfUpgradeService
         RunScChecked("delete", serviceName);
     }
 
-    private static IReadOnlyList<HostAgentServiceCandidate> EnumerateSupersededHostAgentServices(string serviceNamePrefix)
+    private static IReadOnlyList<HostAgentServiceCandidate> EnumerateSupersededHostAgentServices(
+        HostAgentSettings settings,
+        string serviceNamePrefix)
     {
         var prefix = serviceNamePrefix.Trim().TrimEnd('.');
         if (string.IsNullOrWhiteSpace(prefix))
@@ -1236,13 +1238,28 @@ public sealed class HostAgentSelfUpgradeService
             return [];
         }
 
-        var prefixes = HostAgentServiceNames.GetKnownPrefixes(prefix);
-        return EnumerateHostAgentServices(prefix)
-            .Where(service => IsSupersededHostAgentServiceName(service.Name, prefixes))
+        var isHostAgentService = CreateHostAgentServiceFilter(settings, prefix);
+        return EnumerateHostAgentServices(settings, prefix)
+            .Where(service => isHostAgentService(service.Name))
             .ToArray();
     }
 
-    private static IReadOnlyList<HostAgentServiceCandidate> EnumerateHostAgentServices(string serviceNamePrefix)
+    /// <summary>
+    /// The filter self-upgrade uses to recognise HostAgent services: the built-in
+    /// HostAgent prefixes, the configured legacy prefixes and the configured service-name
+    /// prefix, never the independent Sentinel service.
+    /// </summary>
+    internal static Func<string, bool> CreateHostAgentServiceFilter(
+        HostAgentSettings settings,
+        string serviceNamePrefix)
+    {
+        var prefixes = HostAgentServiceNames.GetKnownPrefixes(serviceNamePrefix, settings.LegacyHostAgentServiceNamePrefixes);
+        return serviceName => IsHostAgentServiceName(serviceName, prefixes);
+    }
+
+    private static IReadOnlyList<HostAgentServiceCandidate> EnumerateHostAgentServices(
+        HostAgentSettings settings,
+        string serviceNamePrefix)
     {
         var prefix = serviceNamePrefix.Trim().TrimEnd('.');
         if (string.IsNullOrWhiteSpace(prefix))
@@ -1256,12 +1273,12 @@ public sealed class HostAgentSelfUpgradeService
             throw new InvalidOperationException($"sc.exe failed with exit code {result.ExitCode}: {result.CombinedOutput.Trim()}");
         }
 
-        var prefixes = HostAgentServiceNames.GetKnownPrefixes(prefix);
+        var isHostAgentService = CreateHostAgentServiceFilter(settings, prefix);
         var serviceNames = result.Output.Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries)
             .Select(line => line.Trim())
             .Where(line => line.StartsWith("SERVICE_NAME:", StringComparison.OrdinalIgnoreCase))
             .Select(line => line["SERVICE_NAME:".Length..].Trim())
-            .Where(name => IsHostAgentServiceName(name, prefixes))
+            .Where(isHostAgentService)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
             .ToArray();
@@ -1270,9 +1287,6 @@ public sealed class HostAgentSelfUpgradeService
             .Select(name => new HostAgentServiceCandidate(name, WindowsServiceQuery.TryGetServiceExecutablePath(name)))
             .ToArray();
     }
-
-    private static bool IsSupersededHostAgentServiceName(string serviceName, IReadOnlySet<string> serviceNamePrefixes)
-        => IsHostAgentServiceName(serviceName, serviceNamePrefixes);
 
     private static bool IsHostAgentServiceName(string serviceName, IEnumerable<string> serviceNamePrefixes)
         // The independent alarm service shares the prefix but must never participate
@@ -1366,7 +1380,7 @@ public sealed class HostAgentSelfUpgradeService
             return;
         }
 
-        var protectedDirectories = EnumerateHostAgentServices(serviceNamePrefix)
+        var protectedDirectories = EnumerateHostAgentServices(settings, serviceNamePrefix)
             .Select(service => service.ExecutablePath)
             .Where(path => !string.IsNullOrWhiteSpace(path))
             .Select(path => Path.GetDirectoryName(path!))

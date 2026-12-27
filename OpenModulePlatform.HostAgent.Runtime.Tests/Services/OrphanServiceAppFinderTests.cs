@@ -256,7 +256,7 @@ public sealed class OrphanServiceAppFinderTests
     {
         using var root = new TempServicesRoot();
         Directory.CreateDirectory(Path.Join(root.Path, "OMP.WorkerManager"));
-        Directory.CreateDirectory(Path.Join(root.Path, "EMP.WorkerManager.v2"));
+        Directory.CreateDirectory(Path.Join(root.Path, "OpenModulePlatform.WorkerManager.v2"));
 
         var settings = CreateSettings(root.Path);
 
@@ -269,6 +269,92 @@ public sealed class OrphanServiceAppFinderTests
             CancellationToken.None);
 
         Assert.Empty(findings);
+    }
+
+    [Theory]
+    [InlineData("Legacy.HostAgent.Old", true)]
+    [InlineData("Legacy.WorkerManager.Old", true)]
+    [InlineData("Legacy.HostAgent.Old", false)]
+    [InlineData("Legacy.WorkerManager.Old", false)]
+    public void BuildOrphanServiceAppFindings_ServiceSweepSkipsLegacyPlatformServicesOnlyWhenConfigured(string serviceName, bool configured)
+    {
+        using var root = new TempServicesRoot();
+        var directory = Path.Join(root.Path, serviceName);
+        Directory.CreateDirectory(directory);
+
+        var settings = CreateSettings(root.Path);
+        if (configured)
+        {
+            settings.LegacyHostAgentServiceNamePrefixes = ["Legacy.HostAgent"];
+            settings.LegacyWorkerManagerServiceNamePrefixes = ["Legacy.WorkerManager"];
+        }
+
+        var candidates = new[]
+        {
+            new ServiceAppServiceCandidate(
+                serviceName,
+                "RUNNING",
+                Path.Join(directory, "Service.exe"),
+                serviceName)
+        };
+
+        var findings = HostAgentJobProcessor.BuildOrphanServiceAppFindingsCore(
+            Guid.NewGuid(),
+            "TEST",
+            settings,
+            Array.Empty<ServiceAppDeploymentDescriptor>(),
+            _ => ("RUNNING", Path.Join(directory, "Service.exe")),
+            candidates,
+            CancellationToken.None);
+
+        var serviceFindings = findings.Where(finding => finding.TargetKind == MaintenanceTargetKinds.WindowsService).ToArray();
+        if (configured)
+        {
+            Assert.Empty(serviceFindings);
+        }
+        else
+        {
+            Assert.Single(serviceFindings);
+        }
+    }
+
+    [Fact]
+    public void BuildOrphanServiceAppFindings_SkipsConfiguredLegacyWorkerManagerDirectory()
+    {
+        using var root = new TempServicesRoot();
+        Directory.CreateDirectory(Path.Join(root.Path, "Legacy.WorkerManager.v2"));
+
+        var settings = CreateSettings(root.Path);
+        settings.LegacyWorkerManagerServiceNamePrefixes = ["Legacy.WorkerManager"];
+
+        var findings = HostAgentJobProcessor.BuildOrphanServiceAppFindingsCore(
+            Guid.NewGuid(),
+            "TEST",
+            settings,
+            Array.Empty<ServiceAppDeploymentDescriptor>(),
+            _ => null,
+            CancellationToken.None);
+
+        Assert.Empty(findings);
+    }
+
+    [Fact]
+    public void BuildOrphanServiceAppFindings_FlagsUnconfiguredLegacyWorkerManagerDirectory()
+    {
+        using var root = new TempServicesRoot();
+        Directory.CreateDirectory(Path.Join(root.Path, "Legacy.WorkerManager.v2"));
+
+        var settings = CreateSettings(root.Path);
+
+        var findings = HostAgentJobProcessor.BuildOrphanServiceAppFindingsCore(
+            Guid.NewGuid(),
+            "TEST",
+            settings,
+            Array.Empty<ServiceAppDeploymentDescriptor>(),
+            _ => null,
+            CancellationToken.None);
+
+        Assert.Contains(findings, finding => finding.TargetIdentifier.Contains("Legacy.WorkerManager.v2", StringComparison.OrdinalIgnoreCase));
     }
 
     [Fact]

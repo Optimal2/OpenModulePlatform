@@ -47,6 +47,22 @@ public sealed class AlreadyInstalledOtherVersionTests : IDisposable
             () => ["Spooler", "OMP.HostAgent.Sentinel", "OMP.HostAgentTools"]));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Legacy_prefixed_service_means_already_installed_only_when_configured(bool configured)
+    {
+        var config = CreateConfig();
+        if (configured)
+        {
+            config.HostAgent.LegacyHostAgentServiceNamePrefixes = ["Legacy.HostAgent"];
+        }
+
+        Assert.Equal(
+            configured,
+            AlreadyInstalledDetector.IsAlreadyInstalled(config, () => ["Spooler", "Legacy.HostAgent.0.9.0"]));
+    }
+
     public void Dispose() => Directory.Delete(_servicesRoot, recursive: true);
 
     private BootstrapConfig CreateConfig() => new()

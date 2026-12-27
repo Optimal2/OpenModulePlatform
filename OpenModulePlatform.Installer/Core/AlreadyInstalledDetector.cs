@@ -36,7 +36,9 @@ public static class AlreadyInstalledDetector
         if (hostAgent.Enabled && !string.IsNullOrWhiteSpace(serviceName) && !string.IsNullOrWhiteSpace(installPath))
         {
             var identity = InstallationEngine.ResolveBootstrapHostAgentServiceIdentity(config);
-            serviceNamePrefixes = InstallationEngine.GetKnownHostAgentServiceNamePrefixes(identity.ServiceNamePrefix);
+            serviceNamePrefixes = InstallationEngine.GetKnownHostAgentServiceNamePrefixes(
+                identity.ServiceNamePrefix,
+                hostAgent.LegacyHostAgentServiceNamePrefixes);
             candidatePaths.Add(identity.InstallPath);
             candidatePaths.AddRange(EnumerateVersionedInstallPaths(hostAgent.ServicesRoot, installPath));
         }

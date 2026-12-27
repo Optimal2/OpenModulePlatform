@@ -187,6 +187,23 @@ public sealed class HostAgentInstallOptions
 
     public List<string> AdditionalServiceNamesToRemove { get; set; } = [];
 
+    /// <summary>
+    /// Additional HostAgent service-name prefixes (for example "Legacy.HostAgent") for hosts
+    /// whose HostAgent was installed under an older prefix. The installer recognises
+    /// services with these prefixes as an existing HostAgent, and writes them into the
+    /// HostAgent appsettings as HostAgent:LegacyHostAgentServiceNamePrefixes, merged with
+    /// the values already there. Empty by default.
+    /// </summary>
+    public List<string> LegacyHostAgentServiceNamePrefixes { get; set; } = [];
+
+    /// <summary>
+    /// Additional WorkerManager service-name prefixes (for example "Legacy.WorkerManager")
+    /// for hosts whose WorkerManager services were installed under an older prefix. Written
+    /// into the HostAgent appsettings as HostAgent:LegacyWorkerManagerServiceNamePrefixes,
+    /// merged with the values already there. Empty by default.
+    /// </summary>
+    public List<string> LegacyWorkerManagerServiceNamePrefixes { get; set; } = [];
+
     public string DisplayName { get; set; } = "OMP HostAgent";
 
     public string Description { get; set; } = "OpenModulePlatform artifact provisioning agent.";

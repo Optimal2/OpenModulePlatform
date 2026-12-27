@@ -13,12 +13,6 @@ public sealed class HostAgentJobProcessor
     private const int MaxServiceAppDeploymentsForOrphanScan = 10000;
     private const int MaxOrphanHostCandidates = 10000;
     private const string OrphanServiceAppFindingCategory = "OrphanServiceApp";
-    internal static readonly string[] KnownWorkerManagerServiceNamePrefixes =
-    [
-        "EMP.WorkerManager",
-        "OMP.WorkerManager",
-        "OpenModulePlatform.WorkerManager"
-    ];
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -419,6 +413,7 @@ public sealed class HostAgentJobProcessor
                 findings.AddRange(BuildWorkerManagerLeftoverServiceFindings(
                     job.HostId.Value,
                     hostKey,
+                    _settings.CurrentValue,
                     cancellationToken));
                 findings.AddRange(await BuildOrphanServiceAppFindings(
                     job.HostId.Value,
@@ -1173,7 +1168,7 @@ public sealed class HostAgentJobProcessor
             .Select(Path.GetFullPath)
             .ToHashSet(GetPathComparer());
 
-        var services = EnumerateHostAgentServices(serviceNamePrefix);
+        var services = EnumerateHostAgentServices(settings, serviceNamePrefix);
         foreach (var service in services)
         {
             if (string.Equals(service.Name, serviceName, StringComparison.OrdinalIgnoreCase)
@@ -1472,13 +1467,14 @@ public sealed class HostAgentJobProcessor
 
             // Extra safety: never flag WorkerManager services or directories, and never flag
             // a directory that shares the active HostAgent service name.
-            if (IsServiceNameWithKnownPrefix(folderName, KnownWorkerManagerServiceNamePrefixes)
+            if (IsServiceNameWithKnownPrefix(folderName, HostAgentServiceNames.GetWorkerManagerPrefixes(settings))
                 || string.Equals(folderName, settings.ServiceName, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
 
             var (serviceState, serviceExecutablePath) = LookupServiceCandidate(
+                settings,
                 folderName,
                 serviceLookup);
 
@@ -1684,6 +1680,7 @@ public sealed class HostAgentJobProcessor
         => Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
     private static (string? State, string? ExecutablePath) LookupServiceCandidate(
+        HostAgentSettings settings,
         string serviceName,
         Func<string, (string? State, string? ExecutablePath)?>? serviceLookup)
     {
@@ -1692,8 +1689,8 @@ public sealed class HostAgentJobProcessor
             return serviceLookup(serviceName) ?? (null, null);
         }
 
-        if (IsServiceNameWithKnownPrefix(serviceName, KnownWorkerManagerServiceNamePrefixes)
-            || IsServiceNameWithKnownPrefix(serviceName, HostAgentServiceNames.KnownHostAgentServiceNamePrefixes))
+        if (IsServiceNameWithKnownPrefix(serviceName, HostAgentServiceNames.GetWorkerManagerPrefixes(settings))
+            || IsServiceNameWithKnownPrefix(serviceName, HostAgentServiceNames.GetHostAgentPrefixes(settings)))
         {
             return (null, null);
         }
@@ -1711,10 +1708,11 @@ public sealed class HostAgentJobProcessor
     private static IReadOnlyList<MaintenanceFindingUpsert> BuildWorkerManagerLeftoverServiceFindings(
         Guid hostId,
         string hostKey,
+        HostAgentSettings settings,
         CancellationToken cancellationToken)
     {
         var findings = new List<MaintenanceFindingUpsert>();
-        var services = EnumerateWorkerManagerServices();
+        var services = EnumerateWorkerManagerServices(settings);
         var runningServices = services
             .Where(static service =>
                 string.Equals(service.State, "RUNNING", StringComparison.OrdinalIgnoreCase)
@@ -1829,7 +1827,7 @@ public sealed class HostAgentJobProcessor
             _settings.CurrentValue,
             serviceName,
             WindowsServiceQuery.TryGetServiceExecutablePath(serviceName),
-            () => EnumerateWorkerManagerServices()
+            () => EnumerateWorkerManagerServices(_settings.CurrentValue)
                 .Where(service => string.Equals(service.State, "RUNNING", StringComparison.OrdinalIgnoreCase)
                     && !string.Equals(service.Name, serviceName, StringComparison.OrdinalIgnoreCase))
                 .Select(static service => service.ExecutablePath));
@@ -1872,7 +1870,8 @@ public sealed class HostAgentJobProcessor
         Func<IEnumerable<string?>> resolveRunningWorkerManagerExecutablePaths)
     {
         var hostAgentPrefixes = HostAgentServiceNames.GetKnownPrefixes(
-            ResolveServiceNamePrefixForMaintenance(settings, settings.ServiceName));
+            ResolveServiceNamePrefixForMaintenance(settings, settings.ServiceName),
+            settings.LegacyHostAgentServiceNamePrefixes);
         if (IsServiceNameWithKnownPrefix(serviceName, hostAgentPrefixes))
         {
             return null;
@@ -1884,7 +1883,7 @@ public sealed class HostAgentJobProcessor
             return $"Refusing to delete Windows service '{serviceName}': its executable path could not be read.";
         }
 
-        if (IsServiceNameWithKnownPrefix(serviceName, KnownWorkerManagerServiceNamePrefixes))
+        if (IsServiceNameWithKnownPrefix(serviceName, HostAgentServiceNames.GetWorkerManagerPrefixes(settings)))
         {
             return resolveRunningWorkerManagerExecutablePaths().Any(path =>
                     string.Equals(TryNormalizeExecutablePath(path), fullExecutablePath, GetPathComparison()))
@@ -2057,12 +2056,12 @@ public sealed class HostAgentJobProcessor
         IReadOnlySet<string> claimedServiceNames)
     {
         if (string.Equals(serviceName, settings.ServiceName, StringComparison.OrdinalIgnoreCase)
-            || IsServiceNameWithKnownPrefix(serviceName, HostAgentServiceNames.KnownHostAgentServiceNamePrefixes))
+            || IsServiceNameWithKnownPrefix(serviceName, HostAgentServiceNames.GetHostAgentPrefixes(settings)))
         {
             return $"Refusing to delete '{serviceName}': it is a HostAgent service.";
         }
 
-        if (IsServiceNameWithKnownPrefix(serviceName, KnownWorkerManagerServiceNamePrefixes))
+        if (IsServiceNameWithKnownPrefix(serviceName, HostAgentServiceNames.GetWorkerManagerPrefixes(settings)))
         {
             return $"Refusing to delete '{serviceName}': it is a WorkerManager service.";
         }
@@ -2073,8 +2072,8 @@ public sealed class HostAgentJobProcessor
         }
 
         if (string.Equals(canonicalServiceName, settings.ServiceName, StringComparison.OrdinalIgnoreCase)
-            || IsServiceNameWithKnownPrefix(canonicalServiceName, HostAgentServiceNames.KnownHostAgentServiceNamePrefixes)
-            || IsServiceNameWithKnownPrefix(canonicalServiceName, KnownWorkerManagerServiceNamePrefixes))
+            || IsServiceNameWithKnownPrefix(canonicalServiceName, HostAgentServiceNames.GetHostAgentPrefixes(settings))
+            || IsServiceNameWithKnownPrefix(canonicalServiceName, HostAgentServiceNames.GetWorkerManagerPrefixes(settings)))
         {
             return $"Refusing to delete '{serviceName}': the canonical service '{canonicalServiceName}' is a HostAgent or WorkerManager service; the finding action is inconsistent.";
         }
@@ -2236,7 +2235,7 @@ public sealed class HostAgentJobProcessor
         }
 
         var serviceNamePrefix = ResolveServiceNamePrefixForMaintenance(settings, settings.ServiceName);
-        var referencingService = EnumerateHostAgentServices(serviceNamePrefix)
+        var referencingService = EnumerateHostAgentServices(settings, serviceNamePrefix)
             .FirstOrDefault(service =>
             {
                 if (string.IsNullOrWhiteSpace(service.ExecutablePath))
@@ -2591,7 +2590,7 @@ public sealed class HostAgentJobProcessor
 
         var folderName = Path.GetFileName(candidate);
         if (string.IsNullOrWhiteSpace(folderName)
-            || IsServiceNameWithKnownPrefix(folderName, KnownWorkerManagerServiceNamePrefixes)
+            || IsServiceNameWithKnownPrefix(folderName, HostAgentServiceNames.GetWorkerManagerPrefixes(settings))
             || string.Equals(folderName, settings.ServiceName, StringComparison.OrdinalIgnoreCase))
         {
             return $"Refusing to delete '{candidate}': the folder name matches a protected platform service.";
@@ -2726,14 +2725,16 @@ public sealed class HostAgentJobProcessor
         return prefix.Trim().TrimEnd('.');
     }
 
-    private static IReadOnlyList<HostAgentServiceCandidate> EnumerateHostAgentServices(string serviceNamePrefix)
+    private static IReadOnlyList<HostAgentServiceCandidate> EnumerateHostAgentServices(
+        HostAgentSettings settings,
+        string serviceNamePrefix)
     {
-        var prefixes = HostAgentServiceNames.GetKnownPrefixes(serviceNamePrefix);
+        var prefixes = HostAgentServiceNames.GetKnownPrefixes(serviceNamePrefix, settings.LegacyHostAgentServiceNamePrefixes);
         return EnumerateWindowsServicesByPrefix(prefixes);
     }
 
-    private static IReadOnlyList<HostAgentServiceCandidate> EnumerateWorkerManagerServices()
-        => EnumerateWindowsServicesByPrefix(KnownWorkerManagerServiceNamePrefixes);
+    private static IReadOnlyList<HostAgentServiceCandidate> EnumerateWorkerManagerServices(HostAgentSettings settings)
+        => EnumerateWindowsServicesByPrefix(HostAgentServiceNames.GetWorkerManagerPrefixes(settings));
 
     /// <summary>
     /// One <c>sc queryex</c> listing shared by every enumeration inside a host maintenance
@@ -2801,8 +2802,8 @@ public sealed class HostAgentJobProcessor
 
         var serviceNames = described.Keys
             .Where(name =>
-                !IsServiceNameWithKnownPrefix(name, HostAgentServiceNames.KnownHostAgentServiceNamePrefixes)
-                && !IsServiceNameWithKnownPrefix(name, KnownWorkerManagerServiceNamePrefixes)
+                !IsServiceNameWithKnownPrefix(name, HostAgentServiceNames.GetHostAgentPrefixes(settings))
+                && !IsServiceNameWithKnownPrefix(name, HostAgentServiceNames.GetWorkerManagerPrefixes(settings))
                 && !string.Equals(name, settings.ServiceName, StringComparison.OrdinalIgnoreCase))
             .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
             .ToArray();
@@ -2927,8 +2928,8 @@ public sealed class HostAgentJobProcessor
                 continue;
             }
 
-            if (IsServiceNameWithKnownPrefix(candidate.Name, HostAgentServiceNames.KnownHostAgentServiceNamePrefixes)
-                || IsServiceNameWithKnownPrefix(candidate.Name, KnownWorkerManagerServiceNamePrefixes)
+            if (IsServiceNameWithKnownPrefix(candidate.Name, HostAgentServiceNames.GetHostAgentPrefixes(settings))
+                || IsServiceNameWithKnownPrefix(candidate.Name, HostAgentServiceNames.GetWorkerManagerPrefixes(settings))
                 || string.Equals(candidate.Name, settings.ServiceName, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
@@ -3006,8 +3007,8 @@ public sealed class HostAgentJobProcessor
             var unclaimedCandidates = group
                 .Where(candidate =>
                     !claimedServiceNames.Contains(candidate.Name)
-                    && !IsServiceNameWithKnownPrefix(candidate.Name, HostAgentServiceNames.KnownHostAgentServiceNamePrefixes)
-                    && !IsServiceNameWithKnownPrefix(candidate.Name, KnownWorkerManagerServiceNamePrefixes)
+                    && !IsServiceNameWithKnownPrefix(candidate.Name, HostAgentServiceNames.GetHostAgentPrefixes(settings))
+                    && !IsServiceNameWithKnownPrefix(candidate.Name, HostAgentServiceNames.GetWorkerManagerPrefixes(settings))
                     && !string.Equals(candidate.Name, settings.ServiceName, StringComparison.OrdinalIgnoreCase))
                 .ToArray();
 
@@ -3151,8 +3152,8 @@ public sealed class HostAgentJobProcessor
                 continue;
             }
 
-            if (IsServiceNameWithKnownPrefix(candidate.Name, HostAgentServiceNames.KnownHostAgentServiceNamePrefixes)
-                || IsServiceNameWithKnownPrefix(candidate.Name, KnownWorkerManagerServiceNamePrefixes)
+            if (IsServiceNameWithKnownPrefix(candidate.Name, HostAgentServiceNames.GetHostAgentPrefixes(settings))
+                || IsServiceNameWithKnownPrefix(candidate.Name, HostAgentServiceNames.GetWorkerManagerPrefixes(settings))
                 || string.Equals(candidate.Name, settings.ServiceName, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
