@@ -58,8 +58,30 @@ Describe 'Shared script platform root resolution' {
         param($Name, $Path)
 
         $basePath = Join-Path $TestDrive 'Consumer'
+        $expected = if ([System.IO.Path]::DirectorySeparatorChar -eq '\') {
+            '*drive-relative or root-relative*fully qualified*'
+        }
+        else { '*is a Windows path*' }
         { Get-OmpPlatformFullPath -Path $Path -BasePath $basePath } |
-            Should -Throw -ExpectedMessage '*drive-relative or root-relative*fully qualified*'
+            Should -Throw -ExpectedMessage $expected
+    }
+
+    It 'Accepts a leading slash only where it is a fully qualified path' {
+        $basePath = Join-Path $TestDrive 'Consumer'
+        if ([System.IO.Path]::DirectorySeparatorChar -eq '\') {
+            { Get-OmpPlatformFullPath -Path '/folder' -BasePath $basePath } |
+                Should -Throw -ExpectedMessage '*drive-relative or root-relative*'
+        }
+        else {
+            Get-OmpPlatformFullPath -Path '/folder/' -BasePath $basePath | Should -Be '/folder'
+        }
+    }
+
+    It 'Returns an absolute platform root unchanged and anchors a relative one' {
+        $basePath = Join-Path $TestDrive 'Consumer'
+        $absolute = [System.IO.Path]::GetFullPath((Join-Path $TestDrive 'Platform'))
+        Get-OmpPlatformFullPath -Path $absolute -BasePath $basePath | Should -Be $absolute
+        Get-OmpPlatformFullPath -Path '../Platform' -BasePath $basePath | Should -Be $absolute
     }
 
     It 'Reports conflicting platform roots as a guarded exit code' {
