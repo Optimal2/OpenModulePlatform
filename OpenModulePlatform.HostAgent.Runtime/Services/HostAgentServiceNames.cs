@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using OpenModulePlatform.HostAgent.Runtime.Models;
 
 namespace OpenModulePlatform.HostAgent.Runtime.Services;
@@ -99,16 +100,55 @@ public static class HostAgentServiceNames
 
     /// <summary>
     /// Trimmed, de-duplicated, non-empty prefixes from a configured list, in order.
+    /// A configured legacy prefix must carry at least two non-empty dot-separated
+    /// segments ("Legacy.HostAgent"): a single-segment entry ("Legacy") would match
+    /// every service below it ("Legacy.Finance") and is ignored.
     /// </summary>
     public static string[] NormalizePrefixes(IEnumerable<string?>? prefixes)
         => (prefixes ?? [])
             .Select(static prefix => NormalizePrefix(prefix))
-            .Where(static prefix => prefix.Length > 0)
+            .Where(static prefix => prefix.Length > 0 && HasMultipleSegments(prefix))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
+    /// <summary>
+    /// Configured values that <see cref="NormalizePrefixes"/> ignores: trimmed and
+    /// non-empty, but with fewer than two dot-separated segments. Callers name them
+    /// in a warning so a typo does not silently widen service matching.
+    /// </summary>
+    public static string[] GetIgnoredLegacyPrefixes(IEnumerable<string?>? prefixes)
+        => (prefixes ?? [])
+            .Select(static prefix => NormalizePrefix(prefix))
+            .Where(static prefix => prefix.Length > 0 && !HasMultipleSegments(prefix))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+    /// <summary>
+    /// Warns once about the configured legacy prefixes that
+    /// <see cref="NormalizePrefixes"/> ignores. No warning when every value is usable.
+    /// </summary>
+    public static void LogIgnoredLegacyPrefixes(ILogger logger, IEnumerable<string?>? legacyPrefixes, string settingName)
+    {
+        var ignored = GetIgnoredLegacyPrefixes(legacyPrefixes);
+        if (ignored.Length == 0)
+        {
+            return;
+        }
+
+        logger.LogWarning(
+            "Ignoring {Count} {SettingName} value(s) with fewer than two dot-separated segments: {Ignored}. A legacy prefix must look like 'Legacy.HostAgent'.",
+            ignored.Length,
+            settingName,
+            string.Join(", ", ignored));
+    }
+
     private static string NormalizePrefix(string? prefix)
         => (prefix ?? string.Empty).Trim().TrimEnd('.').Trim();
+
+    private static bool HasMultipleSegments(string normalizedPrefix)
+        => normalizedPrefix
+            .Split('.', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Length >= 2;
 
     private static HashSet<string> Combine(IEnumerable<string> builtIn, IEnumerable<string>? legacyPrefixes)
     {

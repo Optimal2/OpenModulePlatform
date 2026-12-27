@@ -211,14 +211,16 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   prefix lists it in `HostAgent:LegacyHostAgentServiceNamePrefixes` or
   `HostAgent:LegacyWorkerManagerServiceNamePrefixes` (string arrays, empty by
   default); self-upgrade, maintenance scan and cleanup, service-app removal and
-  rename cleanup, and runtime process targets honour them. The installation
-  profile has the same two lists under `HostAgent`; the installer and Bootstrapper
-  use them to detect an existing HostAgent and merge them into the HostAgent
-  appsettings without dropping values already there. **Upgrade note:** before
-  upgrading a host whose HostAgent or WorkerManager services use a prefix other
-  than `OMP.*` or `OpenModulePlatform.*`, add that prefix to these settings (or to
-  the installation profile) so cleanup keeps treating those services as platform
-  services. See `docs/HOST_AGENT.md`, "Legacy service-name prefixes".
+  rename cleanup, and runtime process targets honour them. A configured legacy
+  prefix must carry at least two dot-separated segments: a single-segment entry
+  is ignored (named in a warning) instead of matching every service below it.
+  The installation profile has the same two lists under `HostAgent`; the installer
+  and Bootstrapper use them to detect an existing HostAgent and merge them into
+  the HostAgent appsettings without dropping values already there. **Upgrade note:**
+  before upgrading a host whose HostAgent or WorkerManager services use a prefix
+  other than `OMP.*` or `OpenModulePlatform.*`, add that prefix to these settings
+  (or to the installation profile) so cleanup keeps treating those services as
+  platform services. See `docs/HOST_AGENT.md`, "Legacy service-name prefixes".
 
 - **Upgrade notes for operators.** Importing a module definition keeps what the
   operator has set for an existing app: enabled state, placement, route and

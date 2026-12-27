@@ -192,6 +192,13 @@ public static partial class InstallationEngine
         Func<IEnumerable<WindowsServiceCandidate>>? enumerateServices = null)
     {
         var prefixes = GetKnownHostAgentServiceNamePrefixes(serviceNamePrefix, legacyServiceNamePrefixes);
+        var ignoredLegacyPrefixes = HostAgentServiceNames.GetIgnoredLegacyPrefixes(legacyServiceNamePrefixes);
+        if (ignoredLegacyPrefixes.Length > 0)
+        {
+            InstallOutput.Info(
+                $"WARNING: Ignoring {ignoredLegacyPrefixes.Length} HostAgent:LegacyHostAgentServiceNamePrefixes value(s) with fewer than two dot-separated segments: {string.Join(", ", ignoredLegacyPrefixes)}. A legacy prefix must look like 'Legacy.HostAgent'.");
+        }
+
         var services = enumerateServices?.Invoke()
             ?? EnumerateWindowsServiceNames()
                 .Select(serviceName => new WindowsServiceCandidate(

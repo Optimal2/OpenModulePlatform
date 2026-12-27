@@ -146,7 +146,12 @@ public sealed class RuntimeProcessTargetProvider : IRuntimeProcessTargetProvider
         }
 
         var complete = true;
-        var isWorkerManagerService = CreateWorkerManagerServiceFilter(_settings.CurrentValue);
+        var currentSettings = _settings.CurrentValue;
+        HostAgentServiceNames.LogIgnoredLegacyPrefixes(
+            _logger,
+            currentSettings.LegacyWorkerManagerServiceNamePrefixes,
+            nameof(HostAgentSettings.LegacyWorkerManagerServiceNamePrefixes));
+        var isWorkerManagerService = CreateWorkerManagerServiceFilter(currentSettings);
         try
         {
             using var searcher = new ManagementObjectSearcher(

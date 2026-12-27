@@ -77,6 +77,64 @@ public sealed class LegacyServiceNamePrefixTests
         Assert.Equal(configured, isHostAgentService(serviceName));
     }
 
+    [Theory]
+    [InlineData("Legacy")]
+    [InlineData("Legacy.")]
+    [InlineData(".HostAgent")]
+    public void NormalizePrefixes_IgnoresSingleSegmentLegacyPrefixes(string configured)
+    {
+        var prefixes = HostAgentServiceNames.GetHostAgentPrefixes([configured]);
+
+        Assert.DoesNotContain(configured.Trim().TrimEnd('.'), prefixes, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(
+            HostAgentServiceNames.BuiltInHostAgentServiceNamePrefixes.Order(StringComparer.Ordinal),
+            prefixes.Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void GetIgnoredLegacyPrefixes_NamesIgnoredValues()
+    {
+        var ignored = HostAgentServiceNames.GetIgnoredLegacyPrefixes(
+            ["Legacy", "Legacy.", ".HostAgent", string.Empty, "  ", "Legacy.HostAgent", "Legacy.WorkerManager"]);
+
+        Assert.Equal(["Legacy", ".HostAgent"], ignored);
+    }
+
+    [Theory]
+    [InlineData("Legacy.Finance")]
+    [InlineData("Legacy.HostAgent.1.0")]
+    public void SelfUpgradeFilter_IgnoresSingleSegmentLegacyPrefix(string serviceName)
+    {
+        var settings = new HostAgentSettings { LegacyHostAgentServiceNamePrefixes = ["Legacy"] };
+
+        var isHostAgentService = HostAgentSelfUpgradeService.CreateHostAgentServiceFilter(settings, "OMP.HostAgent");
+
+        Assert.False(isHostAgentService(serviceName));
+    }
+
+    [Theory]
+    [InlineData("Legacy.Finance")]
+    [InlineData("Legacy.HostAgent.1.0")]
+    public void WorkerManagerFilter_IgnoresSingleSegmentLegacyPrefix(string serviceName)
+    {
+        var settings = new HostAgentSettings { LegacyWorkerManagerServiceNamePrefixes = ["Legacy"] };
+
+        var isWorkerManagerService = RuntimeProcessTargetProvider.CreateWorkerManagerServiceFilter(settings);
+
+        Assert.False(isWorkerManagerService(serviceName));
+    }
+
+    [Theory]
+    [InlineData("Legacy.Finance")]
+    [InlineData("Legacy.HostAgent.1.0")]
+    public void GetKnownPrefixes_IgnoresSingleSegmentLegacyPrefix(string serviceName)
+    {
+        var prefixes = HostAgentServiceNames.GetKnownPrefixes("OMP.HostAgent", ["Legacy"]);
+
+        Assert.DoesNotContain("Legacy", prefixes, StringComparer.OrdinalIgnoreCase);
+        Assert.False(HostAgentJobProcessor.IsServiceNameWithKnownPrefix(serviceName, prefixes));
+    }
+
     [Fact]
     public void SelfUpgradeFilter_KeepsBuiltInAndConfiguredPrefixesAndExcludesTheSentinel()
     {

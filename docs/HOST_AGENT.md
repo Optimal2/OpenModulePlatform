@@ -1319,7 +1319,12 @@ A service named exactly like a listed prefix, or starting with the prefix follow
 a dot (`Legacy.HostAgent.1.2.3`), is treated like a built-in one: never reported or
 removed as an orphan service app, and included where HostAgent or WorkerManager services
 are enumerated. Entries are trimmed, a trailing dot is ignored, and comparison is
-case-insensitive. An empty list changes nothing.
+case-insensitive. A listed prefix must carry at least two dot-separated segments
+(`Legacy.HostAgent`): a single-segment entry such as `Legacy` is ignored, because it
+would match every service below it (`Legacy.Finance`). Ignored entries are named in a
+warning — in the HostAgent log where the lists are evaluated, and in the installer
+output — and the built-in prefixes and `HostAgent:SelfUpgrade:ServiceNamePrefix` are
+not subject to this rule. An empty list changes nothing.
 
 ```json
 {

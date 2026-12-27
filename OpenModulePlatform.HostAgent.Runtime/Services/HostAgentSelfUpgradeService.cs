@@ -400,6 +400,10 @@ public sealed class HostAgentSelfUpgradeService
         CancellationToken cancellationToken)
     {
         var settings = _settings.CurrentValue;
+        HostAgentServiceNames.LogIgnoredLegacyPrefixes(
+            _logger,
+            settings.LegacyHostAgentServiceNamePrefixes,
+            nameof(HostAgentSettings.LegacyHostAgentServiceNamePrefixes));
         if (!settings.SelfUpgrade.IsEnabled)
         {
             return;
