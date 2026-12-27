@@ -8,6 +8,14 @@ Describe 'build-repository-objects.ps1 platform root publishing' {
         $repositoryRoot = Split-Path -Parent $PSScriptRoot
         $builderScript = Join-Path $repositoryRoot 'scripts\omp\build-repository-objects.ps1'
 
+        . (Join-Path $repositoryRoot 'scripts\omp\validate-component-versions.helpers.ps1')
+
+        function Get-ExpectedCanonicalPlatformRoot {
+            param([Parameter(Mandatory = $true)][string]$Path)
+
+            return (Get-OmpCanonicalDirectoryPath -Path $Path).TrimEnd('\', '/')
+        }
+
         function dotnet {
             $dotnetArguments = @($args | ForEach-Object { [string]$_ })
             [System.IO.File]::WriteAllLines($env:OMP_TEST_DOTNET_ARGUMENTS, $dotnetArguments)
@@ -94,15 +102,19 @@ finally {
         New-PublishFixture -Root $platform
         $previousDotnetArgumentsPath = $env:OMP_TEST_DOTNET_ARGUMENTS
         $env:OMP_TEST_DOTNET_ARGUMENTS = Join-Path $workRoot 'dotnet-arguments.txt'
+        $previousOmpPlatformRoot = $env:OMP_PLATFORM_ROOT
+        $previousBuildPlatformRoot = $env:OpenModulePlatformRoot
     }
 
     AfterEach {
         $env:OMP_TEST_DOTNET_ARGUMENTS = $previousDotnetArgumentsPath
+        $env:OMP_PLATFORM_ROOT = $previousOmpPlatformRoot
+        $env:OpenModulePlatformRoot = $previousBuildPlatformRoot
     }
 
     It 'passes the configured platform root to a consumer dotnet publish' {
         $configuredRoot = $platform + [System.IO.Path]::DirectorySeparatorChar
-        $expectedRoot = (Resolve-Path -LiteralPath $platform).Path.TrimEnd('\', '/')
+        $expectedRoot = Get-ExpectedCanonicalPlatformRoot -Path $platform
 
         Invoke-PublishFixture -Repository $consumer -Platform $configuredRoot -Output $output
 
@@ -121,5 +133,32 @@ finally {
         $dotnetArguments = @(Get-Content -LiteralPath $env:OMP_TEST_DOTNET_ARGUMENTS)
         $dotnetArguments[0] | Should -Be 'publish'
         @($dotnetArguments | Where-Object { $_ -like '-p:OpenModulePlatformRoot=*' }).Count | Should -Be 0
+    }
+
+    It 'uses OMP_PLATFORM_ROOT when no explicit platform root is passed' {
+        $env:OMP_PLATFORM_ROOT = $platform + [System.IO.Path]::DirectorySeparatorChar
+        $env:OpenModulePlatformRoot = $null
+        $expectedRoot = Get-ExpectedCanonicalPlatformRoot -Path $platform
+
+        & $builderScript -RepositoryRoot $consumer `
+            -OutputRoot $output -ComponentKey 'fake-worker' -BuildArtifacts `
+            -SourceCommitSha '0000000000000000000000000000000000000000' 3>$null | Out-Null
+
+        $dotnetArguments = @(Get-Content -LiteralPath $env:OMP_TEST_DOTNET_ARGUMENTS)
+        $dotnetArguments[0] | Should -Be 'publish'
+        $dotnetArguments | Should -Contain ('-p:OpenModulePlatformRoot={0}' -f $expectedRoot)
+    }
+
+    It 'matches the script canonicalization through a directory junction' {
+        $platformAlias = Join-Path $workRoot 'platform-alias-root'
+        $null = New-Item -ItemType Junction -Path $platformAlias -Target $platform
+        $configuredRoot = $platformAlias + [System.IO.Path]::DirectorySeparatorChar
+        $expectedRoot = Get-ExpectedCanonicalPlatformRoot -Path $platform
+
+        Invoke-PublishFixture -Repository $consumer -Platform $configuredRoot -Output $output
+
+        $dotnetArguments = @(Get-Content -LiteralPath $env:OMP_TEST_DOTNET_ARGUMENTS)
+        $dotnetArguments[0] | Should -Be 'publish'
+        $dotnetArguments | Should -Contain ('-p:OpenModulePlatformRoot={0}' -f $expectedRoot)
     }
 }

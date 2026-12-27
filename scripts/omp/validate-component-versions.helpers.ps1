@@ -468,7 +468,7 @@ function Test-SemverLikeVersion {
 
 function ConvertTo-VersionOrNull {
     param(
-        [Parameter(Mandatory = $true)][string]$Value
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value
     )
 
     $version = $null

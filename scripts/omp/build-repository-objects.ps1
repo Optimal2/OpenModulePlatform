@@ -151,6 +151,23 @@ function Find-OmpRepositoryRoot {
         $candidates += $ConfiguredRoot
     }
 
+    # A direct run honours the same platform-root precedence as
+    # resolve-platform-root.ps1: the explicit parameter wins, then
+    # OMP_PLATFORM_ROOT, then OpenModulePlatformRoot, then the current
+    # repository when it is the platform, then the sibling checkout.
+    # resolve-platform-root.ps1 itself cannot be dot-sourced side-effect
+    # free (it resolves and throws on load), so the ordering is mirrored here
+    # over candidates that still prove they are a platform checkout through
+    # the marker file below. Relative values stay anchored at the current
+    # repository root, the same way Get-OmpPlatformFullPath anchors them at
+    # the consumer root.
+    if (-not [string]::IsNullOrWhiteSpace($env:OMP_PLATFORM_ROOT)) {
+        $candidates += $env:OMP_PLATFORM_ROOT
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:OpenModulePlatformRoot)) {
+        $candidates += $env:OpenModulePlatformRoot
+    }
+
     $candidates += $CurrentRepositoryRoot
     $parent = Split-Path -Parent $CurrentRepositoryRoot
     if (-not [string]::IsNullOrWhiteSpace($parent)) {

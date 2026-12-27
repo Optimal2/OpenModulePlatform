@@ -987,6 +987,25 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   deployed `omp.HostAppDeploymentStates.ContentSha256`, so replaced artifact
   content no longer requires a version bump to reach the runtime.
 
+- **Version bumps must be strict increases.** Checks 7, 8, 9, 12 and 13 now
+  require a strictly greater `[System.Version]` than the base tip: an equal,
+  lower, empty or unparseable version is a validation error naming the base
+  and current values instead of passing silently or aborting the run.
+- **Repository-wide build inputs are watched by Check 13.**
+  `Directory.Build.props`, `Directory.Build.targets`, `global.json` and
+  `build/` force a component and repositoryVersion bump for every component;
+  `Directory.Packages.props` forces one only for packages in the component's
+  transitive `PackageReference` closure, so test-only and unrelated package
+  updates stay exempt. Unreadable build inputs are validation errors, never
+  silent passes.
+- **Direct artifact builds honour the platform-root environment.**
+  `build-repository-objects.ps1` resolves the platform checkout with the same
+  precedence as `resolve-platform-root.ps1` (explicit `-OmpRepositoryRoot`,
+  then `OMP_PLATFORM_ROOT`, then `OpenModulePlatformRoot`, then the current
+  repository when it is the platform, then the sibling), so a direct run with
+  `OMP_PLATFORM_ROOT` set passes that checkout to `dotnet publish` instead of
+  building against the sibling.
+
 ### Added
 
 - **Dashboard widgets can refresh themselves.** A module that puts
