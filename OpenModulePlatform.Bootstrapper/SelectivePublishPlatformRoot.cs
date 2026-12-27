@@ -1,3 +1,7 @@
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
 namespace OpenModulePlatform.Bootstrapper;
 
 /// <summary>
@@ -6,17 +10,16 @@ namespace OpenModulePlatform.Bootstrapper;
 /// (<c>Find-OmpRepositoryRoot</c> plus the self-build suppression).
 /// </summary>
 /// <remarks>
-/// Precedence matches the script: explicit configured root, then
+/// Selective publish has no explicit script override. It checks
 /// <c>OMP_PLATFORM_ROOT</c>, then <c>OpenModulePlatformRoot</c>, then the component
-/// source root itself, then the sibling <c>OpenModulePlatform</c> checkout. A
+/// source root itself, then the sibling <c>OpenModulePlatform</c> checkout,
+/// then the developer source root as a fallback. A
 /// candidate only counts when it contains the script marker
 /// <c>scripts/deployment/new-omp-artifact-package.ps1</c>. The Bootstrapper's
 /// <c>IsDeveloperSourceRoot</c> check is intentionally NOT reused here: it requires
 /// the solution and packaging entry script, while the publish argument needs the
 /// checkout the deployment script resolves MSBuild properties against, which is
-/// what the marker file proves. The primary developer source root is passed in as
-/// the explicit configured candidate, the analog of the script's
-/// <c>-ConfiguredRoot</c> parameter.
+/// what the marker file proves.
 /// </remarks>
 internal static class SelectivePublishPlatformRoot
 {
@@ -33,7 +36,7 @@ internal static class SelectivePublishPlatformRoot
     /// candidate is the component source root itself (the platform building
     /// itself, like the script's <c>$publishPlatformRoot</c> suppression).
     /// </summary>
-    internal static string? ResolvePublishPlatformRoot(string componentSourceRoot, string? configuredPlatformRoot = null)
+    internal static string? ResolvePublishPlatformRoot(string componentSourceRoot, string? developerSourceRoot = null)
     {
         if (string.IsNullOrWhiteSpace(componentSourceRoot))
         {
@@ -50,7 +53,7 @@ internal static class SelectivePublishPlatformRoot
             return null;
         }
 
-        foreach (var candidate in EnumerateCandidates(componentSourceRoot, configuredPlatformRoot))
+        foreach (var candidate in EnumerateCandidates(componentSourceRoot, developerSourceRoot))
         {
             var anchored = AnchorCandidate(candidate, componentSourceRoot);
             if (anchored is null || !IsPlatformRoot(anchored))
@@ -83,15 +86,14 @@ internal static class SelectivePublishPlatformRoot
 
     /// <summary>
     /// Builds the deterministic <c>dotnet publish</c> arguments for one selective
-    /// component build. Moved here from the installer form so tests can call it
-    /// without running dotnet; the emitted arguments are unchanged except for the
-    /// optional trailing <c>-p:OpenModulePlatformRoot</c>.
+    /// component build. Resolve the platform here so callers cannot accidentally
+    /// pass the discovered developer checkout directly to MSBuild.
     /// </summary>
     internal static string[] BuildDeterministicDotNetPublishArguments(
         Program.ManifestComponent component,
         string projectFile,
         string publishRoot,
-        string? platformRoot = null)
+        string? developerSourceRoot)
     {
         var sourceRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(component.SourceRoot));
         if (string.IsNullOrWhiteSpace(sourceRoot))
@@ -116,6 +118,7 @@ internal static class SelectivePublishPlatformRoot
             "-p:Deterministic=true",
             $"-p:PathMap={sourceRoot}={pathMapRoot}"
         };
+        var platformRoot = ResolvePublishPlatformRoot(sourceRoot, developerSourceRoot);
         if (!string.IsNullOrWhiteSpace(platformRoot))
         {
             arguments.Add($"-p:OpenModulePlatformRoot={platformRoot}");
@@ -177,6 +180,13 @@ internal static class SelectivePublishPlatformRoot
             }
         }
 
+        // LinkTarget only covers the last segment. A directory handle also
+        // resolves junctions in parent directories and expands short names.
+        if (OperatingSystem.IsWindows() && Directory.Exists(full))
+        {
+            full = TryGetFinalDirectoryPath(full) ?? full;
+        }
+
         var root = Path.GetPathRoot(full);
         if (!string.IsNullOrEmpty(root) && full.Length > root.Length)
         {
@@ -186,13 +196,42 @@ internal static class SelectivePublishPlatformRoot
         return full;
     }
 
-    private static IEnumerable<string> EnumerateCandidates(string componentSourceRoot, string? configuredPlatformRoot)
+    private static string? TryGetFinalDirectoryPath(string path)
     {
-        if (!string.IsNullOrWhiteSpace(configuredPlatformRoot))
+        const uint fileFlagBackupSemantics = 0x02000000;
+        using var handle = CreateFileW(path, 0, FileShare.ReadWrite | FileShare.Delete,
+            IntPtr.Zero, FileMode.Open, fileFlagBackupSemantics, IntPtr.Zero);
+        if (handle.IsInvalid)
         {
-            yield return configuredPlatformRoot;
+            return null;
         }
 
+        var buffer = new StringBuilder(32768);
+        var length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Capacity, 0);
+        if (length == 0 || length >= buffer.Capacity)
+        {
+            return null;
+        }
+
+        var final = buffer.ToString();
+        if (final.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+        {
+            return @"\\" + final[8..];
+        }
+
+        return final.StartsWith(@"\\?\", StringComparison.Ordinal) ? final[4..] : final;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
+        IntPtr securityAttributes, FileMode creationDisposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path,
+        uint capacity, uint flags);
+
+    private static IEnumerable<string> EnumerateCandidates(string componentSourceRoot, string? developerSourceRoot)
+    {
         var ompPlatformRoot = Environment.GetEnvironmentVariable(OmpPlatformRootEnvironmentVariable);
         if (!string.IsNullOrWhiteSpace(ompPlatformRoot))
         {
@@ -220,6 +259,11 @@ internal static class SelectivePublishPlatformRoot
         if (!string.IsNullOrWhiteSpace(parent))
         {
             yield return Path.Join(parent, SiblingPlatformDirectoryName);
+        }
+
+        if (!string.IsNullOrWhiteSpace(developerSourceRoot))
+        {
+            yield return developerSourceRoot;
         }
     }
 

@@ -5074,10 +5074,9 @@ internal static partial class Program
                 if (projectFile is not null)
                 {
                     lines.Add($"  BUILD   {component.ComponentKey}: publishing {GetDisplayPath(component.SourceRoot, projectFile)}.");
-                    var platformRoot = SelectivePublishPlatformRoot.ResolvePublishPlatformRoot(
-                        component.SourceRoot,
+                    var arguments = SelectivePublishPlatformRoot.BuildDeterministicDotNetPublishArguments(
+                        component, projectFile, publishRoot,
                         ResolveDeveloperSourceRoot(throwIfMissing: false));
-                    var arguments = SelectivePublishPlatformRoot.BuildDeterministicDotNetPublishArguments(component, projectFile, publishRoot, platformRoot);
                     arguments = restores.PreparePublish(component.SourceRoot, component.RepositoryKey, arguments, signing is not null);
 
                     using var publish = new PackageTiming($"dotnet-restore-publish {component.ComponentKey}");
