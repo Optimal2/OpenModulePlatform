@@ -62,7 +62,7 @@ param(
     [switch]$PendingOnly,
     [switch]$Json,
     # Same meaning and same default as Get-OmpDeploymentDrift.ps1 -MaxStateAgeSeconds:
-    # how old a reported worker state may be and still count as evidence (R12-F3).
+    # how old a reported app or worker state may be and still count as evidence (R12-F3).
     [int]$MaxStateAgeSeconds = 300
 )
 
@@ -126,6 +126,15 @@ try {
     $lastWarningColumn = if ($hasLastWarning) { 'state.LastWarning' } else { 'CAST(NULL AS nvarchar(4000))' }
 
     $hostFilter = if ($HostKey) { "AND h.HostKey = N'$($HostKey.Replace("'", "''"))'" } else { '' }
+
+    $hostCountCommand = $conn.CreateCommand()
+    $hostCountCommand.CommandText = "SELECT COUNT(1) FROM omp.Hosts h WHERE h.IsEnabled = 1 $hostFilter"
+    $enabledHostCount = [int]$hostCountCommand.ExecuteScalar()
+    if ($enabledHostCount -eq 0) {
+        $hostDescription = if ($HostKey) { " for HostKey '$HostKey'" } else { '' }
+        Write-Warning "No enabled host found$hostDescription."
+        exit 1
+    }
 
     $sql = @"
 WITH DesiredTemplateApps AS
@@ -198,7 +207,14 @@ Classified AS
            DesiredPackageType AS PackageType,
            DesiredVersion,
            ISNULL(RuntimeVersion, N'-') AS RuntimeVersion,
-           LastError, LastWarning, LastCheckedUtc,
+           CASE
+               WHEN DeploymentState = 2 AND LastError IS NULL
+                    AND (LastCheckedUtc IS NULL
+                         OR DATEDIFF(second, LastCheckedUtc, SYSUTCDATETIME()) > $MaxStateAgeSeconds)
+                   THEN N'App deployment state is stale; nothing has refreshed it within $MaxStateAgeSeconds s.'
+               ELSE LastError
+           END AS LastError,
+           LastWarning, LastCheckedUtc,
            CASE
                WHEN DeploymentState = 3 OR LastError IS NOT NULL OR DesiredProvisioningState = 3 THEN 0
                WHEN DeploymentState = 4 OR HasIdentityWarning = 1 OR DesiredProvisioningState = 4 THEN 1
@@ -206,6 +222,9 @@ Classified AS
                     OR (DesiredPackageType IN (N'web-app', N'service-app') AND RuntimeArtifactId IS NULL)
                     OR DeploymentState = 0
                     OR ISNULL(RuntimeArtifactId, -1) <> ISNULL(DesiredArtifactId, -1) THEN 2
+               WHEN DeploymentState = 2 AND LastError IS NULL
+                    AND (LastCheckedUtc IS NULL
+                         OR DATEDIFF(second, LastCheckedUtc, SYSUTCDATETIME()) > $MaxStateAgeSeconds) THEN 1
                WHEN DeploymentState = 2 AND LastError IS NULL THEN 3
                ELSE 4
            END AS Rank

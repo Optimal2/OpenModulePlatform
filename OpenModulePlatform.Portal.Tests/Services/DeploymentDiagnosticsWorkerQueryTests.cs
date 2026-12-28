@@ -203,6 +203,53 @@ public sealed class DeploymentDiagnosticsWorkerQueryTests : IClassFixture<Deploy
         await AssertProblemAsync(workerHostKey, hostKey, null);
     }
 
+    [Fact]
+    public async Task WebAppState_IsWarningWhenItsLastCheckIsStaleOrMissing()
+    {
+        const string instanceKey = "diag-app-age-instance";
+        const string appKey = "diag-app-age-app";
+        const string hostKey = "diag-app-age-host";
+
+        var templateId = await _fixture.InsertTemplateAsync("diag-app-age-template");
+        var moduleId = await _fixture.InsertModuleAsync("diag-app-age-module");
+        var appId = await InsertAppOfTypeAsync(moduleId, appKey, "Web");
+        var artifactId = await InsertArtifactAsync(appId, "web-app", "1.0.0");
+        var templateModuleId = await _fixture.InsertTemplateModuleInstanceAsync(templateId, moduleId, "mod");
+        var templateAppId = await _fixture.InsertTemplateAppInstanceAsync(templateModuleId, appId, appKey);
+        await SetTemplateArtifactAsync(templateAppId, artifactId);
+        var instanceId = await _fixture.InsertInstanceAsync(instanceKey, templateId);
+        var hostId = await InsertHostRowAsync(instanceId, hostKey);
+        await _fixture.MaterializeAsync(instanceKey: instanceKey);
+        var appInstanceId = (Guid)(await ScalarAsync(
+            "SELECT AppInstanceId FROM omp.AppInstances WHERE AppId = @appId;",
+            ("@appId", appId)))!;
+
+        await ExecuteAsync(
+            @"
+INSERT INTO omp.HostAppDeploymentStates (HostId, AppInstanceId, ArtifactId, DeploymentState, LastCheckedUtc)
+VALUES (@hostId, @appInstanceId, @artifactId, 2, SYSUTCDATETIME());",
+            ("@hostId", hostId),
+            ("@appInstanceId", appInstanceId),
+            ("@artifactId", artifactId));
+
+        var fresh = Assert.Single(await QueryAppDetailAsync(appKey, hostKey));
+        Assert.Equal("InSync", fresh.Status);
+
+        await ExecuteAsync(
+            "UPDATE omp.HostAppDeploymentStates SET LastCheckedUtc = DATEADD(day, -2, SYSUTCDATETIME()) WHERE AppInstanceId = @appInstanceId;",
+            ("@appInstanceId", appInstanceId));
+        var stale = Assert.Single(await QueryAppDetailAsync(appKey, hostKey));
+        Assert.Equal("Warning", stale.Status);
+        Assert.Equal("App deployment state is stale; nothing has refreshed it within 300 s.", stale.Problem);
+
+        await ExecuteAsync(
+            "UPDATE omp.HostAppDeploymentStates SET LastCheckedUtc = NULL WHERE AppInstanceId = @appInstanceId;",
+            ("@appInstanceId", appInstanceId));
+        var missing = Assert.Single(await QueryAppDetailAsync(appKey, hostKey));
+        Assert.Equal("Warning", missing.Status);
+        Assert.Equal("App deployment state is stale; nothing has refreshed it within 300 s.", missing.Problem);
+    }
+
     private async Task AssertProblemAsync(string appKey, string hostKey, string? expectedProblem)
     {
         var drift = Assert.Single(await QueryDriftAsync(appKey, hostKey));
@@ -211,6 +258,33 @@ public sealed class DeploymentDiagnosticsWorkerQueryTests : IClassFixture<Deploy
         var detail = Assert.Single(await QueryDetailAsync(appKey, hostKey));
         Assert.Equal(expectedProblem, detail.Problem);
         Assert.Equal(expectedProblem is null ? "InSync" : "Pending", detail.Status);
+    }
+
+    private async Task<List<WorkerRow>> QueryAppDetailAsync(string appKey, string hostKey)
+    {
+        await using var conn = new SqlConnection(_fixture.ConnectionString);
+        await conn.OpenAsync();
+        await using var cmd = new SqlCommand(ReadAppSql(hostKey), conn);
+        await using var rdr = await cmd.ExecuteReaderAsync();
+
+        var rows = new List<WorkerRow>();
+        while (await rdr.ReadAsync())
+        {
+            if (!string.Equals(ReadText(rdr, "AppKey"), appKey, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            rows.Add(new WorkerRow(
+                ReadText(rdr, "HostKey"),
+                ReadText(rdr, "WorkerInstanceKey"),
+                ReadText(rdr, "DesiredVersion"),
+                ReadText(rdr, "RuntimeVersion"),
+                ReadText(rdr, "Status"),
+                ReadText(rdr, "LastError")));
+        }
+
+        return rows;
     }
 
     private Task<List<WorkerRow>> QueryDriftAsync(string appKey, string? hostKey = null)
@@ -255,6 +329,22 @@ public sealed class DeploymentDiagnosticsWorkerQueryTests : IClassFixture<Deploy
     {
         var ordinal = rdr.GetOrdinal(columnName);
         return rdr.IsDBNull(ordinal) ? null : rdr.GetString(ordinal);
+    }
+
+    /// <summary>
+    /// Expands the app-detail here-string with the current schema's optional columns.
+    /// </summary>
+    private static string ReadAppSql(string hostKey)
+    {
+        var script = OmpRepositoryFiles.ReadRepositoryTextFile("scripts", "diagnostics", DetailScript);
+        var sql = MatchScript(script, "\\$sql = @\"\\r?\\n(.*?)\\r?\\n\"@")
+            .Replace("$hostFilter", $"AND h.HostKey = N'{hostKey}'", StringComparison.Ordinal)
+            .Replace("$lastWarningColumn", "state.LastWarning", StringComparison.Ordinal)
+            .Replace("$identityWarning", "1 = 0", StringComparison.Ordinal)
+            .Replace("$MaxStateAgeSeconds", "300", StringComparison.Ordinal);
+
+        Assert.DoesNotContain("$", sql, StringComparison.Ordinal);
+        return sql;
     }
 
     /// <summary>
