@@ -13,10 +13,11 @@ namespace OpenModulePlatform.Auth.Services;
 public sealed class LoginThrottleService
 {
     private const int MaxFailures = 10;
-    // Per-source failures across ALL usernames: bounds password spraying (one
-    // password tried against many accounts), which the per-username counter never
-    // limited because each account accrues only one failure (R4-F3). Higher than
-    // the per-username cap so ordinary shared-NAT traffic is not locked out.
+    // Per-source credential failures and rejected domains across ALL usernames:
+    // bounds password spraying (one password tried against many accounts), which
+    // the per-username counter never limited because each account accrues only
+    // one failure (R4-F3). Higher than the per-username cap so ordinary shared-NAT
+    // traffic is not locked out.
     private const int MaxClientFailures = 50;
     private static readonly TimeSpan FailureWindow = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan Lockout = TimeSpan.FromMinutes(15);
@@ -104,11 +105,11 @@ public sealed class LoginThrottleService
 
     /// <summary>
     /// The single place every sign-in path records a failed attempt (R7-F16).
-    /// An infrastructure fault or a domain rejected before password validation
-    /// must not consume the account lockout budget; otherwise one outage could
-    /// lock every user out. Both still consume the client budget so anonymous
-    /// callers cannot generate unlimited directory work. Callers pass the
-    /// outcome flags instead of re-deciding the rule per path.
+    /// An infrastructure fault must consume neither the account nor the client
+    /// lockout budget; otherwise one outage could lock every user out. A domain
+    /// rejected before password validation consumes only the client budget so
+    /// anonymous callers cannot generate unlimited trust discovery work. Callers
+    /// pass the outcome flags instead of re-deciding the rule per path.
     /// </summary>
     public void RecordFailedAttempt(
         string key,
@@ -116,7 +117,12 @@ public sealed class LoginThrottleService
         bool isInfrastructureError,
         bool isDomainNotAllowed = false)
     {
-        if (!isInfrastructureError && !isDomainNotAllowed)
+        if (isInfrastructureError)
+        {
+            return;
+        }
+
+        if (!isDomainNotAllowed)
         {
             RecordFailure(key);
         }

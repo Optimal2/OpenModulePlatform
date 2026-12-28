@@ -278,8 +278,8 @@ public sealed class LoginModel : PageModel
 
         if (!result.Succeeded || result.Principal is null)
         {
-            // Rejected domains and directory faults consume only the client
-            // budget; actual credential failures consume both budgets.
+            // Rejected domains consume only the client budget; directory faults
+            // consume neither budget; actual credential failures consume both.
             _loginThrottle.RecordFailedAttempt(throttleKey, clientAddress, result.IsInfrastructureError, result.IsDomainNotAllowed);
 
             ErrorMessage = T(result.IsDomainNotAllowed
