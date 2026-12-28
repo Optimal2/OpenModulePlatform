@@ -19,6 +19,16 @@ internal static class WindowsDomainTrustReader
     private const uint DsReturnDnsName = 0x40000000;
 
     internal static IReadOnlyCollection<string> ReadTrustedDomainNames()
+        => ReadTrustedDomainNames(ReadDomainTrustSnapshot);
+
+    internal static IReadOnlyCollection<string> ReadTrustedDomainNames(
+        Func<WindowsDomainTrustSnapshot> readSnapshot)
+    {
+        var snapshot = readSnapshot();
+        return MergeDomainNames(snapshot.DirectDomainNames, snapshot.ForestDomainNames);
+    }
+
+    private static WindowsDomainTrustSnapshot ReadDomainTrustSnapshot()
     {
         var localTrusts = ReadDomainTrusts(
             null,
@@ -67,8 +77,14 @@ internal static class WindowsDomainTrustReader
             }
         }
 
-        return MergeDomainNames(directNames, forestNames);
+        return new WindowsDomainTrustSnapshot(
+            MergeDomainNames(directNames),
+            MergeDomainNames(forestNames));
     }
+
+    internal sealed record WindowsDomainTrustSnapshot(
+        IReadOnlyCollection<string> DirectDomainNames,
+        IReadOnlyCollection<string> ForestDomainNames);
 
     internal static IReadOnlyCollection<string> MergeDomainNames(
         params IEnumerable<string>[] nameSets)

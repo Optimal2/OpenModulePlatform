@@ -64,7 +64,10 @@ public sealed class WindowsPasswordAuthenticatorTests
 
         string? contactedDomain = null;
         var authenticator = CreateAuthenticator(
-            () => ["ROOT", "root.example", "CHILD", "child.trusted.example"],
+            () => WindowsDomainTrustReader.ReadTrustedDomainNames(
+                () => new WindowsDomainTrustReader.WindowsDomainTrustSnapshot(
+                    ["ROOT", "root.example"],
+                    ["CHILD", "child.trusted.example"])),
             validateCredentials: (directoryName, _, _, _, _) =>
             {
                 contactedDomain = directoryName;
@@ -102,15 +105,15 @@ public sealed class WindowsPasswordAuthenticatorTests
     }
 
     [Fact]
-    public void MergeDomainNames_CombinesDirectAndForestRoutingNamesWithoutDuplicates()
+    public void ReadTrustedDomainNames_CombinesDirectAndForestRoutingNamesWithoutDuplicates()
     {
-        var names = WindowsDomainTrustReader.MergeDomainNames(
-            ["ROOT", "root.example"],
-            ["root.example", "trusted.example", "CHILD", "child.trusted.example"],
-            ["child.trusted.example"]);
+        var names = WindowsDomainTrustReader.ReadTrustedDomainNames(
+            () => new WindowsDomainTrustReader.WindowsDomainTrustSnapshot(
+                ["ROOT", "root.example", "child.trusted.example"],
+                ["root.example", "trusted.example", "CHILD", "child.trusted.example"]));
 
         Assert.Equal(
-            ["ROOT", "root.example", "trusted.example", "CHILD", "child.trusted.example"],
+            ["ROOT", "root.example", "child.trusted.example", "trusted.example", "CHILD"],
             names);
     }
 
