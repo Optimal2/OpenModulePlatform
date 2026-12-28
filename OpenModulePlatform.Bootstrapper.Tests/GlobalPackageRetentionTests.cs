@@ -301,6 +301,75 @@ public sealed class GlobalPackageRetentionTests : IDisposable
         Assert.True(File.Exists(ListPath("20261201-0100")));
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void RefusedPackageDoesNotDisplaceStagedPackages(int keepCount)
+    {
+        var importRoot = Path.Join(_testRoot, "import");
+        string[] stagedTimestamps = ["20261201-0100", "20261201-0200"];
+        for (var index = 0; index < keepCount; index++)
+        {
+            WritePackage(stagedTimestamps[index], 10);
+            Assert.NotNull(Program.StageGlobalPackage(
+                PackagePath(stagedTimestamps[index]),
+                importRoot,
+                0,
+                _ => { }));
+        }
+
+        WritePackage("20261201-0300", 30);
+        var refusedTarget = Path.Join(importRoot, Path.GetFileName(PackagePath("20261201-0300")));
+        File.WriteAllText(refusedTarget, "existing");
+        Assert.Null(Program.StageGlobalPackage(PackagePath("20261201-0300"), importRoot, keepCount, _ => { }));
+
+        var result = GlobalPackageRetention.Execute(_testRoot, keepCount, _ => { });
+
+        Assert.Equal(0, result.RemovedPackageCount);
+        for (var index = 0; index < keepCount; index++)
+        {
+            Assert.True(File.Exists(PackagePath(stagedTimestamps[index])));
+        }
+
+        Assert.True(File.Exists(PackagePath("20261201-0300")));
+    }
+
+    [Fact]
+    public void InFlightPackageFromAnotherBuildIsNotDeleted()
+    {
+        WritePackage("20261201-0200", 20, 2);
+        var inFlightMarker = PackagePath("20261201-0200") + ".inflight";
+        File.WriteAllBytes(inFlightMarker, []);
+        WritePackage("20261201-0300", 30);
+
+        var staged = Program.StageGlobalPackage(
+            PackagePath("20261201-0300"),
+            Path.Join(_testRoot, "import"),
+            1,
+            _ => { });
+
+        Assert.NotNull(staged);
+        Assert.True(File.Exists(PackagePath("20261201-0200")));
+        Assert.True(File.Exists(ListPath("20261201-0200")));
+        Assert.True(File.Exists(inFlightMarker));
+        Assert.True(File.Exists(PackagePath("20261201-0300")));
+    }
+
+    [Fact]
+    public void PackagesWithoutInFlightMarkersKeepLegacyPruningBehavior()
+    {
+        WritePackage("20261201-0100", 10, 2);
+        WritePackage("20261201-0200", 20, 2);
+
+        var result = GlobalPackageRetention.Execute(_testRoot, 1, _ => { });
+
+        Assert.Equal(1, result.RemovedPackageCount);
+        Assert.False(File.Exists(PackagePath("20261201-0100")));
+        Assert.False(File.Exists(ListPath("20261201-0100")));
+        Assert.True(File.Exists(PackagePath("20261201-0200")));
+        Assert.True(File.Exists(ListPath("20261201-0200")));
+    }
+
     [Fact]
     public void ThrowingRetentionLoggerPreservesSuccessfulStage()
     {

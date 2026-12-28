@@ -15,11 +15,12 @@ internal static class GlobalPackageRetention
     internal const int DefaultKeepCount = 3;
 
     private const string TimestampFormat = "yyyyMMdd-HHmm";
+    private const string InFlightSuffix = ".inflight";
     private static readonly Regex AutomaticPackageName = new(
         @"\Aomp-universal__global__(?<timestamp>[0-9]{8}-[0-9]{4})(?<extension>\.zip|\.innehall\.txt)\z",
         RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture);
 
-    internal sealed record FileEntry(string FileName, long Length);
+    internal sealed record FileEntry(string FileName, long Length, bool IsInFlight = false);
 
     internal sealed record PackageRemoval(FileEntry Package, FileEntry? ContentList);
 
@@ -34,6 +35,43 @@ internal static class GlobalPackageRetention
         long FreedBytes);
 
     private sealed record ParsedEntry(FileEntry File, DateTime Timestamp, bool IsContentList);
+
+    /// <summary>
+    /// Marks a package before it is written. The marker is deliberately removed only
+    /// after staging succeeds; a failed or interrupted build therefore stays outside
+    /// retention. Marker failures are best-effort and never fail the build or stage.
+    /// </summary>
+    internal static void MarkPackageInFlight(string outputPath, Action<string> log)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+        ArgumentNullException.ThrowIfNull(log);
+        try
+        {
+            using var marker = new FileStream(
+                InFlightMarkerPath(outputPath),
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.Read);
+        }
+        catch (Exception ex) when (IsFileSystemFailure(ex))
+        {
+            ReportMarkerWarning(log, outputPath, ex);
+        }
+    }
+
+    internal static void MarkPackageStaged(string outputPath, Action<string> log)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+        ArgumentNullException.ThrowIfNull(log);
+        try
+        {
+            File.Delete(InFlightMarkerPath(outputPath));
+        }
+        catch (Exception ex) when (IsFileSystemFailure(ex))
+        {
+            ReportMarkerWarning(log, outputPath, ex);
+        }
+    }
 
     /// <summary>
     /// Reads the top-level host-profile value. BootstrapConfig deliberately preserves
@@ -83,9 +121,12 @@ internal static class GlobalPackageRetention
             .Where(static entry => entry is not null)
             .Select(static entry => entry!)
             .ToArray();
-        var packages = parsed
+        var allPackages = parsed
             .Where(static entry => !entry.IsContentList)
             .OrderByDescending(static entry => entry.Timestamp)
+            .ToArray();
+        var packages = allPackages
+            .Where(static entry => !entry.File.IsInFlight)
             .ToArray();
         if (keepCount == 0 || packages.Length == 0)
         {
@@ -109,10 +150,15 @@ internal static class GlobalPackageRetention
             .Where(static removal => removal.ContentList is not null)
             .Select(static removal => removal.ContentList!.FileName)
             .ToHashSet(StringComparer.Ordinal);
+        var inFlightTimestamps = allPackages
+            .Where(static entry => entry.File.IsInFlight)
+            .Select(static entry => entry.Timestamp)
+            .ToHashSet();
         var orphanLists = parsed
             .Where(entry => entry.IsContentList
                 && entry.Timestamp < oldestKept
-                && !pairedListNames.Contains(entry.File.FileName))
+                && !pairedListNames.Contains(entry.File.FileName)
+                && !inFlightTimestamps.Contains(entry.Timestamp))
             .OrderBy(static entry => entry.Timestamp)
             .Select(static entry => entry.File)
             .ToArray();
@@ -165,7 +211,9 @@ internal static class GlobalPackageRetention
                     continue;
                 }
 
-                files.Add(new FileEntry(name, new FileInfo(path).Length));
+                var isInFlight = name.EndsWith(".zip", StringComparison.Ordinal)
+                    && File.Exists(InFlightMarkerPath(path));
+                files.Add(new FileEntry(name, new FileInfo(path).Length, isInFlight));
             }
         }
         catch (Exception ex) when (IsFileSystemFailure(ex))
@@ -180,7 +228,7 @@ internal static class GlobalPackageRetention
         long freedBytes = 0;
         foreach (var removal in plan.PackagesToRemove)
         {
-            if (!TryDelete(exportsRoot, removal.Package, log, out var packageBytes))
+            if (!TryDelete(exportsRoot, removal.Package, log, out var packageBytes, guardInFlight: true))
             {
                 // Keep the list with a package that could not actually be removed.
                 continue;
@@ -211,12 +259,23 @@ internal static class GlobalPackageRetention
         return new RetentionResult(removedPackages, removedLists, freedBytes);
     }
 
-    private static bool TryDelete(string exportsRoot, FileEntry file, Action<string> log, out long freedBytes)
+    private static bool TryDelete(
+        string exportsRoot,
+        FileEntry file,
+        Action<string> log,
+        out long freedBytes,
+        bool guardInFlight = false)
     {
         freedBytes = 0;
         var path = Path.Join(exportsRoot, file.FileName);
         try
         {
+            if (guardInFlight && File.Exists(InFlightMarkerPath(path)))
+            {
+                log($"Global package retention: kept in-flight package {file.FileName}.");
+                return false;
+            }
+
             // Recheck immediately before deletion so a replacement with a reparse point
             // after enumeration is not followed or removed.
             if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
@@ -260,6 +319,20 @@ internal static class GlobalPackageRetention
     {
         var match = AutomaticPackageName.Match(fileName);
         return match.Success ? match : null;
+    }
+
+    private static string InFlightMarkerPath(string outputPath) => outputPath + InFlightSuffix;
+
+    private static void ReportMarkerWarning(Action<string> log, string outputPath, Exception error)
+    {
+        try
+        {
+            log($"WARN: Global package retention could not update the in-flight marker for {outputPath}: {error.Message}");
+        }
+        catch (Exception logError)
+        {
+            System.Diagnostics.Debug.WriteLine(logError);
+        }
     }
 
     private static bool IsFileSystemFailure(Exception ex)

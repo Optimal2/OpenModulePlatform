@@ -1831,6 +1831,7 @@ internal static partial class Program
                 Report($"> Refusing to build: {outputPath} already exists and would be overwritten.");
                 return new RefreshAndStagePackageResult(1, null, 0, null, false, false);
             }
+            GlobalPackageRetention.MarkPackageInFlight(outputPath, message => Report("> " + message));
             var request = new UniversalPackageBuildRequest(
                 "omp-universal",
                 version,
@@ -7186,6 +7187,7 @@ ORDER BY ar.ArtifactId DESC;
         int keepGlobalPackages,
         Action<string> report)
     {
+        GlobalPackageRetention.MarkPackageInFlight(outputPath, ReportSafely);
         Directory.CreateDirectory(importRoot);
         var importTarget = Path.Join(importRoot, Path.GetFileName(outputPath));
         try
@@ -7229,6 +7231,7 @@ ORDER BY ar.ArtifactId DESC;
             }
         }
 
+        GlobalPackageRetention.MarkPackageStaged(outputPath, ReportSafely);
         ReportSafely($"Step 3/3 stage: staged package in HostAgent import folder: {importTarget}");
 
         // Only prune after the no-overwrite copy succeeds, before the optional import watch.
