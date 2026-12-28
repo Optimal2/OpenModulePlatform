@@ -911,7 +911,31 @@ public sealed class WebAppDeploymentService
             canSeeDatabasePrincipals ? !reader.IsDBNull(3) : null,
             reader.GetInt32(4) == 1,
             reader.GetInt32(5) == 1,
-            canSeeDatabasePrincipals && !reader.IsDBNull(3) ? reader.GetString(3) : null);
+            canSeeDatabasePrincipals && !reader.IsDBNull(3) ? reader.GetString(3) : null,
+            SidResolves: canSeeServerPrincipals ? reader.GetInt32(7) == 1 : null,
+            SqlServerIsLocal: ResolveSqlServerLocality(reader));
+    }
+
+    /// <summary>
+    /// Whether the probed SQL Server runs on this machine, by comparing the
+    /// server-reported machine name with the local one. Null when the server
+    /// does not report a name (older or hosted engines): unknown locality
+    /// keeps the legacy checkable treatment of the account.
+    /// </summary>
+    private static bool? ResolveSqlServerLocality(SqlDataReader reader)
+    {
+        if (reader.IsDBNull(8))
+        {
+            return null;
+        }
+
+        var serverMachine = reader.GetString(8);
+        if (string.IsNullOrWhiteSpace(serverMachine))
+        {
+            return null;
+        }
+
+        return string.Equals(serverMachine.Trim(), Environment.MachineName, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>

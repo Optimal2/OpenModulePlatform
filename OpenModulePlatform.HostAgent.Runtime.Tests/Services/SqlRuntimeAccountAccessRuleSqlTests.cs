@@ -64,7 +64,9 @@ public sealed class SqlRuntimeAccountAccessRuleSqlTests
         var server = row.GetInt32(0) == 1;
         var database = row.GetInt32(2) == 1;
         var finding = WebAppSqlAccessCheck.Classify(new(account, server, server ? !row.IsDBNull(1) : null,
-            database, database ? !row.IsDBNull(3) : null, row.GetInt32(4) == 1, row.GetInt32(5) == 1));
+            database, database ? !row.IsDBNull(3) : null, row.GetInt32(4) == 1, row.GetInt32(5) == 1,
+            SidResolves: server ? row.GetInt32(7) == 1 : null,
+            SqlServerIsLocal: row.IsDBNull(8) ? null : string.Equals(row.GetString(8), Environment.MachineName, StringComparison.OrdinalIgnoreCase)));
         Assert.Equal(expected, finding.State);
         Assert.Equal(user, row.IsDBNull(6) ? null : row.GetString(6));
     }

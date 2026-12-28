@@ -191,6 +191,29 @@ public sealed class WebAppSqlAccessWarningTests : IDisposable
     }
 
     [Fact]
+    public async Task DeployDesiredWebAppsAsync_WhenVirtualAccountOnRemoteSql_StoresUnmeasuredWarning()
+    {
+        var (service, repository, _) = CreateServiceWithProbe((account, _) =>
+            Task.FromResult(new WebAppSqlAccessObservation(
+                account,
+                CanSeeServerPrincipals: true, LoginExists: false,
+                CanSeeDatabasePrincipals: true, UserExists: null,
+                IsReader: false, IsWriter: false,
+                SidResolves: false, SqlServerIsLocal: false)));
+        var descriptor = CreateWebAppDeploymentDescriptor();
+        repository.DesiredWebAppDeployments.Add(descriptor);
+
+        await service.DeployDesiredWebAppsAsync(descriptor.HostKey, CancellationToken.None);
+
+        var result = repository.PublishedWebAppResults.Last().Result;
+        Assert.Equal(HostDeploymentStatuses.Succeeded, result.State);
+        Assert.Contains(@"""code"":""SqlAccess.Unmeasured""", result.DiagnosticWarningMessage, StringComparison.Ordinal);
+        Assert.DoesNotContain("CREATE LOGIN", result.DiagnosticWarningMessage, StringComparison.Ordinal);
+        using var stored = System.Text.Json.JsonDocument.Parse(result.DiagnosticWarningMessage!);
+        Assert.Equal("IdentityNotResolved", stored.RootElement.GetProperty("params")[1].GetString());
+    }
+
+    [Fact]
     public async Task DeployDesiredWebAppsAsync_WhenSpecificUserConfigured_ChecksThatAccount()
     {
         string? probedAccount = null;

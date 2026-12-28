@@ -26,6 +26,12 @@ public enum WebAppSqlAccessState
 /// existence flag means "not readable", which is different from missing:
 /// Login and SID lookups return NULL both for a missing
 /// principal and for a principal the caller cannot see.
+/// <see cref="SidResolves"/> tells whether SUSER_SID resolved the Windows
+/// name at all: a resolved SID without an individual login means access may
+/// still arrive through a Windows group login. <see cref="SqlServerIsLocal"/>
+/// tells whether the probed SQL Server runs on this machine, which decides
+/// whether a virtual IIS application-pool account can have a login there.
+/// Null means the probe did not report the value (legacy callers).
 /// </summary>
 public sealed record WebAppSqlAccessObservation(
     string AccountName,
@@ -35,7 +41,9 @@ public sealed record WebAppSqlAccessObservation(
     bool? UserExists,
     bool IsReader,
     bool IsWriter,
-    string? DatabaseUser = null);
+    string? DatabaseUser = null,
+    bool? SidResolves = null,
+    bool? SqlServerIsLocal = null);
 
 /// <summary>Classified outcome for one runtime account, for the deployment warning.</summary>
 public sealed record WebAppSqlAccessFinding(
@@ -122,6 +130,36 @@ public static class WebAppSqlAccessCheck
 
         if (state == WebAppSqlAccessState.LoginMissing)
         {
+            // A virtual pool account only exists on the web host. Against a
+            // remote SQL Server the app authenticates as the machine account,
+            // so the virtual name can never have a login there and LoginMissing
+            // with CREATE LOGIN advice would be a permanent false positive.
+            if (IsVirtualPoolAccount(observation.AccountName) && observation.SqlServerIsLocal == false)
+            {
+                return new WebAppSqlAccessFinding(
+                    observation.AccountName,
+                    WebAppSqlAccessState.NotReadable,
+                    $"Database access for '{observation.AccountName}' could not be verified: virtual IIS "
+                        + "application-pool accounts exist only on the web host, and the SQL Server runs on "
+                        + "another machine, so the app authenticates with the machine account instead of this "
+                        + "name. Treated as unmeasured, not as ok.",
+                    WebAppSqlAccessCause.IdentityNotResolved);
+            }
+
+            // The Windows principal resolves but has no individual login, so
+            // its database access may arrive through a Windows group login,
+            // which this read-only check cannot see for another principal.
+            if (observation.SidResolves == true)
+            {
+                return new WebAppSqlAccessFinding(
+                    observation.AccountName,
+                    WebAppSqlAccessState.NotReadable,
+                    $"Database access for '{observation.AccountName}' could not be verified: no individual SQL "
+                        + "Server login exists, but the Windows account resolves, so access may arrive through "
+                        + "a Windows group login this read-only check cannot see. Treated as unmeasured, not as ok.",
+                    WebAppSqlAccessCause.IdentityNotResolved);
+            }
+
             return new WebAppSqlAccessFinding(
                 observation.AccountName,
                 WebAppSqlAccessState.LoginMissing,
@@ -259,6 +297,9 @@ public static class WebAppSqlAccessCheck
             _ => null,
         };
     }
+
+    internal static bool IsVirtualPoolAccount(string accountName)
+        => accountName.StartsWith(@"IIS AppPool\", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsBuiltInServiceIdentity(string accountName)
     {

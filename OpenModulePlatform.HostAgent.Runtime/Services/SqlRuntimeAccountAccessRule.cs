@@ -24,7 +24,10 @@ public static class SqlRuntimeAccountAccessRule
         """;
 
     // A sysadmin has an implicit dbo mapping even without a row.
-    // The last column preserves the actual mapping for diagnostics.
+    // The last columns preserve the actual mapping for diagnostics, whether
+    // the Windows name resolved to a SID at all, and which machine hosts the
+    // SQL Server (to decide if a virtual pool account can have a login).
+    // Callers read columns 0-6 by index; the appended columns keep those stable.
     public const string ProbeSql = ResolveSql + """
 
         SELECT @ServerVisible, @LoginId,
@@ -35,7 +38,9 @@ public static class SqlRuntimeAccountAccessRule
             CASE WHEN @Admin = 1 THEN N'dbo' ELSE @UserName END,
             CASE WHEN @FullAccess = 1 OR @Reader = 1 THEN 1 ELSE 0 END,
             CASE WHEN @FullAccess = 1 OR @Writer = 1 THEN 1 ELSE 0 END,
-            @UserName;
+            @UserName,
+            CASE WHEN @Sid IS NOT NULL THEN 1 ELSE 0 END,
+            CAST(SERVERPROPERTY('MachineName') AS nvarchar(128));
         """;
 
     /// <summary>Display only. Never submit these lines to a SQL connection.</summary>

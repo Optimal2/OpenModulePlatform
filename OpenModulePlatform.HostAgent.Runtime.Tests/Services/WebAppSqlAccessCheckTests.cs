@@ -177,6 +177,79 @@ public sealed class WebAppSqlAccessCheckTests
     }
 
     [Fact]
+    public void Classify_VirtualPoolAccountAgainstRemoteSql_ReturnsUnmeasured()
+    {
+        // A virtual pool account only exists on the web host. Against a remote
+        // SQL Server the app authenticates as the machine account, so the
+        // virtual name can never have a login there: reporting LoginMissing
+        // with CREATE LOGIN advice would be a permanent false positive.
+        var observation = new WebAppSqlAccessObservation(
+            Account, CanSeeServerPrincipals: true, LoginExists: false,
+            CanSeeDatabasePrincipals: true, UserExists: null,
+            IsReader: false, IsWriter: false,
+            SidResolves: false, SqlServerIsLocal: false);
+
+        var finding = WebAppSqlAccessCheck.Classify(observation);
+
+        Assert.Equal(WebAppSqlAccessState.NotReadable, finding.State);
+        Assert.Equal(WebAppSqlAccessCause.IdentityNotResolved, finding.Cause);
+        var warning = WebAppSqlAccessCheck.ToWarning(finding);
+        Assert.NotNull(warning);
+        Assert.Equal(WebAppSqlAccessWarning.UnmeasuredCode, warning.Code);
+        Assert.Equal([Account, "IdentityNotResolved"], warning.Parameters);
+        Assert.Equal(string.Empty, WebAppSqlAccessCheck.BuildRemediationSql(Account, finding.State));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(null)]
+    public void Classify_VirtualPoolAccountAgainstLocalOrUnknownSql_KeepsLoginMissing(bool? sqlServerIsLocal)
+    {
+        var observation = new WebAppSqlAccessObservation(
+            Account, true, false, true, null, false, false,
+            SidResolves: false, SqlServerIsLocal: sqlServerIsLocal);
+
+        var finding = WebAppSqlAccessCheck.Classify(observation);
+
+        Assert.Equal(WebAppSqlAccessState.LoginMissing, finding.State);
+        Assert.Contains("CREATE LOGIN", WebAppSqlAccessCheck.BuildRemediationSql(Account, finding.State), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Classify_WindowsAccountWithResolvedSidButNoLogin_ReturnsUnmeasured()
+    {
+        // The Windows principal resolves but has no individual login, so its
+        // database access may arrive through a Windows group login this
+        // read-only check cannot see for another principal.
+        const string account = @"CONTOSO\svc-webapp";
+        var observation = new WebAppSqlAccessObservation(
+            account, true, false, true, null, false, false,
+            SidResolves: true);
+
+        var finding = WebAppSqlAccessCheck.Classify(observation);
+
+        Assert.Equal(WebAppSqlAccessState.NotReadable, finding.State);
+        Assert.Equal(WebAppSqlAccessCause.IdentityNotResolved, finding.Cause);
+        var warning = WebAppSqlAccessCheck.ToWarning(finding);
+        Assert.NotNull(warning);
+        Assert.Equal(WebAppSqlAccessWarning.UnmeasuredCode, warning.Code);
+        Assert.Equal([account, "IdentityNotResolved"], warning.Parameters);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(null)]
+    public void Classify_AccountWithoutResolvedSid_KeepsLoginMissing(bool? sidResolves)
+    {
+        const string account = @"CONTOSO\svc-webapp";
+        var observation = new WebAppSqlAccessObservation(
+            account, true, false, true, null, false, false,
+            SidResolves: sidResolves);
+
+        Assert.Equal(WebAppSqlAccessState.LoginMissing, WebAppSqlAccessCheck.Classify(observation).State);
+    }
+
+    [Fact]
     public void ProbeSql_IsReadOnly()
     {
         // The only SQL this check executes. CREATE/ALTER/GRANT must never
