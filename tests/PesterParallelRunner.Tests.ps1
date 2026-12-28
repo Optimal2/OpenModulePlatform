@@ -269,6 +269,81 @@ Describe 'run-script-tests parallel: red fixtures' {
     }
 }
 
+Describe 'run-script-tests parallel: shared machine state and early failures' {
+    BeforeAll {
+        $runnerPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\omp\run-script-tests.ps1'
+        $runnerAst = [System.Management.Automation.Language.Parser]::ParseFile($runnerPath, [ref]$null, [ref]$null)
+        foreach ($functionName in @('Initialize-PesterRegistryRoot', 'Write-PesterChildLogTail')) {
+            $definition = $runnerAst.Find({ param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $functionName
+            }, $true)
+            if ($null -eq $definition) {
+                throw "$functionName was not found in run-script-tests.ps1."
+            }
+            . ([scriptblock]::Create($definition.Extent.Text))
+        }
+        $parentFunction = $runnerAst.Find({ param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-PesterParallelParent'
+        }, $true)
+    }
+
+    It 'Creates a missing registry root and keeps the content of an existing one' {
+        if ([System.Environment]::OSVersion.Platform -ne [System.PlatformID]::Win32NT) {
+            Set-ItResult -Skipped -Because 'the registry exists on Windows only'
+            return
+        }
+        $subKey = 'Software\omp-pester-root-test-' + [Guid]::NewGuid().ToString('N')
+        $currentUser = [Microsoft.Win32.Registry]::CurrentUser
+        try {
+            Initialize-PesterRegistryRoot -SubKey $subKey
+            $key = $currentUser.OpenSubKey($subKey, $true)
+            $null -ne $key | Should -BeTrue
+            $key.SetValue('kept', 'yes')
+            $key.Dispose()
+
+            Initialize-PesterRegistryRoot -SubKey $subKey
+            $key = $currentUser.OpenSubKey($subKey)
+            $key.GetValue('kept') | Should -Be 'yes'
+            $key.Dispose()
+        }
+        finally {
+            $currentUser.DeleteSubKeyTree($subKey, $false)
+        }
+    }
+
+    It 'Creates the registry root before the first child process starts' {
+        $create = $parentFunction.Find({ param($node)
+            $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Initialize-PesterRegistryRoot'
+        }, $true)
+        $start = $parentFunction.Find({ param($node)
+            $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+                $node.Extent.Text -like '*Diagnostics.Process?::Start(*'
+        }, $true)
+        $null -ne $create | Should -BeTrue
+        $null -ne $start | Should -BeTrue
+        $create.Extent.StartOffset | Should -BeLessThan $start.Extent.StartOffset
+    }
+
+    It 'Prints an early failure that the log tail no longer reaches' {
+        $logFile = Join-Path $TestDrive 'child.log'
+        $escape = [string][char]27
+        $content = @(
+            'EARLY-GREEN-LINE'
+            ($escape + '[91m[-] D:\repo\tests\First.Tests.ps1 failed with:' + $escape + '[0m')
+            'EARLY-FAILURE-REASON'
+        ) + @(1..60 | ForEach-Object { "filler $_" }) + @('TAIL-LINE')
+        [System.IO.File]::WriteAllLines($logFile, [string[]]$content)
+
+        $output = (Write-PesterChildLogTail -ChildIndex 0 -LogFile $logFile -ErrFile (Join-Path $TestDrive 'none.log') `
+                -SuiteNames @('First.Tests.ps1') -Printed @{} -MaxLines 25 6>&1 | Out-String)
+
+        $output | Should -Match 'EARLY-FAILURE-REASON'
+        $output | Should -Match 'TAIL-LINE'
+        $output | Should -Not -Match 'EARLY-GREEN-LINE'
+        @([regex]::Matches($output, 'EARLY-FAILURE-REASON')).Count | Should -Be 1
+    }
+}
+
 Describe 'run-script-tests parallel: hanging child time limit' {
     BeforeAll {
         . (Join-Path $PSScriptRoot 'PesterBootstrap.TestHelpers.ps1')

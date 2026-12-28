@@ -599,6 +599,11 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Fixed
 
+- **Parallel script tests no longer race for the Pester registry root.** On a fresh
+  machine the parallel children created `HKCU\Software\Pester` at the same time, and
+  the loser failed its first suite. The parent now creates the key before it starts
+  them, and a failed child's log output includes failures that precede the log tail.
+
 - **Bootstrapper selective publish passes the canonical platform root.**
   The Bootstrapper's selective `dotnet publish` now passes
   `-p:OpenModulePlatformRoot=<canonical platform root>` for a component whose
