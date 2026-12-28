@@ -43,18 +43,20 @@ public sealed class RuntimeDatabaseAccessSqlTests : IAsyncLifetime
         Skip.If(!_created, "Local SQL Server unavailable.");
         await using var connection = new SqlConnection(ConnectionString(_databaseName));
         await connection.OpenAsync();
-        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
-        var query = expectedUser == "dbo" ? "SELECT SUSER_SNAME();" : """
-            SELECT TOP (1) p.name FROM sys.server_principals p
-            WHERE p.type IN ('S','U') AND p.name NOT LIKE '##%'
-              AND IS_SRVROLEMEMBER('sysadmin', p.name) = 0
-              AND NOT EXISTS (SELECT 1 FROM sys.database_principals d WHERE d.sid = p.sid)
-            ORDER BY p.type, p.principal_id;
-            """;
-        await using var candidate = new SqlCommand(query, connection, transaction);
-        var login = await candidate.ExecuteScalarAsync() as string;
-        Skip.If(login is null, "No existing unmapped non-sysadmin login.");
+        string? login;
+        if (expectedUser == "dbo")
+        {
+            await using var owner = new SqlCommand("SELECT SUSER_SNAME();", connection);
+            login = await owner.ExecuteScalarAsync() as string;
+        }
+        else
+        {
+            login = await OmpTestSqlLogins.FindUnmappedLoginAsync(connection, sysadmin: false);
+        }
+
+        Skip.If(login is null, "No usable unmapped non-sysadmin login.");
         _login = login!;
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         if (setup.Length > 0)
             await ScalarAsync(connection, transaction, setup.Replace("{login}", _login.Replace("]", "]]")));
 

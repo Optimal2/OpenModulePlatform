@@ -1,5 +1,6 @@
 using Microsoft.Data.SqlClient;
 using OpenModulePlatform.HostAgent.Runtime.Services;
+using OpenModulePlatform.TestSupport;
 
 namespace OpenModulePlatform.HostAgent.Runtime.Tests.Services;
 
@@ -44,15 +45,9 @@ public sealed class SqlRuntimeAccountAccessRuleSqlTests
 
     internal static async Task<string> FindLoginAsync(SqlConnection connection, int admin)
     {
-        var login = await ScalarAsync(connection, $"""
-            SELECT TOP (1) p.name FROM sys.server_principals p
-            WHERE p.type IN ('S','U') AND p.name NOT LIKE '##%'
-              AND IS_SRVROLEMEMBER('sysadmin', p.name) = {admin}
-              AND NOT EXISTS (SELECT 1 FROM sys.database_principals d WHERE d.sid = p.sid)
-            ORDER BY p.type, p.principal_id;
-            """);
-        Skip.If(login is null, $"No existing unmapped login with sysadmin membership = {admin}.");
-        return (string)login!;
+        var login = await OmpTestSqlLogins.FindUnmappedLoginAsync(connection, admin == 1);
+        Skip.If(login is null, $"No usable unmapped login with sysadmin membership = {admin}.");
+        return login!;
     }
 
     private static async Task ProbeAsync(SqlConnection connection, string account, string? user, WebAppSqlAccessState expected)

@@ -32,6 +32,7 @@
          applied to one of them would have left the other six. -->
     <Compile Include="..\tests\shared\OmpTestDatabaseProvisioner.cs" Link="TestSupport\OmpTestDatabaseProvisioner.cs" />
     <Compile Include="..\tests\shared\OmpTestDatabaseNames.cs" Link="TestSupport\OmpTestDatabaseNames.cs" />
+    <Compile Include="..\tests\shared\OmpTestSqlLogins.cs" Link="TestSupport\OmpTestSqlLogins.cs" />
     <Compile Include="..\tests\shared\OmpTestCleanupLog.cs" Link="TestSupport\OmpTestCleanupLog.cs" />
     <Compile Include="..\tests\shared\OmpRepositoryFiles.cs" Link="TestSupport\OmpRepositoryFiles.cs" />
     <Compile Include="..\tests\shared\WindowsFactAttribute.cs" Link="TestSupport\WindowsFactAttribute.cs" />

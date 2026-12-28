@@ -606,6 +606,11 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   On Unix a leading slash is now accepted as fully qualified, while drive-letter
   and backslash-rooted paths are rejected there. Windows behaviour is unchanged.
 
+- **SQL access tests pass over logins that SQL Server cannot look up.** The HostAgent
+  and installer tests took the first unmapped login. `IS_ROLEMEMBER` fails with error
+  15404 for some of them, such as a removed app pool or the server's own service
+  account. The tests now try the next login.
+
 - **No empty universal packages.** `export-universal-package.ps1` stops when the
   selection produces no objects, instead of writing a package without items and
   reporting success.

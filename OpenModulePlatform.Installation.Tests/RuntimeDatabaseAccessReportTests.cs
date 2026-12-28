@@ -1,5 +1,6 @@
 using Microsoft.Data.SqlClient;
 using OpenModulePlatform.Installation;
+using OpenModulePlatform.TestSupport;
 
 namespace OpenModulePlatform.Installation.Tests;
 
@@ -326,18 +327,12 @@ public sealed class RuntimeDatabaseAccessReportTests
         {
             connection.ChangeDatabase(database);
             await AssertAccess((string)(await Scalar("SELECT SUSER_SNAME();"))!, RuntimeDatabaseAccessState.Ok);
-            const string candidates = """
-                SELECT TOP (1) p.name FROM sys.server_principals p
-                WHERE p.type IN ('S','U') AND p.name NOT LIKE '##%'
-                  AND NOT EXISTS (SELECT 1 FROM sys.database_principals d WHERE d.sid = p.sid)
-                  AND IS_SRVROLEMEMBER('sysadmin', p.name) =
-                """;
-            if (await Scalar(candidates + " 1 ORDER BY p.type, p.principal_id;") is string admin)
+            if (await OmpTestSqlLogins.FindUnmappedLoginAsync(connection, sysadmin: true) is { } admin)
                 await AssertAccess(admin, RuntimeDatabaseAccessState.Ok);
 
-            var account = await Scalar(candidates + " 0 ORDER BY p.type, p.principal_id;");
-            Skip.If(account is null, "No existing unmapped non-sysadmin login.");
-            var login = (string)account!;
+            var account = await OmpTestSqlLogins.FindUnmappedLoginAsync(connection, sysadmin: false);
+            Skip.If(account is null, "No usable unmapped non-sysadmin login.");
+            var login = account!;
             await AssertAccess(login, RuntimeDatabaseAccessState.UserMissing);
             await Scalar($"CREATE USER [MappedUser] FOR LOGIN [{login.Replace("]", "]]", StringComparison.Ordinal)}];");
             await Scalar("ALTER ROLE db_owner ADD MEMBER [MappedUser];");
