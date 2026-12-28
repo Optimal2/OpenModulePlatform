@@ -599,6 +599,13 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Fixed
 
+- **Shared scripts accept Unix absolute platform roots.** `Get-OmpPlatformFullPath`
+  in `scripts/omp/validate-component-versions.helpers.ps1` rejected every path
+  with a leading slash as Windows root-relative, so consumer builds on Linux
+  failed with an absolute platform root such as `/tmp/.../OpenModulePlatform`.
+  On Unix a leading slash is now accepted as fully qualified, while drive-letter
+  and backslash-rooted paths are rejected there. Windows behaviour is unchanged.
+
 - **Parallel script tests no longer race for the Pester registry root.** On a fresh
   machine the parallel children created `HKCU\Software\Pester` at the same time, and
   the loser failed its first suite. The parent now creates the key before it starts
