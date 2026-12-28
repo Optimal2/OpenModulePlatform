@@ -377,6 +377,23 @@ Neutral public package example:
 scripts\deployment\package-hostagent-first-public.cmd
 ```
 
+Package source selection is explicit. `RepositoryRoot` and `OpenDocViewerRoot`
+are included, along with every repository in the semicolon-separated
+`DeveloperSource.SourceRoot` configuration value and the
+`-AdditionalSourceRoots` command-line value. Relative configuration paths are
+resolved from the package configuration file. For example:
+
+```powershell
+DeveloperSource = @{
+    SourceRoot = '..\ExampleModule;..\ExampleService'
+}
+```
+
+The builder warns when a direct sibling of `RepositoryRoot` has an
+`omp-components.json` manifest but was not selected. The warning names the
+omitted checkout and the two selection settings; it never adds that checkout to
+the package automatically.
+
 This uses `scripts\deployment\hostagent-first.config.sample.psd1` and writes a
 non-customer-specific package to `artifacts\hostagent-first-public`. Protected
 customer packages should use `.local.psd1` files outside source control.
@@ -406,7 +423,13 @@ takeover mode, and the new service removes the previous Windows service after it
 has acquired the host lease.
 
 OpenDocViewer is also packaged as a manifest-based OMP artifact package. The
-deployable `dist` output is stored as the package payload. Site-specific
+deployable `dist` output is stored as the package payload. When
+`Package.OpenDocViewerPackageZip` supplies a prebuilt artifact package, its
+version must be available in `omp-artifact-package.json` or in the canonical
+`module__app__type__target__version.zip` file name. Packaging stops when an
+available package version differs from the resolved `opendocviewer-web`
+component version instead of relabelling the payload. An unversioned legacy
+`dist` zip can still be wrapped under the resolved version. Site-specific
 `odv.site.config.js` belongs in a host config overlay, not in the global
 artifact package. Put protected overlay packages below
 `hosts/<profile>/config-overlays` in a private installer repository or import

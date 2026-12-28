@@ -474,6 +474,34 @@ function Get-DeveloperSourceRoots {
         $selectedRoots.Add($root)
     }
 
+    # Do not silently include neighboring checkouts. Name the ones that were not
+    # selected so an older package configuration cannot omit them unnoticed.
+    $workspaceRoot = Split-Path -Parent $RepositoryRoot
+    $unselectedSiblings = [System.Collections.Generic.List[string]]::new()
+    if (-not [string]::IsNullOrWhiteSpace($workspaceRoot) -and (Test-Path -LiteralPath $workspaceRoot -PathType Container)) {
+        foreach ($candidate in Get-ChildItem -LiteralPath $workspaceRoot -Directory) {
+            if (-not (Test-Path -LiteralPath (Join-Path $candidate.FullName 'omp-components.json') -PathType Leaf)) {
+                continue
+            }
+
+            $candidatePath = [System.IO.Path]::GetFullPath($candidate.FullName).TrimEnd('\', '/')
+            $isSelected = $false
+            foreach ($selectedRoot in $selectedRoots) {
+                $selectedPath = [System.IO.Path]::GetFullPath($selectedRoot).TrimEnd('\', '/')
+                if ([string]::Equals($candidatePath, $selectedPath, [StringComparison]::OrdinalIgnoreCase)) {
+                    $isSelected = $true
+                    break
+                }
+            }
+            if (-not $isSelected) {
+                $unselectedSiblings.Add($candidate.FullName)
+            }
+        }
+    }
+    if ($unselectedSiblings.Count -gt 0) {
+        Write-Warning ("Sibling source repositories were not selected and were not packaged: {0}. Add intended repositories to DeveloperSource.SourceRoot or pass them with -AdditionalSourceRoots." -f ($unselectedSiblings -join '; '))
+    }
+
     return @($selectedRoots)
 }
 
@@ -806,6 +834,78 @@ function Test-ZipContainsEntry {
     }
     finally {
         $archive.Dispose()
+    }
+}
+
+function Assert-OpenDocViewerPackageVersion {
+    param(
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$ExpectedVersion
+    )
+
+    if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) {
+        throw "Prebuilt OpenDocViewer package was not found: $ZipPath"
+    }
+
+    $manifestFound = $false
+    $manifestVersion = ''
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        $manifestEntry = $archive.Entries | Where-Object {
+            [string]::Equals($_.FullName.Replace('\', '/'), 'omp-artifact-package.json', [StringComparison]::OrdinalIgnoreCase)
+        } | Select-Object -First 1
+        if ($null -ne $manifestEntry) {
+            $manifestFound = $true
+            $entryStream = $manifestEntry.Open()
+            try {
+                $reader = New-Object System.IO.StreamReader -ArgumentList $entryStream
+                try {
+                    $manifestText = $reader.ReadToEnd()
+                }
+                finally {
+                    $reader.Dispose()
+                }
+            }
+            finally {
+                $entryStream.Dispose()
+            }
+            $manifest = $manifestText | ConvertFrom-Json
+            $manifestVersion = (Get-ManifestPropertyValue -Object $manifest -Name 'version').Trim()
+        }
+    }
+    finally {
+        $archive.Dispose()
+    }
+
+    $fileNameVersion = ''
+    $fileName = [System.IO.Path]::GetFileNameWithoutExtension($ZipPath)
+    $parts = $fileName.Split([string[]]@('__'), [StringSplitOptions]::None)
+    if ($parts.Length -ge 5) {
+        $fileNameVersion = $parts[$parts.Length - 1].Trim()
+    }
+
+    $declaredVersions = @()
+    if (-not [string]::IsNullOrWhiteSpace($manifestVersion)) {
+        $declaredVersions += @{ Value = $manifestVersion; Source = 'omp-artifact-package.json' }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($fileNameVersion)) {
+        $declaredVersions += @{ Value = $fileNameVersion; Source = 'canonical file name' }
+    }
+
+    if ($declaredVersions.Count -eq 0) {
+        if ($manifestFound) {
+            throw "The version of prebuilt OpenDocViewer artifact package '$ZipPath' could not be determined. Add version to omp-artifact-package.json or use the canonical module__app__type__target__version.zip file name."
+        }
+
+        # A legacy dist payload has no package identity. It is wrapped under the
+        # resolved version later, so there is no pre-existing version to compare.
+        return
+    }
+
+    foreach ($declared in $declaredVersions) {
+        if (-not [string]::Equals([string]$declared.Value, $ExpectedVersion.Trim(), [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Prebuilt OpenDocViewer package version '$($declared.Value)' ($($declared.Source)) differs from the resolved version '$($ExpectedVersion.Trim())'. Use a package built for the resolved version."
+        }
     }
 }
 
@@ -1427,6 +1527,7 @@ if (-not (Test-Path -LiteralPath $OpenDocViewerRoot -PathType Container)) {
 Write-Host "OpenDocViewer version: $openDocViewerVersion"
 
 if (-not [string]::IsNullOrWhiteSpace($openDocViewerPackageZip)) {
+    Assert-OpenDocViewerPackageVersion -ZipPath $openDocViewerPackageZip -ExpectedVersion $openDocViewerVersion
     Invoke-OmpComponentSigning -ReleaseSigning:$ReleaseSigning -Mode VerifyArchive -Path $openDocViewerPackageZip -ExpectedSignerSubject $script:ReleaseExpectedSignerSubject
     if (Test-ZipContainsEntry -ZipPath $openDocViewerPackageZip -EntryName 'omp-artifact-package.json') {
         Copy-RequiredFile -Source $openDocViewerPackageZip -Destination $openDocViewerArtifactPackagePath

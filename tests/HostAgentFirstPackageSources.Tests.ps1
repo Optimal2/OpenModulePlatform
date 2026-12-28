@@ -81,6 +81,31 @@ Describe 'HostAgent-first package content' {
         ($roots | ForEach-Object { Split-Path -Leaf $_ }) -join ',' | Should -Be 'Platform,Viewer,Configured'
     }
 
+    It 'warns about unselected sibling repositories without packaging them' {
+        Add-SourceRepository -Path (Join-Path $workspace 'Extra') -RepositoryKey 'extra' -DefinitionName 'extra.json' -Sql 'SELECT 3;'
+
+        $result = @(Get-DeveloperSourceRoots -ConfiguredRootsText '' -ConfigDirectory $platformRoot -RepositoryRoot $platformRoot -OpenDocViewerRoot $viewerRoot 3>&1)
+        $roots = @($result | Where-Object { $_ -is [string] })
+        $warnings = @($result | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+
+        ($roots | ForEach-Object { Split-Path -Leaf $_ }) -join ',' | Should -Be 'Platform,Viewer'
+        @($warnings).Count | Should -Be 1
+        [string]$warnings[0] | Should -Match 'Extra'
+        [string]$warnings[0] | Should -Match 'DeveloperSource\.SourceRoot'
+        [string]$warnings[0] | Should -Match '-AdditionalSourceRoots'
+    }
+
+    It 'does not warn when every sibling repository is selected' {
+        Add-SourceRepository -Path (Join-Path $workspace 'Extra') -RepositoryKey 'extra' -DefinitionName 'extra.json' -Sql 'SELECT 3;'
+
+        $result = @(Get-DeveloperSourceRoots -ConfiguredRootsText '..\Extra' -ConfigDirectory $platformRoot -RepositoryRoot $platformRoot -OpenDocViewerRoot $viewerRoot 3>&1)
+        $roots = @($result | Where-Object { $_ -is [string] })
+        $warnings = @($result | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+
+        ($roots | ForEach-Object { Split-Path -Leaf $_ }) -join ',' | Should -Be 'Platform,Viewer,Extra'
+        @($warnings).Count | Should -Be 0
+    }
+
     It 'adds the repositories passed on the command line to the configured ones' {
         Add-SourceRepository -Path (Join-Path $workspace 'Configured') -RepositoryKey 'configured' -DefinitionName 'configured.json' -Sql 'SELECT 3;'
         Add-SourceRepository -Path (Join-Path $workspace 'Extra') -RepositoryKey 'extra' -DefinitionName 'extra.json' -Sql 'SELECT 4;'

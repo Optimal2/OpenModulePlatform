@@ -171,6 +171,15 @@
         }
     }
 
+    DeveloperSource = @{
+        # Semicolon-separated source repositories to include in addition to
+        # RepositoryRoot and OpenDocViewerRoot. Relative paths are resolved from
+        # this configuration file. The command-line -AdditionalSourceRoots list
+        # is appended to these entries. Neighboring checkouts are never included
+        # implicitly; the package builder warns when it finds unselected ones.
+        SourceRoot = ''
+    }
+
     HostAgentFirst = @{
         # Full uninstall removes the HostAgent service and any services found
         # below ServicesRoot automatically. Keep explicit names here for older
@@ -232,8 +241,11 @@
         SkipOpenDocViewerNpmInstall = $false
         # Optional path to a prebuilt OpenDocViewer zip. If it is a legacy dist
         # zip, the package script wraps it in the standard OMP artifact package
-        # envelope. Prefer config overlay packages for host-specific ODV site
-        # config instead of putting that file in the artifact package.
+        # envelope. A prebuilt artifact package must expose its version through
+        # omp-artifact-package.json or its canonical file name, and that version
+        # must match the resolved opendocviewer-web component version. Prefer
+        # config overlay packages for host-specific ODV site config instead of
+        # putting that file in the artifact package.
         OpenDocViewerPackageZip = ''
         # Set this to true only for protected/customer-specific packages where
         # the package should include the active install config next to the
