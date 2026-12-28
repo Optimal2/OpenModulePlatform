@@ -50,6 +50,37 @@ Describe 'set-hostagent-credential-store.ps1: store access' {
         $store.credentials.'hostagent:self-upgrade'.encryptedPassword | Should -Not -BeNullOrEmpty
     }
 
+    It 'keeps inherited access on an existing store parent directory' {
+        $storeDirectory = Split-Path -Parent $storePath
+        [void](New-Item -ItemType Directory -Path $storeDirectory -Force)
+        $before = Get-Acl -LiteralPath $storeDirectory
+        $before.AreAccessRulesProtected | Should -BeFalse
+        $inheritedBefore = @($before.GetAccessRules($false, $true, [Security.Principal.SecurityIdentifier]) |
+                ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+
+        & $scriptPath -HostAgentInstallPath $installPath -CredentialStorePath $storePath -UserName $currentName -Password $password 3>$null 6>$null
+
+        $result = Get-Acl -LiteralPath $storeDirectory
+        $result.AreAccessRulesProtected | Should -BeFalse
+        $inheritedAfter = @($result.GetAccessRules($false, $true, [Security.Principal.SecurityIdentifier]) |
+                ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+        $inheritedAfter -join ',' | Should -Be ($inheritedBefore -join ',')
+    }
+
+    It 'restricts a store parent directory created by the script' {
+        $storeDirectory = Split-Path -Parent $storePath
+        Test-Path -LiteralPath $storeDirectory | Should -BeFalse
+
+        & $scriptPath -HostAgentInstallPath $installPath -CredentialStorePath $storePath -UserName $currentName -Password $password 3>$null 6>$null
+
+        $result = Get-Acl -LiteralPath $storeDirectory
+        $result.AreAccessRulesProtected | Should -BeTrue
+        $granted = @($result.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
+                ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+        $expected = @(@('S-1-5-18', 'S-1-5-32-544', $currentSid) | Sort-Object -Unique)
+        $granted -join ',' | Should -Be ($expected -join ',')
+    }
+
     It 'writes nothing when the service account cannot be resolved' {
         $missingAccount = '.\omp-missing-' + [Guid]::NewGuid().ToString('N').Substring(0, 6)
 

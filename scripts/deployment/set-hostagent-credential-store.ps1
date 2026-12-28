@@ -291,11 +291,27 @@ try {
         $hostAgent.IisAppPoolPasswordCredentialKey = $CredentialKey
     }
 
+    [void]$hostAgent.SelfUpgrade.PSObject.Properties.Remove('ServiceAccountPassword')
+    $remainingPasswordSettings = @()
+    foreach ($passwordSetting in @(
+            @{ Name = 'ServiceAppPassword'; Migrated = $AlsoSetDefaultServiceAppCredential },
+            @{ Name = 'IisAppPoolPassword'; Migrated = $AlsoSetDefaultIisAppPoolCredential })) {
+        if ($passwordSetting.Migrated) {
+            [void]$hostAgent.PSObject.Properties.Remove($passwordSetting.Name)
+        }
+        elseif ($null -ne $hostAgent.PSObject.Properties[$passwordSetting.Name]) {
+            $remainingPasswordSettings += 'HostAgent:' + $passwordSetting.Name
+        }
+    }
+
     if ($PSCmdlet.ShouldProcess($storePath, "Write HostAgent credential '$CredentialKey'")) {
         $storeDirectory = Split-Path -Parent $storePath
         if (-not [string]::IsNullOrWhiteSpace($storeDirectory)) {
+            $storeDirectoryExists = Test-Path -LiteralPath $storeDirectory -PathType Container
             New-Item -ItemType Directory -Path $storeDirectory -Force | Out-Null
-            Set-RestrictedCredentialStoreAcl -Path $storeDirectory -ServiceAccountSid $serviceAccountSid
+            if (-not $storeDirectoryExists) {
+                Set-RestrictedCredentialStoreAcl -Path $storeDirectory -ServiceAccountSid $serviceAccountSid
+            }
         }
 
         # Any local account that can read a LocalMachine store can decrypt it, so
@@ -319,6 +335,10 @@ try {
 
     if ($PSCmdlet.ShouldProcess($settingsPath, 'Update HostAgent credential-store settings')) {
         $config | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $settingsPath -Encoding UTF8
+    }
+
+    foreach ($settingName in $remainingPasswordSettings) {
+        Write-Warning "Plaintext password setting '$settingName' remains in $settingsPath. Remove it when it is no longer required."
     }
 
     if ($WhatIfPreference) {
