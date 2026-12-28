@@ -205,9 +205,11 @@ public sealed class WebAppSqlAccessCheckTests
     [InlineData(null)]
     public void Classify_VirtualPoolAccountAgainstLocalOrUnknownSql_KeepsLoginMissing(bool? sqlServerIsLocal)
     {
+        // Existing virtual pool accounts have resolvable SIDs, but cannot use
+        // group logins. Unknown locality retains the legacy classification.
         var observation = new WebAppSqlAccessObservation(
             Account, true, false, true, null, false, false,
-            SidResolves: false, SqlServerIsLocal: sqlServerIsLocal);
+            SidResolves: true, SqlServerIsLocal: sqlServerIsLocal);
 
         var finding = WebAppSqlAccessCheck.Classify(observation);
 
