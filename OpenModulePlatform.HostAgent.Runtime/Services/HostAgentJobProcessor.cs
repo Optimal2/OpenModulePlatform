@@ -1870,14 +1870,21 @@ public sealed class HostAgentJobProcessor
         Func<IEnumerable<string?>> resolveRunningWorkerManagerExecutablePaths)
     {
         var hostAgentPrefixes = HostAgentServiceNames.GetKnownPrefixes(
-            ResolveServiceNamePrefixForMaintenance(settings, settings.ServiceName),
-            settings.LegacyHostAgentServiceNamePrefixes);
+            settings,
+            ResolveServiceNamePrefixForMaintenance(settings, settings.ServiceName));
+        var fullExecutablePath = TryNormalizeExecutablePath(executablePath);
         if (IsServiceNameWithKnownPrefix(serviceName, hostAgentPrefixes))
         {
-            return null;
+            if (fullExecutablePath is null)
+            {
+                return $"Refusing to delete Windows service '{serviceName}': its executable path could not be read.";
+            }
+
+            return HostAgentServiceNames.IsHostAgentWindowsServiceExecutable(fullExecutablePath)
+                ? null
+                : $"Refusing to delete Windows service '{serviceName}': its executable is not the HostAgent executable.";
         }
 
-        var fullExecutablePath = TryNormalizeExecutablePath(executablePath);
         if (fullExecutablePath is null)
         {
             return $"Refusing to delete Windows service '{serviceName}': its executable path could not be read.";
@@ -2729,7 +2736,7 @@ public sealed class HostAgentJobProcessor
         HostAgentSettings settings,
         string serviceNamePrefix)
     {
-        var prefixes = HostAgentServiceNames.GetKnownPrefixes(serviceNamePrefix, settings.LegacyHostAgentServiceNamePrefixes);
+        var prefixes = HostAgentServiceNames.GetKnownPrefixes(settings, serviceNamePrefix);
         return EnumerateWindowsServicesByPrefix(prefixes);
     }
 

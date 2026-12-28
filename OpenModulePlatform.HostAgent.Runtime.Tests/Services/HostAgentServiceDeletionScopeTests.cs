@@ -16,20 +16,23 @@ public sealed class HostAgentServiceDeletionScopeTests
     [Theory]
     [InlineData("OMP.HostAgent.0.3.1")]
     [InlineData("OpenModulePlatform.HostAgent.1.0.0")]
-    public void HostAgentName_IsAllowedWithoutExecutablePath(string serviceName)
+    public void HostAgentNameWithHostAgentExecutable_IsAllowed(string serviceName)
     {
-        Assert.Null(Evaluate(serviceName, executablePath: null));
+        var executable = Path.Join(TestRoot, "HostAgent", "OpenModulePlatform.HostAgent.WindowsService.exe");
+
+        Assert.Null(Evaluate(serviceName, executable));
     }
 
     [Theory]
     [InlineData("Legacy.HostAgent")]
     [InlineData("Legacy.HostAgent.0.9.0")]
-    public void ConfiguredLegacyHostAgentPrefix_IsAllowedWithoutExecutablePath(string serviceName)
+    public void ConfiguredLegacyHostAgentPrefixWithHostAgentExecutable_IsAllowed(string serviceName)
     {
         var settings = CreateSettings();
         settings.LegacyHostAgentServiceNamePrefixes = ["Legacy.HostAgent"];
+        var executable = Path.Join(TestRoot, "Legacy", "OpenModulePlatform.HostAgent.WindowsService.exe");
 
-        Assert.Null(Evaluate(serviceName, executablePath: null, settings: settings));
+        Assert.Null(Evaluate(serviceName, executable, settings: settings));
     }
 
     [Fact]
@@ -39,6 +42,40 @@ public sealed class HostAgentServiceDeletionScopeTests
 
         Assert.NotNull(reason);
         Assert.Contains("could not be read", reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void UnrelatedExecutableBelowLegacyHostAgentPrefix_IsRefused()
+    {
+        var settings = CreateSettings();
+        settings.LegacyHostAgentServiceNamePrefixes = ["Contoso.Finance"];
+
+        var reason = Evaluate("Contoso.Finance.Reports", OutsideExecutable, settings: settings);
+
+        Assert.NotNull(reason);
+        Assert.Contains("HostAgent executable", reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LegacyHostAgentWithUnreadableExecutable_IsRefused()
+    {
+        var settings = CreateSettings();
+        settings.LegacyHostAgentServiceNamePrefixes = ["Legacy.HostAgent"];
+
+        var reason = Evaluate("Legacy.HostAgent.0.9.0", executablePath: null, settings: settings);
+
+        Assert.NotNull(reason);
+        Assert.Contains("could not be read", reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LegacyHostAgentWithHostAgentExecutable_IsAllowed()
+    {
+        var settings = CreateSettings();
+        settings.LegacyHostAgentServiceNamePrefixes = ["Legacy.HostAgent"];
+        var executable = Path.Join(TestRoot, "Legacy", "OpenModulePlatform.HostAgent.WindowsService.exe");
+
+        Assert.Null(Evaluate("Legacy.HostAgent.0.9.0", executable, settings: settings));
     }
 
     [Fact]
@@ -58,8 +95,9 @@ public sealed class HostAgentServiceDeletionScopeTests
     {
         var settings = CreateSettings();
         settings.SelfUpgrade.ServiceNamePrefix = "Contoso.HostAgent";
+        var executable = Path.Join(TestRoot, "Custom", "OpenModulePlatform.HostAgent.WindowsService.exe");
 
-        Assert.Null(Evaluate("Contoso.HostAgent.1.2.3", OutsideExecutable, settings: settings));
+        Assert.Null(Evaluate("Contoso.HostAgent.1.2.3", executable, settings: settings));
     }
 
     [Fact]

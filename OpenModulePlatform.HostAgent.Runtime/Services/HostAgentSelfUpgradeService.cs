@@ -400,10 +400,7 @@ public sealed class HostAgentSelfUpgradeService
         CancellationToken cancellationToken)
     {
         var settings = _settings.CurrentValue;
-        HostAgentServiceNames.LogIgnoredLegacyPrefixes(
-            _logger,
-            settings.LegacyHostAgentServiceNamePrefixes,
-            nameof(HostAgentSettings.LegacyHostAgentServiceNamePrefixes));
+        HostAgentServiceNames.LogIgnoredLegacyHostAgentPrefixes(_logger, settings);
         if (!settings.SelfUpgrade.IsEnabled)
         {
             return;
@@ -948,7 +945,7 @@ public sealed class HostAgentSelfUpgradeService
     /// </remarks>
     private static string FindHostAgentExecutable(string root)
     {
-        var direct = Path.Join(root, "OpenModulePlatform.HostAgent.WindowsService.exe");
+        var direct = Path.Join(root, HostAgentServiceNames.HostAgentWindowsServiceExecutableName);
         if (File.Exists(direct) && !OmpReparsePointGuard.IsReparsePoint(direct))
         {
             return direct;
@@ -957,7 +954,7 @@ public sealed class HostAgentSelfUpgradeService
         var matches = Directory.Exists(root)
             ? Directory.EnumerateFiles(
                     root,
-                    "OpenModulePlatform.HostAgent.WindowsService.exe",
+                    HostAgentServiceNames.HostAgentWindowsServiceExecutableName,
                     OmpReparsePointGuard.RecursiveNoFollow)
                 .Where(path => !OmpReparsePointGuard.IsReparsePoint(path))
                 .Where(path => OmpPathContainment.IsSameOrChildPath(root, path))
@@ -1232,7 +1229,7 @@ public sealed class HostAgentSelfUpgradeService
         RunScChecked("delete", serviceName);
     }
 
-    private static IReadOnlyList<HostAgentServiceCandidate> EnumerateSupersededHostAgentServices(
+    private IReadOnlyList<HostAgentServiceCandidate> EnumerateSupersededHostAgentServices(
         HostAgentSettings settings,
         string serviceNamePrefix)
     {
@@ -1242,11 +1239,44 @@ public sealed class HostAgentSelfUpgradeService
             return [];
         }
 
-        var isHostAgentService = CreateHostAgentServiceFilter(settings, prefix);
         return EnumerateHostAgentServices(settings, prefix)
-            .Where(service => isHostAgentService(service.Name))
+            .Where(service =>
+            {
+                if (ShouldRemoveSupersededHostAgentService(service.Name, service.ExecutablePath, settings, prefix))
+                {
+                    return true;
+                }
+
+                if (string.IsNullOrWhiteSpace(service.ExecutablePath))
+                {
+                    _logger.LogWarning(
+                        "Leaving superseded service candidate alone because its executable path could not be read. Service={ServiceName}",
+                        service.Name);
+                }
+                else
+                {
+                    _logger.LogWarning(
+                        "Leaving superseded service candidate alone because its executable is not the HostAgent executable. Service={ServiceName}, ExecutablePath={ExecutablePath}",
+                        service.Name,
+                        service.ExecutablePath);
+                }
+
+                return false;
+            })
             .ToArray();
     }
+
+    /// <summary>
+    /// Whether both the service name and its executable identify a HostAgent that self-upgrade
+    /// may remove. An unreadable or unrelated executable is never sufficient for removal.
+    /// </summary>
+    internal static bool ShouldRemoveSupersededHostAgentService(
+        string serviceName,
+        string? executablePath,
+        HostAgentSettings settings,
+        string serviceNamePrefix)
+        => CreateHostAgentServiceFilter(settings, serviceNamePrefix)(serviceName)
+            && HostAgentServiceNames.IsHostAgentWindowsServiceExecutable(executablePath);
 
     /// <summary>
     /// The filter self-upgrade uses to recognise HostAgent services: the built-in
@@ -1257,7 +1287,7 @@ public sealed class HostAgentSelfUpgradeService
         HostAgentSettings settings,
         string serviceNamePrefix)
     {
-        var prefixes = HostAgentServiceNames.GetKnownPrefixes(serviceNamePrefix, settings.LegacyHostAgentServiceNamePrefixes);
+        var prefixes = HostAgentServiceNames.GetKnownPrefixes(settings, serviceNamePrefix);
         return serviceName => IsHostAgentServiceName(serviceName, prefixes);
     }
 

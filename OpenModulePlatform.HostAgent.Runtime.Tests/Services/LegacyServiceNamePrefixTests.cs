@@ -101,6 +101,39 @@ public sealed class LegacyServiceNamePrefixTests
     }
 
     [Theory]
+    [InlineData("OMP.WorkerManager", null)]
+    [InlineData("OMP.WorkerManager.Legacy", null)]
+    [InlineData("Legacy.WorkerManager", "Legacy.WorkerManager")]
+    [InlineData("Legacy.WorkerManager.HostAgent", "Legacy.WorkerManager")]
+    [InlineData("Legacy.WorkerManager", "Legacy.WorkerManager.HostAgent")]
+    public void LegacyHostAgentPrefixOverlappingWorkerManager_IsIgnored(
+        string hostAgentPrefix,
+        string? workerManagerPrefix)
+    {
+        var settings = new HostAgentSettings { LegacyHostAgentServiceNamePrefixes = [hostAgentPrefix] };
+        if (workerManagerPrefix is not null)
+        {
+            settings.LegacyWorkerManagerServiceNamePrefixes = [workerManagerPrefix];
+        }
+
+        var prefixes = HostAgentServiceNames.GetHostAgentPrefixes(settings);
+
+        Assert.DoesNotContain(hostAgentPrefix, prefixes, StringComparer.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void NonOverlappingLegacyHostAgentPrefix_IsRetained()
+    {
+        var settings = new HostAgentSettings
+        {
+            LegacyHostAgentServiceNamePrefixes = ["Contoso.Finance"],
+            LegacyWorkerManagerServiceNamePrefixes = ["Legacy.WorkerManager"]
+        };
+
+        Assert.Contains("Contoso.Finance", HostAgentServiceNames.GetHostAgentPrefixes(settings));
+    }
+
+    [Theory]
     [InlineData("Legacy.Finance")]
     [InlineData("Legacy.HostAgent.1.0")]
     public void SelfUpgradeFilter_IgnoresSingleSegmentLegacyPrefix(string serviceName)

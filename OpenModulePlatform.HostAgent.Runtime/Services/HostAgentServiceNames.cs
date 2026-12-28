@@ -16,6 +16,9 @@ namespace OpenModulePlatform.HostAgent.Runtime.Services;
 /// </remarks>
 public static class HostAgentServiceNames
 {
+    /// <summary>The executable file name used by the HostAgent Windows service.</summary>
+    public const string HostAgentWindowsServiceExecutableName = "OpenModulePlatform.HostAgent.WindowsService.exe";
+
     /// <summary>Built-in HostAgent service-name prefixes.</summary>
     public static IReadOnlyList<string> BuiltInHostAgentServiceNamePrefixes { get; } =
     [
@@ -41,7 +44,7 @@ public static class HostAgentServiceNames
     /// <paramref name="settings"/>.
     /// </summary>
     public static IReadOnlySet<string> GetHostAgentPrefixes(HostAgentSettings settings)
-        => GetHostAgentPrefixes(settings.LegacyHostAgentServiceNamePrefixes);
+        => Combine(BuiltInHostAgentServiceNamePrefixes, GetUsableLegacyHostAgentPrefixes(settings));
 
     /// <summary>
     /// The built-in WorkerManager prefixes plus the configured legacy ones.
@@ -73,6 +76,34 @@ public static class HostAgentServiceNames
 
         return prefixes;
     }
+
+    /// <summary>
+    /// The known HostAgent prefixes for <paramref name="settings"/>, including the configured
+    /// service-name prefix but excluding legacy prefixes that overlap WorkerManager names.
+    /// </summary>
+    public static IReadOnlySet<string> GetKnownPrefixes(
+        HostAgentSettings settings,
+        string serviceNamePrefix)
+    {
+        var prefixes = new HashSet<string>(GetHostAgentPrefixes(settings), StringComparer.OrdinalIgnoreCase);
+        var prefix = NormalizePrefix(serviceNamePrefix);
+        if (prefix.Length > 0)
+        {
+            prefixes.Add(prefix);
+        }
+
+        return prefixes;
+    }
+
+    /// <summary>
+    /// Whether the executable path names the HostAgent Windows service executable.
+    /// </summary>
+    public static bool IsHostAgentWindowsServiceExecutable(string? executablePath)
+        => !string.IsNullOrWhiteSpace(executablePath)
+            && string.Equals(
+                Path.GetFileName(executablePath.Trim()),
+                HostAgentWindowsServiceExecutableName,
+                StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Strips a trailing dotted numeric version ("OMP.HostAgent.1.2.3" becomes
@@ -124,6 +155,19 @@ public static class HostAgentServiceNames
             .ToArray();
 
     /// <summary>
+    /// Configured legacy HostAgent prefixes that would also match WorkerManager service names.
+    /// </summary>
+    public static string[] GetOverlappingLegacyHostAgentPrefixes(HostAgentSettings settings)
+    {
+        var workerManagerPrefixes = GetWorkerManagerPrefixes(settings);
+        return NormalizePrefixes(settings.LegacyHostAgentServiceNamePrefixes)
+            .Where(hostAgentPrefix => workerManagerPrefixes.Any(workerManagerPrefix =>
+                IsSameOrDottedPrefix(hostAgentPrefix, workerManagerPrefix)
+                || IsSameOrDottedPrefix(workerManagerPrefix, hostAgentPrefix)))
+            .ToArray();
+    }
+
+    /// <summary>
     /// Warns once about the configured legacy prefixes that
     /// <see cref="NormalizePrefixes"/> ignores. No warning when every value is usable.
     /// </summary>
@@ -141,6 +185,40 @@ public static class HostAgentServiceNames
             settingName,
             string.Join(", ", ignored));
     }
+
+    /// <summary>
+    /// Logs every configured legacy HostAgent prefix that service matching ignores.
+    /// </summary>
+    public static void LogIgnoredLegacyHostAgentPrefixes(ILogger logger, HostAgentSettings settings)
+    {
+        LogIgnoredLegacyPrefixes(
+            logger,
+            settings.LegacyHostAgentServiceNamePrefixes,
+            nameof(HostAgentSettings.LegacyHostAgentServiceNamePrefixes));
+        var overlapping = GetOverlappingLegacyHostAgentPrefixes(settings);
+        if (overlapping.Length == 0)
+        {
+            return;
+        }
+
+        logger.LogWarning(
+            "Ignoring {Count} {SettingName} value(s) that overlap WorkerManager service-name prefixes: {Ignored}. Equal prefixes and dotted prefixes of one another are not allowed.",
+            overlapping.Length,
+            nameof(HostAgentSettings.LegacyHostAgentServiceNamePrefixes),
+            string.Join(", ", overlapping));
+    }
+
+    private static string[] GetUsableLegacyHostAgentPrefixes(HostAgentSettings settings)
+    {
+        var overlapping = new HashSet<string>(GetOverlappingLegacyHostAgentPrefixes(settings), StringComparer.OrdinalIgnoreCase);
+        return NormalizePrefixes(settings.LegacyHostAgentServiceNamePrefixes)
+            .Where(prefix => !overlapping.Contains(prefix))
+            .ToArray();
+    }
+
+    private static bool IsSameOrDottedPrefix(string prefix, string otherPrefix)
+        => string.Equals(prefix, otherPrefix, StringComparison.OrdinalIgnoreCase)
+            || prefix.StartsWith(otherPrefix + ".", StringComparison.OrdinalIgnoreCase);
 
     private static string NormalizePrefix(string? prefix)
         => (prefix ?? string.Empty).Trim().TrimEnd('.').Trim();
