@@ -30,7 +30,6 @@ public sealed class WindowsPasswordAuthenticatorTests
         // Contacting the named host would have ended as an infrastructure error.
         Assert.False(result.IsInfrastructureError);
         Assert.True(result.IsDomainNotAllowed);
-        Assert.False(result.CountsTowardThrottle);
     }
 
     [Fact]
@@ -48,8 +47,83 @@ public sealed class WindowsPasswordAuthenticatorTests
         Assert.False(result.Succeeded);
         Assert.False(result.IsInfrastructureError);
         Assert.True(result.IsDomainNotAllowed);
-        Assert.False(result.CountsTowardThrottle);
         Assert.Equal("The Windows account domain is not allowed on this server.", result.ErrorMessage);
+    }
+
+    [Fact]
+    public void Authenticate_WhenDomainIsRejectedRepeatedly_ReadsTrustedDomainsOnce()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var readCount = 0;
+        var authenticator = CreateAuthenticator(() =>
+        {
+            readCount++;
+            return ["EXAMPLE", "corp.example.test"];
+        });
+
+        var first = authenticator.Authenticate(@"UNTRUSTED\operator", "test-password");
+        var second = authenticator.Authenticate(@"OTHER\operator", "test-password");
+
+        Assert.True(first.IsDomainNotAllowed);
+        Assert.True(second.IsDomainNotAllowed);
+        Assert.Equal(1, readCount);
+    }
+
+    [Fact]
+    public void Authenticate_WhenTrustSnapshotExpires_ReadsTrustedDomainsAgain()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var timeProvider = new ManualTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var readCount = 0;
+        var authenticator = CreateAuthenticator(
+            () =>
+            {
+                readCount++;
+                return ["EXAMPLE"];
+            },
+            timeProvider: timeProvider);
+
+        _ = authenticator.Authenticate(@"UNTRUSTED\operator", "test-password");
+        timeProvider.Advance(WindowsPasswordAuthenticator.TrustSnapshotLifetime);
+        _ = authenticator.Authenticate(@"UNTRUSTED\operator", "test-password");
+
+        Assert.Equal(2, readCount);
+    }
+
+    [Fact]
+    public void Authenticate_WhenTrustSnapshotReadFails_RetriesOnTheNextAttempt()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var readCount = 0;
+        var authenticator = CreateAuthenticator(() =>
+        {
+            readCount++;
+            if (readCount == 1)
+            {
+                throw new Win32Exception(1355);
+            }
+
+            return ["EXAMPLE"];
+        });
+
+        var first = authenticator.Authenticate(@"UNTRUSTED\operator", "test-password");
+        var second = authenticator.Authenticate(@"UNTRUSTED\operator", "test-password");
+
+        Assert.True(first.IsInfrastructureError);
+        Assert.True(second.IsDomainNotAllowed);
+        Assert.Equal(2, readCount);
     }
 
     [Theory]
@@ -207,16 +281,27 @@ public sealed class WindowsPasswordAuthenticatorTests
     private static WindowsPasswordAuthenticator CreateAuthenticator(
         Func<IReadOnlyCollection<string>> readTrustedDomainNames,
         IEnumerable<string>? configuredAllowedDomains = null,
-        Func<string?, string, string, string?, string, WindowsPasswordAuthenticationResult>? validateCredentials = null)
+        Func<string?, string, string, string?, string, WindowsPasswordAuthenticationResult>? validateCredentials = null,
+        TimeProvider? timeProvider = null)
         => new(
             NullLogger<WindowsPasswordAuthenticator>.Instance,
             readTrustedDomainNames,
             configuredAllowedDomains,
-            validateCredentials);
+            validateCredentials,
+            timeProvider);
 
     private static WindowsPasswordAuthenticationResult SuccessfulResult()
         => WindowsPasswordAuthenticationResult.Success(
             new ClaimsPrincipal(new ClaimsIdentity(authenticationType: "test")));
+
+    private sealed class ManualTimeProvider(DateTimeOffset initial) : TimeProvider
+    {
+        private DateTimeOffset _now = initial;
+
+        public override DateTimeOffset GetUtcNow() => _now;
+
+        public void Advance(TimeSpan duration) => _now = _now.Add(duration);
+    }
 
     // The directory enumerator fails in Current and can still advance afterwards,
     // which an iterator method cannot reproduce.

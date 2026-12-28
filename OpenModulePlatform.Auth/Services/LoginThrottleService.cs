@@ -104,21 +104,23 @@ public sealed class LoginThrottleService
 
     /// <summary>
     /// The single place every sign-in path records a failed attempt (R7-F16).
-    /// An infrastructure fault -- the directory service unreachable, the local
-    /// password provider disabled or missing -- is not a bad-credential
-    /// attempt, so it must never consume the lockout budget (R5-F8);
-    /// otherwise one outage would lock every user out. Callers pass the
-    /// outcome flag from the authentication result instead of re-deciding the
-    /// rule per path.
+    /// An infrastructure fault or a domain rejected before password validation
+    /// must not consume the account lockout budget; otherwise one outage could
+    /// lock every user out. Both still consume the client budget so anonymous
+    /// callers cannot generate unlimited directory work. Callers pass the
+    /// outcome flags instead of re-deciding the rule per path.
     /// </summary>
-    public void RecordFailedAttempt(string key, string? clientAddress, bool isInfrastructureError)
+    public void RecordFailedAttempt(
+        string key,
+        string? clientAddress,
+        bool isInfrastructureError,
+        bool isDomainNotAllowed = false)
     {
-        if (isInfrastructureError)
+        if (!isInfrastructureError && !isDomainNotAllowed)
         {
-            return;
+            RecordFailure(key);
         }
 
-        RecordFailure(key);
         RecordClientFailure(clientAddress);
     }
 

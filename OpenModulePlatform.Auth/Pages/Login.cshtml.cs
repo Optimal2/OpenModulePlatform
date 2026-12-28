@@ -278,12 +278,9 @@ public sealed class LoginModel : PageModel
 
         if (!result.Succeeded || result.Principal is null)
         {
-            // Only an actual credential failure consumes the lockout budget.
-            // Directory faults and domains rejected before validation do not.
-            if (result.CountsTowardThrottle)
-            {
-                _loginThrottle.RecordFailedAttempt(throttleKey, clientAddress, result.IsInfrastructureError);
-            }
+            // Rejected domains and directory faults consume only the client
+            // budget; actual credential failures consume both budgets.
+            _loginThrottle.RecordFailedAttempt(throttleKey, clientAddress, result.IsInfrastructureError, result.IsDomainNotAllowed);
 
             ErrorMessage = T(result.IsDomainNotAllowed
                 ? "The Windows account domain is not allowed on this server."

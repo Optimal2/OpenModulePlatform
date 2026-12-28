@@ -12,11 +12,16 @@ namespace OpenModulePlatform.Auth.Services;
 public sealed class WindowsPasswordAuthenticator
 {
     private const string AuthenticationType = "WindowsPassword";
+    internal static readonly TimeSpan TrustSnapshotLifetime = TimeSpan.FromMinutes(2);
 
     private readonly ILogger<WindowsPasswordAuthenticator> _log;
     private readonly Func<IReadOnlyCollection<string>> _readTrustedDomainNames;
     private readonly IReadOnlyCollection<string> _configuredAllowedDomains;
     private readonly Func<string?, string, string, string?, string, WindowsPasswordAuthenticationResult>? _validateCredentials;
+    private readonly TimeProvider _timeProvider;
+    private readonly object _trustSnapshotLock = new();
+    private IReadOnlyCollection<string>? _trustedDomainNames;
+    private DateTimeOffset _trustedDomainNamesExpireUtc;
 
     public WindowsPasswordAuthenticator(
         ILogger<WindowsPasswordAuthenticator> log,
@@ -36,12 +41,14 @@ public sealed class WindowsPasswordAuthenticator
         ILogger<WindowsPasswordAuthenticator> log,
         Func<IReadOnlyCollection<string>> readTrustedDomainNames,
         IEnumerable<string>? configuredAllowedDomains,
-        Func<string?, string, string, string?, string, WindowsPasswordAuthenticationResult>? validateCredentials = null)
+        Func<string?, string, string, string?, string, WindowsPasswordAuthenticationResult>? validateCredentials = null,
+        TimeProvider? timeProvider = null)
     {
         _log = log;
         _readTrustedDomainNames = readTrustedDomainNames;
         _configuredAllowedDomains = configuredAllowedDomains?.ToArray() ?? [];
         _validateCredentials = validateCredentials;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public WindowsPasswordAuthenticationResult Authenticate(string accountName, string password)
@@ -79,7 +86,7 @@ public sealed class WindowsPasswordAuthenticator
             try
             {
                 var allowedDomains = WindowsDomainTrustReader.MergeDomainNames(
-                    _readTrustedDomainNames(),
+                    GetTrustedDomainNames(),
                     _configuredAllowedDomains);
                 directoryName = FindTrustedDomainName(domain, allowedDomains);
             }
@@ -101,6 +108,26 @@ public sealed class WindowsPasswordAuthenticator
         }
 
         return (_validateCredentials ?? ValidateCredentials)(directoryName, accountName, userName, domain, password);
+    }
+
+    private IReadOnlyCollection<string> GetTrustedDomainNames()
+    {
+        // Trust discovery can call several domain controllers. Cache only a
+        // successful snapshot, and serialize refreshes so concurrent rejected
+        // attempts cannot each start the same remote enumeration.
+        lock (_trustSnapshotLock)
+        {
+            var now = _timeProvider.GetUtcNow();
+            if (_trustedDomainNames is not null && now < _trustedDomainNamesExpireUtc)
+            {
+                return _trustedDomainNames;
+            }
+
+            var names = WindowsDomainTrustReader.MergeDomainNames(_readTrustedDomainNames());
+            _trustedDomainNames = names;
+            _trustedDomainNamesExpireUtc = now.Add(TrustSnapshotLifetime);
+            return names;
+        }
     }
 
     [SupportedOSPlatform("windows")]
@@ -144,7 +171,7 @@ public sealed class WindowsPasswordAuthenticator
         catch (PrincipalServerDownException ex)
         {
             // The domain controller is unreachable: this is an infrastructure fault,
-            // not a bad-credential attempt, so it must not count toward the login
+            // not a bad-credential attempt, so it must not count toward the account
             // lockout that is meant to bound password guessing (R5-F8).
             _log.LogWarning(ex, "Alternate Windows sign-in could not reach the account authority for '{AccountName}'.", accountName);
             return WindowsPasswordAuthenticationResult.InfrastructureError("Windows credentials could not be validated because the directory service is unavailable.");
@@ -392,8 +419,6 @@ public sealed record WindowsPasswordAuthenticationResult(
 {
     public bool Succeeded => Principal is not null;
 
-    public bool CountsTowardThrottle => !Succeeded && !IsInfrastructureError && !IsDomainNotAllowed;
-
     public static WindowsPasswordAuthenticationResult Success(ClaimsPrincipal principal)
         => new(principal, null);
 
@@ -404,7 +429,7 @@ public sealed record WindowsPasswordAuthenticationResult(
         => new(null, errorMessage, IsDomainNotAllowed: true);
 
     // A non-credential failure (e.g. the directory service is unreachable). The caller
-    // must not count this toward the login lockout (R5-F8).
+    // must not count this toward the account lockout (R5-F8).
     public static WindowsPasswordAuthenticationResult InfrastructureError(string errorMessage)
         => new(null, errorMessage, IsInfrastructureError: true);
 }
