@@ -31,12 +31,41 @@ public sealed class OmpOidcAccountKeyTests
     }
 
     [Fact]
-    public void Resolve_WhenSamAccountNameClaimIsPresent_KeepsItAsAccountKey()
+    public void Resolve_WhenSamAccountNameClaimIsPresent_BareShortNameIsNotAnAccountKey()
     {
         var resolved = Resolve(new Claim("sub", "subject-1"), new Claim("samaccountname", "jdoe"));
 
-        Assert.Contains("name:jdoe", resolved.ProviderUserKeyCandidates);
-        Assert.Contains("jdoe", resolved.ProviderUserKeyCandidates);
+        Assert.DoesNotContain("jdoe", resolved.ProviderUserKeyCandidates);
+        Assert.DoesNotContain("name:jdoe", resolved.ProviderUserKeyCandidates);
+        // The short name stays available for role matching, not for account selection.
+        Assert.Contains("jdoe", resolved.UserPrincipalCandidates);
+    }
+
+    [Fact]
+    public void Resolve_WhenSamAccountNameClaimIsPresent_KeepsDomainQualifiedFormAsAccountKey()
+    {
+        var resolved = Resolve(
+            new Claim("sub", "subject-1"),
+            new Claim("samaccountname", "jdoe"),
+            new Claim("domain", "CORP"));
+
+        Assert.Contains(@"CORP\jdoe", resolved.ProviderUserKeyCandidates);
+        Assert.Contains(@"name:CORP\jdoe", resolved.ProviderUserKeyCandidates);
+    }
+
+    [Fact]
+    public void Resolve_WhenTwoSubjectsShareSamAccountNameInDifferentDomains_SharesNoAccountKey()
+    {
+        var first = Resolve(
+            new Claim("sub", "subject-1"),
+            new Claim("samaccountname", "jdoe"),
+            new Claim("domain", "CORP"));
+        var second = Resolve(
+            new Claim("sub", "subject-2"),
+            new Claim("samaccountname", "jdoe"),
+            new Claim("domain", "PARTNER"));
+
+        AssertNoSharedKey(first, second);
     }
 
     private static void AssertNoSharedKey(OmpOidcResolvedClaims first, OmpOidcResolvedClaims second)

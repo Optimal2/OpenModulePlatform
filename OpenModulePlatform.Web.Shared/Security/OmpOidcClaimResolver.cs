@@ -151,7 +151,6 @@ public static class OmpOidcClaimResolver
             ProviderUserKeyCandidates = BuildProviderUserKeyCandidates(
                 providerUserKey,
                 subject,
-                samAccountName,
                 userPrincipalCandidates),
             UserName = userName.Trim(),
             UserNameIsDisplayName = string.Equals(userNameClaimType, "name", StringComparison.OrdinalIgnoreCase),
@@ -168,12 +167,15 @@ public static class OmpOidcClaimResolver
 
     /// <summary>
     /// Every key returned here selects the OMP account to sign in, and provisioning stores all
-    /// of them, so a display name that two people can share must never be included.
+    /// of them, so a display name that two people can share must never be included. The bare
+    /// sAMAccountName is unique only inside one domain, so it is not an account key either:
+    /// only the domain-qualified DOMAIN\sam form (which passes <see cref="IsAccountIdentifier"/>)
+    /// and SID/UPN values select an account. The short name stays in
+    /// <see cref="OmpOidcResolvedClaims.UserPrincipalCandidates"/> for role matching.
     /// </summary>
     private static IReadOnlyList<string> BuildProviderUserKeyCandidates(
         string providerUserKey,
         string subject,
-        string? samAccountName,
         IReadOnlyList<string> userPrincipalCandidates)
     {
         var keys = new List<string>
@@ -181,12 +183,6 @@ public static class OmpOidcClaimResolver
             providerUserKey,
             string.IsNullOrWhiteSpace(subject) ? "" : "sub:" + subject
         };
-
-        if (!string.IsNullOrWhiteSpace(samAccountName))
-        {
-            keys.Add("name:" + samAccountName.Trim());
-            keys.Add(samAccountName);
-        }
 
         foreach (var principal in userPrincipalCandidates.Where(IsAccountIdentifier))
         {
