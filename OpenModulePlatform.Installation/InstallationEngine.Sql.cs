@@ -97,30 +97,33 @@ public static partial class InstallationEngine
             return [];
         }
 
-        var accountNames = ResolveRuntimeAccountNames(config)
-            .SelectMany(ResolveWindowsAccountNameCandidates)
-            .Where(static accountName => !IsBuiltInServiceIdentity(accountName))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(static accountName => accountName, StringComparer.OrdinalIgnoreCase)
+        // One finding per configured account: each group holds the spellings to try
+        // for that account (machine/domain-qualified first), like the filesystem path.
+        var groups = GroupAccountNameSpellings(ResolveRuntimeAccountNames(config))
+            .OrderBy(static spellings => spellings[0], StringComparer.OrdinalIgnoreCase)
             .ToList();
 
-        if (accountNames.Count == 0)
+        if (groups.Count == 0)
         {
             return [];
         }
 
         InstallOutput.Info("> Runtime database access");
         var connectionString = BuildConnectionString(config.Sql, config.Sql.Database);
-        return await EnsureAccountsAsync(accountNames, async accountName =>
+        return await EnsureAccountsAsync(groups, async spellings =>
         {
             await using var connection = new SqlConnection(connectionString);
             await connection.OpenAsync();
-            return await EnsureOneRuntimeAccountAsync(connection, accountName, config.Sql.CommandTimeoutSeconds);
-        });
+            return await EnsureOneGroupedAccountAsync(connection, spellings, config.Sql.CommandTimeoutSeconds);
+        }, static spellings => spellings[0]);
     }
 
-    internal static async Task<IReadOnlyList<RuntimeDatabaseAccessFinding>> EnsureAccountsAsync(
+    internal static Task<IReadOnlyList<RuntimeDatabaseAccessFinding>> EnsureAccountsAsync(
         IEnumerable<string> accounts, Func<string, Task<RuntimeDatabaseAccessFinding>> ensure)
+        => EnsureAccountsAsync(accounts, ensure, static account => account);
+
+    internal static async Task<IReadOnlyList<RuntimeDatabaseAccessFinding>> EnsureAccountsAsync<T>(
+        IEnumerable<T> accounts, Func<T, Task<RuntimeDatabaseAccessFinding>> ensure, Func<T, string> name)
     {
         var findings = new List<RuntimeDatabaseAccessFinding>();
         foreach (var account in accounts)
@@ -132,7 +135,7 @@ public static partial class InstallationEngine
             catch (System.Data.Common.DbException error)
             {
                 var code = error is SqlException sql ? sql.Number : error.ErrorCode;
-                findings.Add(new(account, RuntimeDatabaseAccessState.NotReadable,
+                findings.Add(new(name(account), RuntimeDatabaseAccessState.NotReadable,
                     $"SQL error {code} while checking or ensuring database access. Access is unmeasured."));
             }
         }
@@ -168,6 +171,49 @@ public static partial class InstallationEngine
 
         InstallOutput.Info($"  {observation.AccountName}: database access ensured.");
         return RuntimeDatabaseAccessReport.Classify(observation with { UserExists = true, IsReader = true, IsWriter = true });
+    }
+
+    internal static Task<RuntimeDatabaseAccessFinding> EnsureOneGroupedAccountAsync(
+        SqlConnection connection,
+        IReadOnlyList<string> spellings,
+        int commandTimeoutSeconds) =>
+        EnsureOneGroupedAccountAsync(
+            spelling => ProbeRuntimeAccountAsync(connection, spelling, commandTimeoutSeconds, ProbeRuntimeAccountBatchSql),
+            spelling => EnsureDatabaseReaderWriterAsync(connection, spelling, commandTimeoutSeconds, EnsureReaderWriterBatchSql),
+            spellings);
+
+    /// <summary>
+    /// Probes the spellings of one configured account in order and emits one finding.
+    /// The first spelling whose login resolves wins; only when no spelling has a login
+    /// is LoginMissing reported. The finding names the qualified spelling so the
+    /// administrator guidance never addresses a form SQL Server rejects.
+    /// </summary>
+    internal static async Task<RuntimeDatabaseAccessFinding> EnsureOneGroupedAccountAsync(
+        Func<string, Task<RuntimeDatabaseAccessObservation>> probe,
+        Func<string, Task<bool>> ensureRoles,
+        IReadOnlyList<string> spellings)
+    {
+        RuntimeDatabaseAccessObservation? fallback = null;
+        foreach (var spelling in spellings)
+        {
+            var observation = await probe(spelling);
+            if (observation.LoginExists == true)
+            {
+                var canonical = observation with { AccountName = spellings[0] };
+                return await EnsureOneRuntimeAccountAsync(
+                    _ => Task.FromResult(canonical),
+                    _ => ensureRoles(spelling));
+            }
+
+            // Unmeasured outranks missing: never claim a login is missing when the
+            // check itself could not see it.
+            if (fallback is null || (fallback.LoginExists == false && observation.LoginExists is null))
+            {
+                fallback = observation;
+            }
+        }
+
+        return RuntimeDatabaseAccessReport.Classify(fallback! with { AccountName = spellings[0] });
     }
 
     internal static async Task<RuntimeDatabaseAccessObservation> ProbeRuntimeAccountAsync(

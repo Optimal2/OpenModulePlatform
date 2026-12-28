@@ -355,6 +355,92 @@ public sealed class RuntimeDatabaseAccessReportTests
         }
     }
 
+    [Fact]
+    public async Task Grouped_spellings_emit_one_ok_finding_and_stay_silent()
+    {
+        var qualified = Environment.MachineName + @"\ompsvc";
+        var groups = InstallationEngine.GroupAccountNameSpellings([@".\ompsvc"]);
+        Assert.Equal([qualified, @".\ompsvc"], Assert.Single(groups));
+
+        var probed = new List<string>();
+        var findings = await InstallationEngine.EnsureAccountsAsync(groups, group =>
+            InstallationEngine.EnsureOneGroupedAccountAsync(
+                spelling =>
+                {
+                    probed.Add(spelling);
+                    return Task.FromResult(spelling.Equals(qualified, StringComparison.OrdinalIgnoreCase)
+                        ? new RuntimeDatabaseAccessObservation(spelling, true, true, false, null, true, true)
+                        : new RuntimeDatabaseAccessObservation(spelling, false, null, false, null, false, false));
+                },
+                _ => throw new InvalidOperationException("Unexpected role batch."),
+                group),
+            static group => group[0]);
+
+        var finding = Assert.Single(findings);
+        Assert.Equal(RuntimeDatabaseAccessState.Ok, finding.State);
+        Assert.Equal(qualified, finding.AccountName);
+        Assert.Equal([qualified], probed);
+        Assert.Empty(RuntimeDatabaseAccessReport.BuildFinalSummaryLines(Database, findings, requiresExecute: false));
+    }
+
+    [Fact]
+    public async Task Grouped_spellings_fall_through_to_the_spelling_whose_login_resolves()
+    {
+        var ensured = new List<string>();
+        var finding = await InstallationEngine.EnsureOneGroupedAccountAsync(
+            spelling => Task.FromResult(spelling == @"CONTOSO\svc"
+                ? new RuntimeDatabaseAccessObservation(spelling, false, null, false, null, false, false)
+                : new RuntimeDatabaseAccessObservation(spelling, true, false, false, null, false, false)),
+            spelling =>
+            {
+                ensured.Add(spelling);
+                return Task.FromResult(true);
+            },
+            [@"CONTOSO\svc", "svc@contoso.example"]);
+
+        Assert.Equal(RuntimeDatabaseAccessState.Ok, finding.State);
+        Assert.Equal(@"CONTOSO\svc", finding.AccountName);
+        Assert.Equal(["svc@contoso.example"], ensured);
+    }
+
+    [Fact]
+    public async Task Grouped_spellings_report_one_qualified_login_missing()
+    {
+        var qualified = Environment.MachineName + @"\ompsvc";
+        var groups = InstallationEngine.GroupAccountNameSpellings([@".\ompsvc"]);
+
+        var findings = await InstallationEngine.EnsureAccountsAsync(groups, group =>
+            InstallationEngine.EnsureOneGroupedAccountAsync(
+                spelling => Task.FromResult(new RuntimeDatabaseAccessObservation(
+                    spelling, false, null, false, null, false, false)),
+                _ => throw new InvalidOperationException("Unexpected role batch."),
+                group),
+            static group => group[0]);
+
+        var finding = Assert.Single(findings);
+        Assert.Equal(RuntimeDatabaseAccessState.LoginMissing, finding.State);
+        Assert.Equal(qualified, finding.AccountName);
+        var text = string.Join(Environment.NewLine,
+            RuntimeDatabaseAccessReport.BuildFinalSummaryLines(Database, findings, requiresExecute: false));
+        Assert.Contains($"CREATE LOGIN [{qualified}]", text, StringComparison.Ordinal);
+        Assert.DoesNotContain(@".\ompsvc", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Grouped_spellings_prefer_unmeasured_over_missing()
+    {
+        var qualified = Environment.MachineName + @"\ompsvc";
+        var finding = await InstallationEngine.EnsureOneGroupedAccountAsync(
+            spelling => Task.FromResult(new RuntimeDatabaseAccessObservation(
+                spelling, spelling.Equals(qualified, StringComparison.OrdinalIgnoreCase) ? false : (bool?)null,
+                null, false, null, false, false)),
+            _ => throw new InvalidOperationException("Unexpected role batch."),
+            [qualified, @".\ompsvc"]);
+
+        Assert.Equal(RuntimeDatabaseAccessState.NotReadable, finding.State);
+        Assert.Equal(qualified, finding.AccountName);
+    }
+
     private sealed class TestDatabaseException : System.Data.Common.DbException;
 
     private sealed class CollectingProgress : IInstallProgress
