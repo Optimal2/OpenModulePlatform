@@ -15,7 +15,10 @@ Describe 'export-universal-package.ps1 gates' {
         . (Join-Path $PSScriptRoot 'Validate-ModuleDefinitions.TestHelpers.ps1')
 
         function New-ExportRepository {
-            param([string[]]$RequiredTables = @('First', 'Second'))
+            param(
+                [string[]]$RequiredTables = @('First', 'Second'),
+                [switch]$WithoutObjects
+            )
 
             $root = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N'))
             New-ModuleDefinitionFixture -RootPath $root -RequiredTables $RequiredTables
@@ -30,6 +33,10 @@ Describe 'export-universal-package.ps1 gates' {
   "components": []
 }
 '@)
+            if ($WithoutObjects) {
+                [System.IO.File]::WriteAllText((Join-Path $root 'omp-components.json'),
+                    '{ "manifestVersion": 1, "repositoryKey": "export-gates", "repositoryVersion": "1.0.0", "moduleDefinitions": [], "components": [] }')
+            }
 
             $scriptsRoot = Join-Path $root 'scripts\omp'
             $null = New-Item -ItemType Directory -Path $scriptsRoot -Force
@@ -105,6 +112,13 @@ Describe 'export-universal-package.ps1 gates' {
         $manifest = Read-UniversalManifest -PackagePath $result.PackagePath
         $manifest.targetHostProfile | Should -BeNullOrEmpty
         @($manifest.items | ForEach-Object { $_.path }) | Should -Be @('module-definitions/sample.module-definition.json')
+    }
+
+    It 'Refuses to write a package without any objects' {
+        $result = Invoke-RepositoryExport -Root (New-ExportRepository -WithoutObjects)
+
+        $result.Message | Should -Match 'No portable objects'
+        Test-Path -LiteralPath $result.PackagePath | Should -BeFalse
     }
 
     It 'Refuses a definition whose setup creates an undeclared table' {

@@ -606,6 +606,10 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   On Unix a leading slash is now accepted as fully qualified, while drive-letter
   and backslash-rooted paths are rejected there. Windows behaviour is unchanged.
 
+- **No empty universal packages.** `export-universal-package.ps1` stops when the
+  selection produces no objects, instead of writing a package without items and
+  reporting success.
+
 - **Parallel script tests no longer race for the Pester registry root.** On a fresh
   machine the parallel children created `HKCU\Software\Pester` at the same time, and
   the loser failed its first suite. The parent now creates the key before it starts

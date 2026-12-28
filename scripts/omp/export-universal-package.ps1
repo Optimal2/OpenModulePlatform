@@ -810,6 +810,9 @@ try {
     }
 
     $files = @(Get-UniversalPackageFiles -ObjectRoot $objectRoot -IncludeHostSpecificObjects:$includeHostSpecificObjects)
+    if ($files.Count -eq 0) {
+        throw 'No portable objects were produced, so no package was written.'
+    }
 
     # Fail-fast guard (same rule as the import-time validator): no assembled
     # artifact payload may contain runtime configuration files.
