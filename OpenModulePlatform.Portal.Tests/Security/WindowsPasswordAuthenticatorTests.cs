@@ -2,6 +2,7 @@ using System.Collections;
 using System.ComponentModel;
 using System.DirectoryServices.AccountManagement;
 using System.Runtime.Versioning;
+using System.Security.Claims;
 using Microsoft.Extensions.Logging.Abstractions;
 using OpenModulePlatform.Auth.Services;
 
@@ -28,6 +29,89 @@ public sealed class WindowsPasswordAuthenticatorTests
         Assert.False(result.Succeeded);
         // Contacting the named host would have ended as an infrastructure error.
         Assert.False(result.IsInfrastructureError);
+        Assert.True(result.IsDomainNotAllowed);
+        Assert.False(result.CountsTowardThrottle);
+    }
+
+    [Fact]
+    public void Authenticate_WhenDomainIsNotAllowed_ReturnsADistinctErrorBeforePasswordValidation()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var authenticator = CreateAuthenticator(() => ["EXAMPLE", "corp.example.test"]);
+
+        var result = authenticator.Authenticate(@"UNTRUSTED\operator", "test-password");
+
+        Assert.False(result.Succeeded);
+        Assert.False(result.IsInfrastructureError);
+        Assert.True(result.IsDomainNotAllowed);
+        Assert.False(result.CountsTowardThrottle);
+        Assert.Equal("The Windows account domain is not allowed on this server.", result.ErrorMessage);
+    }
+
+    [Theory]
+    [InlineData("CHILD")]
+    [InlineData("child.trusted.example")]
+    public void Authenticate_WhenForestRoutingContainsChildDomain_UsesTheDiscoveredSpelling(string accountDomain)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string? contactedDomain = null;
+        var authenticator = CreateAuthenticator(
+            () => ["ROOT", "root.example", "CHILD", "child.trusted.example"],
+            validateCredentials: (directoryName, _, _, _, _) =>
+            {
+                contactedDomain = directoryName;
+                return SuccessfulResult();
+            });
+
+        var result = authenticator.Authenticate($@"{accountDomain}\operator", "test-password");
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(accountDomain, contactedDomain);
+    }
+
+    [Fact]
+    public void Authenticate_WhenDomainIsExplicitlyAllowed_UsesTheConfiguredSpelling()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string? contactedDomain = null;
+        var authenticator = CreateAuthenticator(
+            () => ["ROOT", "root.example"],
+            configuredAllowedDomains: ["Child.Trusted.Example"],
+            validateCredentials: (directoryName, _, _, _, _) =>
+            {
+                contactedDomain = directoryName;
+                return SuccessfulResult();
+            });
+
+        var result = authenticator.Authenticate(@"CHILD.TRUSTED.EXAMPLE\operator", "test-password");
+
+        Assert.True(result.Succeeded);
+        Assert.Equal("Child.Trusted.Example", contactedDomain);
+    }
+
+    [Fact]
+    public void MergeDomainNames_CombinesDirectAndForestRoutingNamesWithoutDuplicates()
+    {
+        var names = WindowsDomainTrustReader.MergeDomainNames(
+            ["ROOT", "root.example"],
+            ["root.example", "trusted.example", "CHILD", "child.trusted.example"],
+            ["child.trusted.example"]);
+
+        Assert.Equal(
+            ["ROOT", "root.example", "trusted.example", "CHILD", "child.trusted.example"],
+            names);
     }
 
     [Fact]
@@ -118,8 +202,18 @@ public sealed class WindowsPasswordAuthenticatorTests
     }
 
     private static WindowsPasswordAuthenticator CreateAuthenticator(
-        Func<IReadOnlyCollection<string>> readTrustedDomainNames)
-        => new(NullLogger<WindowsPasswordAuthenticator>.Instance, readTrustedDomainNames);
+        Func<IReadOnlyCollection<string>> readTrustedDomainNames,
+        IEnumerable<string>? configuredAllowedDomains = null,
+        Func<string?, string, string, string?, string, WindowsPasswordAuthenticationResult>? validateCredentials = null)
+        => new(
+            NullLogger<WindowsPasswordAuthenticator>.Instance,
+            readTrustedDomainNames,
+            configuredAllowedDomains,
+            validateCredentials);
+
+    private static WindowsPasswordAuthenticationResult SuccessfulResult()
+        => WindowsPasswordAuthenticationResult.Success(
+            new ClaimsPrincipal(new ClaimsIdentity(authenticationType: "test")));
 
     // The directory enumerator fails in Current and can still advance afterwards,
     // which an iterator method cannot reproduce.

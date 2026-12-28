@@ -278,15 +278,18 @@ public sealed class LoginModel : PageModel
 
         if (!result.Succeeded || result.Principal is null)
         {
-            // A domain-controller-unreachable result is an infrastructure fault, not a
-            // bad-credential attempt, so it must not increment the lockout counter
-            // (R5-F8). The rule lives in the throttle itself (R7-F16), shared by
-            // every sign-in path.
-            _loginThrottle.RecordFailedAttempt(throttleKey, clientAddress, result.IsInfrastructureError);
+            // Only an actual credential failure consumes the lockout budget.
+            // Directory faults and domains rejected before validation do not.
+            if (result.CountsTowardThrottle)
+            {
+                _loginThrottle.RecordFailedAttempt(throttleKey, clientAddress, result.IsInfrastructureError);
+            }
 
-            ErrorMessage = T(result.IsInfrastructureError
-                ? "Windows credentials could not be validated because the directory service is unavailable. Please try again shortly."
-                : "Windows credentials could not be validated.");
+            ErrorMessage = T(result.IsDomainNotAllowed
+                ? "The Windows account domain is not allowed on this server."
+                : result.IsInfrastructureError
+                    ? "Windows credentials could not be validated because the directory service is unavailable. Please try again shortly."
+                    : "Windows credentials could not be validated.");
             await PreparePageAsync(ct);
             return Page();
         }

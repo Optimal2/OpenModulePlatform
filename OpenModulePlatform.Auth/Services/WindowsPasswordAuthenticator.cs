@@ -2,10 +2,10 @@
 using System.ComponentModel;
 using System.DirectoryServices.AccountManagement;
 using System.Runtime.ExceptionServices;
-using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Claims;
 using System.Security.Principal;
+using Microsoft.Extensions.Options;
 
 namespace OpenModulePlatform.Auth.Services;
 
@@ -15,18 +15,33 @@ public sealed class WindowsPasswordAuthenticator
 
     private readonly ILogger<WindowsPasswordAuthenticator> _log;
     private readonly Func<IReadOnlyCollection<string>> _readTrustedDomainNames;
+    private readonly IReadOnlyCollection<string> _configuredAllowedDomains;
+    private readonly Func<string?, string, string, string?, string, WindowsPasswordAuthenticationResult>? _validateCredentials;
 
-    public WindowsPasswordAuthenticator(ILogger<WindowsPasswordAuthenticator> log)
-        : this(log, ReadTrustedDomainNames)
+    public WindowsPasswordAuthenticator(
+        ILogger<WindowsPasswordAuthenticator> log,
+        IOptions<WindowsPasswordAuthenticationOptions> options)
+        : this(log, WindowsDomainTrustReader.ReadTrustedDomainNames, options.Value.AllowedDomains)
     {
     }
 
     internal WindowsPasswordAuthenticator(
         ILogger<WindowsPasswordAuthenticator> log,
         Func<IReadOnlyCollection<string>> readTrustedDomainNames)
+        : this(log, readTrustedDomainNames, [])
+    {
+    }
+
+    internal WindowsPasswordAuthenticator(
+        ILogger<WindowsPasswordAuthenticator> log,
+        Func<IReadOnlyCollection<string>> readTrustedDomainNames,
+        IEnumerable<string>? configuredAllowedDomains,
+        Func<string?, string, string, string?, string, WindowsPasswordAuthenticationResult>? validateCredentials = null)
     {
         _log = log;
         _readTrustedDomainNames = readTrustedDomainNames;
+        _configuredAllowedDomains = configuredAllowedDomains?.ToArray() ?? [];
+        _validateCredentials = validateCredentials;
     }
 
     public WindowsPasswordAuthenticationResult Authenticate(string accountName, string password)
@@ -63,7 +78,10 @@ public sealed class WindowsPasswordAuthenticator
         {
             try
             {
-                directoryName = FindTrustedDomainName(domain, _readTrustedDomainNames());
+                var allowedDomains = WindowsDomainTrustReader.MergeDomainNames(
+                    _readTrustedDomainNames(),
+                    _configuredAllowedDomains);
+                directoryName = FindTrustedDomainName(domain, allowedDomains);
             }
             catch (Win32Exception ex)
             {
@@ -77,10 +95,22 @@ public sealed class WindowsPasswordAuthenticator
                     "Alternate Windows sign-in was rejected for account '{AccountName}' because domain '{Domain}' is not trusted by this server.",
                     accountName,
                     domain);
-                return WindowsPasswordAuthenticationResult.Failed("The Windows account name or password is incorrect.");
+                return WindowsPasswordAuthenticationResult.DomainNotAllowed(
+                    "The Windows account domain is not allowed on this server.");
             }
         }
 
+        return (_validateCredentials ?? ValidateCredentials)(directoryName, accountName, userName, domain, password);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private WindowsPasswordAuthenticationResult ValidateCredentials(
+        string? directoryName,
+        string accountName,
+        string userName,
+        string? domain,
+        string password)
+    {
         try
         {
             using var context = CreatePrincipalContext(directoryName);
@@ -151,54 +181,6 @@ public sealed class WindowsPasswordAuthenticator
     internal static string? FindTrustedDomainName(string domain, IEnumerable<string> trustedDomainNames)
         => trustedDomainNames.FirstOrDefault(
             name => string.Equals(name, domain, StringComparison.OrdinalIgnoreCase));
-
-    /// <summary>
-    /// Reads the NetBIOS and DNS names of the server's own domain, the other domains
-    /// in its forest and the domains it trusts directly.
-    /// </summary>
-    private static IReadOnlyCollection<string> ReadTrustedDomainNames()
-    {
-        const uint domainInForest = 0x0001;
-        const uint domainDirectOutbound = 0x0002;
-        const uint domainPrimary = 0x0008;
-
-        var error = DsEnumerateDomainTrusts(
-            null,
-            domainInForest | domainDirectOutbound | domainPrimary,
-            out var domains,
-            out var domainCount);
-        if (error != 0)
-        {
-            throw new Win32Exception((int)error);
-        }
-
-        try
-        {
-            var names = new List<string>();
-            var size = Marshal.SizeOf<DomainTrust>();
-            for (var index = 0; index < (int)domainCount; index++)
-            {
-                var trust = Marshal.PtrToStructure<DomainTrust>(IntPtr.Add(domains, index * size));
-                foreach (var name in new[]
-                         {
-                             Marshal.PtrToStringUni(trust.NetbiosDomainName),
-                             Marshal.PtrToStringUni(trust.DnsDomainName)
-                         })
-                {
-                    if (!string.IsNullOrWhiteSpace(name))
-                    {
-                        names.Add(name);
-                    }
-                }
-            }
-
-            return names;
-        }
-        finally
-        {
-            _ = NetApiBufferFree(domains);
-        }
-    }
 
     [SupportedOSPlatform("windows")]
     private static UserPrincipal? FindUserPrincipal(PrincipalContext context, string userName)
@@ -400,46 +382,26 @@ public sealed class WindowsPasswordAuthenticator
             return null;
         }
     }
-
-    // Layout of DS_DOMAIN_TRUSTSW.
-    [StructLayout(LayoutKind.Sequential)]
-    private struct DomainTrust
-    {
-        public IntPtr NetbiosDomainName;
-        public IntPtr DnsDomainName;
-        public uint Flags;
-        public uint ParentIndex;
-        public uint TrustType;
-        public uint TrustAttributes;
-        public IntPtr DomainSid;
-        public Guid DomainGuid;
-    }
-
-    // CodeQL cs/unmanaged-code: kept - only this API returns both the NetBIOS and DNS names of the trusted domains.
-    [DllImport("netapi32.dll", EntryPoint = "DsEnumerateDomainTrustsW", ExactSpelling = true, CharSet = CharSet.Unicode)]
-    private static extern uint DsEnumerateDomainTrusts(
-        [MarshalAs(UnmanagedType.LPWStr)] string? serverName,
-        uint flags,
-        out IntPtr domains,
-        out uint domainCount);
-
-    // CodeQL cs/unmanaged-code: kept - the trust list must be released by its matching API.
-    [DllImport("netapi32.dll", EntryPoint = "NetApiBufferFree", ExactSpelling = true, CharSet = CharSet.None)]
-    private static extern uint NetApiBufferFree(IntPtr buffer);
 }
 
 public sealed record WindowsPasswordAuthenticationResult(
     ClaimsPrincipal? Principal,
     string? ErrorMessage,
-    bool IsInfrastructureError = false)
+    bool IsInfrastructureError = false,
+    bool IsDomainNotAllowed = false)
 {
     public bool Succeeded => Principal is not null;
+
+    public bool CountsTowardThrottle => !Succeeded && !IsInfrastructureError && !IsDomainNotAllowed;
 
     public static WindowsPasswordAuthenticationResult Success(ClaimsPrincipal principal)
         => new(principal, null);
 
     public static WindowsPasswordAuthenticationResult Failed(string errorMessage)
         => new(null, errorMessage);
+
+    public static WindowsPasswordAuthenticationResult DomainNotAllowed(string errorMessage)
+        => new(null, errorMessage, IsDomainNotAllowed: true);
 
     // A non-credential failure (e.g. the directory service is unreachable). The caller
     // must not count this toward the login lockout (R5-F8).

@@ -74,6 +74,8 @@ builder.Services.AddSingleton<LocalPasswordHasher>();
 builder.Services.AddSingleton<OpenModulePlatform.Auth.Services.IOmpLocalPasswordHasher>(sp =>
     new OpenModulePlatform.Auth.Services.OmpLocalPasswordHasher(sp.GetRequiredService<LocalPasswordHasher>()));
 builder.Services.AddSingleton<WindowsPrincipalReader>();
+builder.Services.Configure<WindowsPasswordAuthenticationOptions>(
+    builder.Configuration.GetSection("OmpAuth:AlternateWindows"));
 builder.Services.AddSingleton<WindowsPasswordAuthenticator>();
 builder.Services.AddScoped<OmpAuthRepository>();
 builder.Services.AddScoped<OmpAuthenticationPropertiesFactory>();
