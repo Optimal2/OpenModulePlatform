@@ -50,16 +50,30 @@ Describe 'Deployment drift local SQL Server' {
             $dbo.UserPresent | Should -Be $true
             $dbo.RemediationSql.Count | Should -Be 0
 
-            # Not the server's own service account: IS_ROLEMEMBER cannot resolve
-            # it through Windows and fails with error 15404.
-            $login = Invoke-SqlScalar $connection @'
-SELECT TOP (1) name FROM sys.server_principals p
+            # Pass over logins whose Windows account SQL Server cannot look up, such
+            # as a removed app pool or its own service account: IS_ROLEMEMBER fails
+            # for them with error 15404. Same rule as OmpTestSqlLogins.cs.
+            $login = $null
+            $candidates = Invoke-Query $connection @'
+SELECT name FROM sys.server_principals p
 WHERE type IN ('S','U') AND name NOT LIKE '##%' AND is_disabled = 0
-  AND name NOT LIKE 'NT SERVICE\MSSQL%'
   AND IS_SRVROLEMEMBER('sysadmin', name) = 0
   AND NOT EXISTS (SELECT 1 FROM sys.database_principals d WHERE d.sid = p.sid)
 ORDER BY type, principal_id
 '@
+            foreach ($candidate in $candidates.Rows) {
+                $quoted = Format-TSqlBracketName $candidate.name
+                $null = Invoke-SqlScalar $connection "CREATE USER [LoginCandidate] FOR LOGIN $quoted"
+                try {
+                    $null = Invoke-SqlScalar $connection "SELECT IS_ROLEMEMBER(N'db_owner', N'LoginCandidate')"
+                    $login = $candidate.name
+                }
+                catch {
+                    if ($_.Exception.GetBaseException().Number -ne 15404) { throw }
+                }
+                finally { $null = Invoke-SqlScalar $connection 'DROP USER [LoginCandidate]' }
+                if ($login) { break }
+            }
             if (-not $login) {
                 Set-ItResult -Skipped -Because 'No existing non-sysadmin login for the alias test'
                 return
@@ -184,11 +198,14 @@ Describe 'drift SQL access: runtime account resolution' {
 BeforeDiscovery {
     $legacy = '{"code":"SqlAccess.Unmeasured","params":["account"]}'
     $current = '{"code":"SqlAccess.Unmeasured","params":["account","cause"]}'
+    $missing = '{"code":"SqlAccess.LoginMissing","params":["account"]}'
     $cases = @(
         @{ Name = 'legacy'; Text = $legacy; Info = @($legacy); Warning = '' }
         @{ Name = 'current'; Text = $current; Info = @($current); Warning = '' }
         @{ Name = 'mixed'; Text = "$current`r`nproblem`n$legacy"; Info = @($current, $legacy); Warning = 'problem' }
         @{ Name = 'warning'; Text = 'problem'; Info = @(); Warning = 'problem' }
+        # Only SqlAccess.Unmeasured is information. A measured missing login is a warning.
+        @{ Name = 'measured finding'; Text = $missing; Info = @(); Warning = $missing }
     )
 }
 

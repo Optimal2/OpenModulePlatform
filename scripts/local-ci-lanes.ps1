@@ -73,6 +73,13 @@ function Receive-LocalCiLane {
     }
 }
 
+function Add-LocalCiLaneFailure {
+    # A failure outside the steps gets its own row, so that telemetry names the cause.
+    param([string]$Name)
+    $script:failures.Add($Name)
+    $script:localCiStepResults += [pscustomobject]@{ name = $Name; result = 'FAIL'; duration_ms = $null }
+}
+
 function Invoke-LocalCiLanes {
     $workers = @()
     $results = @{}
@@ -132,7 +139,7 @@ function Invoke-LocalCiLanes {
     }
     catch {
         Write-Host "Lane orchestration failed: $_"
-        $script:failures.Add('Lane orchestration')
+        Add-LocalCiLaneFailure 'Lane orchestration'
     }
     finally {
         foreach ($lane in $workers) { $lane.Job.Dispose() }
@@ -148,7 +155,7 @@ function Invoke-LocalCiLanes {
                     $name = $lane.Names[$lane.Rows.Count]
                     $results[$name] = [pscustomobject]@{ name = $name; result = 'FAIL'; duration_ms = $null }
                 }
-                else { $script:failures.Add("Lane $($lane.Id)") }
+                else { Add-LocalCiLaneFailure "Lane $($lane.Id)" }
             }
         }
     }

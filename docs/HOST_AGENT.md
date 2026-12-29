@@ -593,11 +593,10 @@ logged. Releases match the lease token, so an old host cannot release its
 successor's lease. Release expires the row and retains the final `Reason` for
 diagnosis. Removing a host also removes its deployment lease rows, preserving
 the existing host-removal workflow. A crashed host blocks others for at most the remaining lease time.
-Leases are not renewed: size the lifetime above the longest complete deployment
-sweep in host mode, or app deployment in app mode, including readiness checks.
-A web app that does not become ready can hold the lease for the 120-second
-readiness wait plus one probe timeout (`PortalHealthCheck:TimeoutSeconds`); in
-host mode, allow for that wait for every web app in the sweep.
+Host mode renews its lease before each app. No lease is renewed while an app is
+deployed, so size the lifetime above the longest deployment of one app, including
+readiness checks. A web app that does not become ready can hold the lease for the
+120-second readiness wait plus one probe timeout (`PortalHealthCheck:TimeoutSeconds`).
 Expiry can admit another host while an unusually slow original deployment is
 still running. Agents already in a sweep retain their configuration snapshot
 until that sweep ends. Active host and app leases conflict across mode changes;

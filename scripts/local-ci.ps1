@@ -119,6 +119,10 @@ $artifactRoot = Join-Path $laneRoot 'b'
 if ($LaneDirectory) {
     $localCiRunRoot = $LaneDirectory
     $artifactRoot = $LaneDirectory
+    # Lane b builds its probe copies and determinism outputs under TEMP, so it gets a
+    # folder of its own. Lanes a and c keep the caller's TEMP on purpose. Under
+    # Windows PowerShell 5.1 their Add-Type calls compile there too, without the
+    # retry that local-ci-lanes.ps1 has for its own helper.
     if ((Split-Path -Leaf $LaneDirectory) -eq 'b') {
         $env:TEMP = $env:TMP = $LaneDirectory
     }

@@ -149,8 +149,9 @@ public static class WebAppSqlAccessCheck
             // The Windows principal resolves but has no individual login, so
             // its database access may arrive through a Windows group login,
             // which this read-only check cannot see for another principal.
-            // Virtual IIS application-pool accounts cannot be members of Windows
-            // groups, so this downgrade does not apply to them. Remote virtual
+            // Virtual IIS application-pool accounts cannot be added to Windows groups,
+            // so this downgrade does not apply to them. They do belong to IIS_IUSRS:
+            // where that group has a login, this finding is a false alarm. Remote virtual
             // accounts returned above; unknown locality retains the legacy path
             // because there is no evidence that the SQL Server is remote.
             if (observation.SidResolves == true && !IsVirtualPoolAccount(observation.AccountName))

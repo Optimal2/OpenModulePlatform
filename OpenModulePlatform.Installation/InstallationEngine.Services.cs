@@ -222,7 +222,7 @@ public static partial class InstallationEngine
     internal static IReadOnlySet<string> GetKnownHostAgentServiceNamePrefixes(
         string serviceNamePrefix,
         IEnumerable<string>? legacyServiceNamePrefixes)
-        => HostAgentServiceNames.GetKnownPrefixes(
+        => HostAgentServiceNames.GetKnownPrefixesIncludingOverlaps(
             ResolveHostAgentServiceNamePrefix(serviceNamePrefix),
             legacyServiceNamePrefixes);
 

@@ -187,8 +187,10 @@ public sealed class ArtifactConfigurationMappingMergeTests : IDisposable
 
         using (process)
         {
-            var standardOutput = process.StandardOutput.ReadToEnd();
-            var standardError = process.StandardError.ReadToEnd();
+            // Read both streams while the process runs. A synchronous read waits for the
+            // process, so a full stderr buffer deadlocks and the timeout never applies.
+            var standardOutput = process.StandardOutput.ReadToEndAsync();
+            var standardError = process.StandardError.ReadToEndAsync();
             if (!process.WaitForExit(120_000))
             {
                 try
@@ -204,7 +206,7 @@ public sealed class ArtifactConfigurationMappingMergeTests : IDisposable
 
             Assert.True(
                 process.ExitCode == 0,
-                $"The packaging driver script exited with code {process.ExitCode}. Stdout: {standardOutput} Stderr: {standardError}");
+                $"The packaging driver script exited with code {process.ExitCode}. Stdout: {standardOutput.GetAwaiter().GetResult()} Stderr: {standardError.GetAwaiter().GetResult()}");
         }
     }
 

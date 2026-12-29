@@ -177,6 +177,18 @@ function git {
             Test-Path (Join-Path $root 'stamped') | Should -BeTrue
         }
 
+        It 'names a lane orchestration failure in the telemetry' {
+            [IO.File]::WriteAllText((Join-Path $root 'mode'), 'green')
+            # A file where the lane folders belong stops the orchestration itself.
+            $env:AO_JOB_SCRATCH = Join-Path $root 'not-a-folder'
+            [IO.File]::WriteAllText($env:AO_JOB_SCRATCH, '')
+            $run = Invoke-FixtureGate
+            $run.Code | Should -Be 1
+            $run.Log | Should -Match 'Lane orchestration failed'
+            $run.Record.failed_steps | Should -Be @('Lane orchestration')
+            Test-Path (Join-Path $root 'stamped') | Should -BeFalse
+        }
+
         It 'continues all lanes after a version failure on request' {
             [IO.File]::WriteAllText((Join-Path $root 'mode'), 'continue')
             $run = Invoke-FixtureGate -ContinueAll

@@ -47,10 +47,22 @@ public sealed class LegacyServiceNamePrefixTests
         Assert.Equal(["Legacy.WorkerManager"], settings.LegacyWorkerManagerServiceNamePrefixes);
     }
 
+    [Theory]
+    [InlineData(@"""C:\OMP Runtime\Services\HostAgent\OpenModulePlatform.HostAgent.WindowsService.exe"" --environment Production", true)]
+    [InlineData(@"""C:\OMP\OpenModulePlatform.HostAgent.WindowsService.exe""", true)]
+    [InlineData(@"C:\OMP Runtime\Services\HostAgent\OpenModulePlatform.HostAgent.WindowsService.exe --environment Production", true)]
+    [InlineData(@"C:\Tools.exe.d\openmoduleplatform.hostagent.windowsservice.EXE", true)]
+    [InlineData(@"\??\C:\OMP\OpenModulePlatform.HostAgent.WindowsService.exe", true)]
+    [InlineData(@"C:\OMP\OpenModulePlatform.HostAgent.WindowsService.exe.old", false)]
+    [InlineData(@"C:\OMP\Other.exe C:\OMP\OpenModulePlatform.HostAgent.WindowsService.exe", false)]
+    public void IsHostAgentWindowsServiceExecutable_ReadsRegisteredBinaryPaths(string binaryPathName, bool expected)
+        => Assert.Equal(expected, HostAgentServiceNames.IsHostAgentWindowsServiceExecutable(
+            WindowsServiceQuery.TryExtractExecutablePath(binaryPathName)));
+
     [Fact]
     public void GetKnownPrefixes_AddsConfiguredLegacyAndServiceNamePrefixes()
     {
-        var prefixes = HostAgentServiceNames.GetKnownPrefixes("Contoso.HostAgent.", [" Legacy.HostAgent. ", "", "legacy.hostagent"]);
+        var prefixes = HostAgentServiceNames.GetKnownPrefixesIncludingOverlaps("Contoso.HostAgent.", [" Legacy.HostAgent. ", "", "legacy.hostagent"]);
 
         Assert.Contains("OMP.HostAgent", prefixes);
         Assert.Contains("OpenModulePlatform.HostAgent", prefixes);
@@ -162,7 +174,7 @@ public sealed class LegacyServiceNamePrefixTests
     [InlineData("Legacy.HostAgent.1.0")]
     public void GetKnownPrefixes_IgnoresSingleSegmentLegacyPrefix(string serviceName)
     {
-        var prefixes = HostAgentServiceNames.GetKnownPrefixes("OMP.HostAgent", ["Legacy"]);
+        var prefixes = HostAgentServiceNames.GetKnownPrefixesIncludingOverlaps("OMP.HostAgent", ["Legacy"]);
 
         Assert.DoesNotContain("Legacy", prefixes, StringComparer.OrdinalIgnoreCase);
         Assert.False(HostAgentJobProcessor.IsServiceNameWithKnownPrefix(serviceName, prefixes));

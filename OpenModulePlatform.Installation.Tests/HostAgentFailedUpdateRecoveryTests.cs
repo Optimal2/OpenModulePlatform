@@ -62,6 +62,35 @@ public sealed class HostAgentFailedUpdateRecoveryTests : IDisposable
         Assert.Empty(_progress.ErrorLines);
     }
 
+    [Theory]
+    [InlineData("old", true)]
+    [InlineData("new", false)]
+    public void ALockedFileStopsNeitherTheOtherFilesNorAnUnchangedInstall(string lockedContent, bool restored)
+    {
+        // The name sorts first, so the restore meets the locked file before the others.
+        var lockedFile = Path.Join(_installPath, "a-locked.dll");
+        File.WriteAllText(lockedFile, lockedContent);
+        var backupPath = Path.Join(_testRoot, "ServicesBackups", "HostAgent-old");
+        Directory.CreateDirectory(backupPath);
+        File.WriteAllText(Path.Join(backupPath, "a-locked.dll"), "old");
+        File.WriteAllText(Path.Join(backupPath, "app.dll"), "old");
+        var started = new List<string>();
+
+        using (new FileStream(lockedFile, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            InstallationEngine.RecoverFailedHostAgentUpdate(
+                _installPath,
+                installChanged: true,
+                backupPath,
+                [ServiceIn(_installPath, ServiceName)],
+                started.Add);
+        }
+
+        Assert.Equal("old", File.ReadAllText(_installedFile));
+        Assert.Equal(restored ? [ServiceName] : [], started);
+        Assert.Equal(!restored, _progress.ErrorLines.Exists(static line => line.Contains("a-locked.dll", StringComparison.Ordinal)));
+    }
+
     [Fact]
     public void FailureBeforeAnyFileChangedOnlyStartsTheService()
     {

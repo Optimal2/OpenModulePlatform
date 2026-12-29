@@ -53,10 +53,42 @@ public sealed class AppDeploymentLeaseCycleTests
         Assert.False(await second.EnterAsync(_second, "auth", default));
         Assert.True(await first.EnterAsync(_first, "auth", default));
         await first.CompleteAppAsync();
-        Assert.Equal(2, _repository.AppLeaseCalls); // one per host, not per app
+        Assert.Equal("host:*", Assert.Single(_repository.AppLeases).Key);
         Assert.Empty(_repository.ReleasedAppLeases);
         await first.DisposeAsync();
         Assert.Equal("host:*", Assert.Single(_repository.ReleasedAppLeases).ScopeKey);
+    }
+
+    [Fact]
+    public async Task Host_RenewsTheLeaseForEachAppSoALongSweepIsNotTakenOver()
+    {
+        var first = await Cycle("host");
+        await using var second = await Cycle("host");
+        foreach (var app in new[] { "portal", "auth", "module" })
+        {
+            Assert.True(await first.EnterAsync(_first, app, default));
+            _repository.LeaseNowUtc = _repository.LeaseNowUtc.AddSeconds(400);
+        }
+
+        Assert.False(await second.EnterAsync(_second, "portal", default));
+        await first.CompleteAppAsync();
+        await first.DisposeAsync();
+        Assert.Empty(_repository.AppLeases);
+    }
+
+    [Fact]
+    public async Task Host_StopsTheSweepWhenAnotherHostTookOverTheExpiredLease()
+    {
+        var first = await Cycle("host");
+        await using var second = await Cycle("host");
+        Assert.True(await first.EnterAsync(_first, "portal", default));
+        await first.CompleteAppAsync();
+        _repository.LeaseNowUtc = _repository.LeaseNowUtc.AddSeconds(601);
+        Assert.True(await second.EnterAsync(_second, "portal", default));
+
+        Assert.False(await first.EnterAsync(_first, "auth", default));
+        await first.DisposeAsync();
+        Assert.Equal(_second, _repository.AppLeases["host:*"].HostId);
     }
 
     [Fact]

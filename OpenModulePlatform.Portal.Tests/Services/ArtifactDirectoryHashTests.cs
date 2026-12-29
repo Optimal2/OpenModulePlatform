@@ -108,8 +108,14 @@ public sealed class ArtifactDirectoryHashTests : IDisposable
                 return false;
             }
 
-            process.WaitForExit(10_000);
-            return process.HasExited && process.ExitCode == 0 && Directory.Exists(linkPath);
+            if (!process.WaitForExit(10_000))
+            {
+                process.Kill(entireProcessTree: true);
+                process.WaitForExit(10_000);
+                return false;
+            }
+
+            return process.ExitCode == 0 && Directory.Exists(linkPath);
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
         {

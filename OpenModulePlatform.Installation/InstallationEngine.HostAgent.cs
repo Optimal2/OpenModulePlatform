@@ -212,8 +212,13 @@ public static partial class InstallationEngine
             InstallOutput.Info($"> Restore HostAgent {backupPath} -> {installPath}");
             try
             {
-                CopyDirectory(backupPath, installPath);
-                installUsable = true;
+                var unrestored = RestoreDirectory(backupPath, installPath);
+                installUsable = unrestored.Count == 0;
+                if (!installUsable)
+                {
+                    InstallOutput.Error(
+                        $"HostAgent files could not be restored: {string.Join("; ", unrestored)} Copy them from '{backupPath}' to '{installPath}' manually.");
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -242,6 +247,52 @@ public static partial class InstallationEngine
                 InstallOutput.Error(
                     $"Windows service '{service.Name}' was running before this install and is left stopped, because it could not be started again: {ex.Message}");
             }
+        }
+    }
+
+    /// <summary>
+    /// Copies every backed-up file that it can, and returns one line for each file that
+    /// still differs. The file that stopped the install is normally still locked, but it
+    /// was never replaced, so it needs no restore.
+    /// </summary>
+    private static List<string> RestoreDirectory(string backupPath, string installPath)
+    {
+        var unrestored = new List<string>();
+        foreach (var source in Directory.EnumerateFiles(backupPath, "*", SearchOption.AllDirectories))
+        {
+            var relativePath = Path.GetRelativePath(backupPath, source);
+            var target = Path.Join(installPath, relativePath);
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(source, target, overwrite: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (!HasSameContent(source, target))
+                {
+                    unrestored.Add($"'{relativePath}' ({ex.Message})");
+                }
+            }
+        }
+
+        return unrestored;
+    }
+
+    private static bool HasSameContent(string first, string second)
+    {
+        const FileShare shareAll = FileShare.ReadWrite | FileShare.Delete;
+        try
+        {
+            using var firstStream = new FileStream(first, FileMode.Open, FileAccess.Read, shareAll);
+            using var secondStream = new FileStream(second, FileMode.Open, FileAccess.Read, shareAll);
+            return firstStream.Length == secondStream.Length
+                && SHA256.HashData(firstStream).AsSpan().SequenceEqual(SHA256.HashData(secondStream));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Unknown content counts as not restored.
+            return false;
         }
     }
 
@@ -548,6 +599,13 @@ public static partial class InstallationEngine
             return;
         }
 
+        var ignored = HostAgentServiceNames.GetIgnoredLegacyPrefixes(existingValues);
+        if (ignored.Length > 0)
+        {
+            InstallOutput.Info(
+                $"WARNING: Removing {ignored.Length} HostAgent:{settingName} value(s) that HostAgent does not use: {string.Join(", ", ignored)}. A legacy prefix must look like 'Legacy.HostAgent'.");
+        }
+
         foreach (var key in existingKeys)
         {
             hostAgentSettings.Remove(key);
@@ -563,6 +621,8 @@ public static partial class InstallationEngine
             // Configuration binding also accepts an object keyed "0", "1", ... as a list.
             JsonObject obj => obj.Select(static property => property.Value).SelectMany(ReadJsonStringValues),
             JsonValue value when value.TryGetValue<string>(out var text) => [text],
+            // Configuration binding reads a number or a boolean as its text.
+            JsonValue value => [value.ToJsonString()],
             _ => []
         };
 

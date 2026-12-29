@@ -185,21 +185,15 @@ public sealed class HostAgentFileMirrorLinkNestingTests : IDisposable
             using var process = Process.Start(startInfo);
             if (process is not null)
             {
-                process.WaitForExit(30_000);
-                if (process.ExitCode == 0 && new DirectoryInfo(linkPath).Exists)
-                {
-                    return true;
-                }
-
-                try
+                // Kill first: ExitCode throws while the process still runs.
+                if (!process.WaitForExit(30_000))
                 {
                     process.Kill(entireProcessTree: true);
+                    process.WaitForExit(10_000);
                 }
-                catch (InvalidOperationException)
+                else if (process.ExitCode == 0 && new DirectoryInfo(linkPath).Exists)
                 {
-                }
-                catch (Win32Exception)
-                {
+                    return true;
                 }
             }
         }

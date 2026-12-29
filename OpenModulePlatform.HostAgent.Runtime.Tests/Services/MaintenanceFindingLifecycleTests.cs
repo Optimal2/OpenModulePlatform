@@ -47,7 +47,7 @@ public sealed class MaintenanceFindingLifecycleTests : IDisposable
 
         var finding = ReadFinding(FindingKey);
         Assert.Equal(MaintenanceFindingStatuses.Open, finding.Status);
-        Assert.Null(finding.ResultMessage);
+        Assert.Equal("Earlier outcome.", finding.ResultMessage);
     }
 
     [Theory]
@@ -64,7 +64,7 @@ public sealed class MaintenanceFindingLifecycleTests : IDisposable
 
         var finding = ReadFinding(key);
         Assert.Equal(MaintenanceFindingStatuses.Open, finding.Status);
-        Assert.Null(finding.ResultMessage);
+        Assert.Equal("Earlier outcome.", finding.ResultMessage);
     }
 
     [Theory]

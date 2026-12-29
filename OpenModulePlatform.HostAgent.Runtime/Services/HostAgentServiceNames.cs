@@ -61,9 +61,11 @@ public static class HostAgentServiceNames
 
     /// <summary>
     /// The known HostAgent prefixes (built-in plus configured legacy ones) plus the
-    /// configured service-name prefix, for matching installed service names.
+    /// configured service-name prefix, for matching installed service names. Legacy
+    /// prefixes that overlap WorkerManager names are included; callers that hold
+    /// <see cref="HostAgentSettings"/> must use <c>GetKnownPrefixes</c>, which excludes them.
     /// </summary>
-    public static IReadOnlySet<string> GetKnownPrefixes(
+    public static IReadOnlySet<string> GetKnownPrefixesIncludingOverlaps(
         string serviceNamePrefix,
         IEnumerable<string>? legacyPrefixes)
     {

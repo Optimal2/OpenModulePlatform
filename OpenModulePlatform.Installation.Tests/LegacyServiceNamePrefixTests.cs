@@ -9,6 +9,7 @@ namespace OpenModulePlatform.Installation.Tests;
 /// legacy lists into the HostAgent appsettings without dropping values already there.
 /// "Legacy.*" is a made-up prefix used throughout.
 /// </summary>
+[Collection(InstallOutputTestCollection.Name)]
 public sealed class LegacyServiceNamePrefixTests
 {
     private static readonly HostAgentBootstrapServiceIdentity Identity =
@@ -89,6 +90,41 @@ public sealed class LegacyServiceNamePrefixTests
         Assert.Equal(["Legacy.HostAgent", "Second.HostAgent"], ReadStrings(hostAgent["LegacyHostAgentServiceNamePrefixes"]));
         // The profile does not list WorkerManager prefixes; the value on disk survives.
         Assert.Equal(["Legacy.WorkerManager"], ReadStrings(hostAgent["LegacyWorkerManagerServiceNamePrefixes"]));
+    }
+
+    [Fact]
+    public void SynchronizeHostAgentSettings_NamesTheSavedPrefixesItRemoves()
+    {
+        var config = CreateConfig();
+        config.HostAgent.LegacyHostAgentServiceNamePrefixes = ["Second.HostAgent"];
+        var settings = JsonNode.Parse("""
+            {"HostAgent":{"LegacyHostAgentServiceNamePrefixes":[5,"Legacy","Legacy.HostAgent"]}}
+            """)!;
+        var original = InstallOutput.Current;
+        var progress = new CollectingProgress();
+        InstallOutput.Current = progress;
+        try
+        {
+            Synchronize(settings, config);
+        }
+        finally
+        {
+            InstallOutput.Current = original;
+        }
+
+        Assert.Equal(
+            ["Legacy.HostAgent", "Second.HostAgent"],
+            ReadStrings(settings["HostAgent"]!["LegacyHostAgentServiceNamePrefixes"]));
+        Assert.Contains(progress.Lines, static line => line.Contains("not use: 5, Legacy.", StringComparison.Ordinal));
+    }
+
+    private sealed class CollectingProgress : IInstallProgress
+    {
+        public List<string> Lines { get; } = [];
+
+        public void Info(string message) => Lines.Add(message);
+
+        public void Error(string message) => Lines.Add(message);
     }
 
     [Fact]

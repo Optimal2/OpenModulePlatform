@@ -67,17 +67,17 @@ public sealed class AppDeploymentLeaseCycle : IAsyncDisposable
         if (!IsCoordinated) return true;
         if (_hostSweepAborted) return false;
         if (_settings.Scope == "host" && WaitingMessage is not null) return false;
-        if (_settings.Scope == "host" && _lease is not null)
-        {
-            _appInProgress = true;
-            return true;
-        }
         ArgumentException.ThrowIfNullOrWhiteSpace(appKey);
         _scopeKey = _settings.Scope == "host" ? "host:*" : "app:" + appKey.Trim().ToLowerInvariant();
+        // Host scope keeps one lease for the whole sweep. Acquiring it again renews it, so
+        // the lifetime has to cover one app and not the sum of every readiness wait.
+        var renewing = _lease is not null;
         var lease = await _repository.AcquireAppDeploymentLeaseAsync(_scopeKey, hostId,
             "HostAgent deployment sweep", _settings.LeaseSeconds, ct);
         if (!lease.Acquired)
         {
+            // An expired lease that another host took over is no longer ours to release.
+            _lease = null;
             WaitingMessage = $"Waiting for lease {_scopeKey} held by host {lease.HostName} until {lease.LeaseUntilUtc:yyyy-MM-dd HH:mm:ss.fff} UTC.";
             _logger.LogInformation("{DeploymentLeaseStatus}", WaitingMessage);
             return false;
@@ -85,8 +85,8 @@ public sealed class AppDeploymentLeaseCycle : IAsyncDisposable
         WaitingMessage = null;
         _lease = lease;
         _appInProgress = true;
-        _logger.LogInformation("Acquired deployment lease {ScopeKey} until {LeaseUntilUtc:O}; expired lease takeover={ExpiredTakeover}.",
-            _scopeKey, lease.LeaseUntilUtc, lease.TookOverExpiredLease);
+        _logger.LogInformation("{Action} deployment lease {ScopeKey} until {LeaseUntilUtc:O}; expired lease takeover={ExpiredTakeover}.",
+            renewing ? "Renewed" : "Acquired", _scopeKey, lease.LeaseUntilUtc, lease.TookOverExpiredLease);
         return true;
     }
 

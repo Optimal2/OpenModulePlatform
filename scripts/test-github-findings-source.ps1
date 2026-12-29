@@ -91,6 +91,9 @@ if ($Suite -eq 'All' -or $Suite -eq 'Node') {
     $output = Invoke-NativeCheck 'node' $arguments 'Node'
     # Node reports an empty file as a passing test named after its path.
     # TAP escapes Windows backslashes. Exclude these synthetic passes.
+    # This depends on the TAP format, verified on Node 22.23 and 26.15. A version
+    # that also prints a line for files with tests makes this check stricter, so it
+    # can fail a good run but never accept an empty one.
     $filePasses = [regex]::Matches($output, '(?m)^ok \d+ - (?:.*[\\/])?tests[\\/]+[^\\/\r\n]+\.test\.cjs\r?$').Count
     if ($output -notmatch '(?m)^# tests ([1-9][0-9]*)\s*$' -or
         $output -notmatch '(?m)^# fail 0\s*$' -or $output -notmatch '(?m)^# pass ([1-9][0-9]*)\s*$' -or

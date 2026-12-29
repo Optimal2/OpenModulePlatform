@@ -11,6 +11,26 @@ public sealed class RuntimeDatabaseAccessReportTests
     private const string Database = "OpenModulePlatform";
 
     [Fact]
+    public async Task Ensure_reports_each_configured_account_when_the_server_does_not_answer()
+    {
+        // Runs the production composition: configured accounts, one connection per account
+        // and the account name on its own finding. Port 1 refuses the connection at once.
+        var config = new BootstrapConfig();
+        config.Sql.Server = "tcp:127.0.0.1,1";
+        config.Sql.GrantRuntimeDatabaseAccess = true;
+        config.HostAgent.ServiceAccountName = @"CONTOSO\svc-agent";
+        config.HostAgent.IisAppPoolUserName = @"CONTOSO\svc-webapp";
+
+        var findings = await InstallationEngine.EnsureRuntimeDatabaseAccessAsync(config);
+
+        Assert.Equal([@"CONTOSO\svc-agent", @"CONTOSO\svc-webapp"], findings.Select(static finding => finding.AccountName));
+        Assert.All(findings, static finding => Assert.Equal(RuntimeDatabaseAccessState.NotReadable, finding.State));
+
+        config.Sql.GrantRuntimeDatabaseAccess = false;
+        Assert.Empty(await InstallationEngine.EnsureRuntimeDatabaseAccessAsync(config));
+    }
+
+    [Fact]
     public void Classify_login_and_user_present_is_ok()
     {
         var finding = RuntimeDatabaseAccessReport.Classify(

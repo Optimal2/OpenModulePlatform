@@ -58,15 +58,17 @@ WHEN MATCHED THEN
         Severity = @severity,
         Confidence = @confidence,
         DetectedByHostAgentJobId = @detectedByHostAgentJobId,
+        -- A reopened finding keeps the message that explains the earlier outcome. Only the
+        -- queue message of a cleanup that will not run any more is removed.
         ResultMessage = CASE
-            WHEN target.Status = @cleanupQueuedStatus AND EXISTS
+            WHEN target.Status = @cleanupQueuedStatus AND NOT EXISTS
             (
                 SELECT 1
                 FROM omp.HostAgentJobs cleanupJob
                 WHERE cleanupJob.HostAgentJobId = target.CleanupHostAgentJobId
                   AND cleanupJob.Status IN (@pendingJobStatus, @runningJobStatus)
-            ) THEN target.ResultMessage
-            ELSE NULL
+            ) THEN NULL
+            ELSE target.ResultMessage
         END,
         LastSeenUtc = @nowUtc,
         UpdatedUtc = @nowUtc
@@ -331,14 +333,14 @@ WHEN MATCHED THEN
         Confidence = 90,
         DetectedByHostAgentJobId = @detectedByHostAgentJobId,
         ResultMessage = CASE
-                            WHEN target.Status = @cleanupQueuedStatus AND EXISTS
+                            WHEN target.Status = @cleanupQueuedStatus AND NOT EXISTS
                             (
                                 SELECT 1
                                 FROM omp.HostAgentJobs cleanupJob
                                 WHERE cleanupJob.HostAgentJobId = target.CleanupHostAgentJobId
                                   AND cleanupJob.Status IN (@pendingJobStatus, @runningJobStatus)
-                            ) THEN target.ResultMessage
-                            ELSE NULL
+                            ) THEN NULL
+                            ELSE target.ResultMessage
                         END,
         LastSeenUtc = @nowUtc,
         UpdatedUtc = @nowUtc
