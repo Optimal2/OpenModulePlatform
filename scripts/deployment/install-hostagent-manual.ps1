@@ -372,7 +372,7 @@ function Find-HostAgentPayloadDirectory {
     foreach ($candidate in $candidates) {
         $names = $candidate.Substring(([string]$parent).Length).Split([char[]]'\/')
         $versions = @($names |
-                Where-Object { $_ -match '^v?\d{1,3}(\.\d+){2,3}([-+][0-9a-z-]+(\.[0-9a-z-]+)*)?$' } |
+                Where-Object { $_ -match '^v?\d+(\.\d+){2,3}([-+][0-9a-z-]+(\.[0-9a-z-]+)*)?$' } |
                 ForEach-Object { $_.TrimStart([char[]]'vV') })
         if ($versions -contains $VersionText) { $exact += $candidate }
         elseif ($versions.Count -eq 0) { $unversioned += $candidate }

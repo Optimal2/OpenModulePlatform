@@ -157,9 +157,9 @@ public sealed class SelectivePublishPlatformRootTests : IDisposable
         }
     }
 
-    private static bool CreateJunction(string root)
+    private static bool CreateJunction(string root, string target = "Target")
     {
-        var start = new System.Diagnostics.ProcessStartInfo("cmd.exe", "/d /c mklink /J Alias Target")
+        var start = new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/d /c mklink /J Alias {target}")
         {
             WorkingDirectory = root,
             UseShellExecute = false,
@@ -174,6 +174,26 @@ public sealed class SelectivePublishPlatformRootTests : IDisposable
         }
 
         return process.ExitCode == 0;
+    }
+
+    [JunctionFact]
+    public void Publish_AnchorsRelativeEnvironmentAtTheConsumerPathAsGiven()
+    {
+        // The link and the folder it points at each have a platform checkout beside them.
+        CreateConsumerRoot(Path.Join("real", "Consumer"));
+        var besideLink = CreatePlatformRoot("Platform");
+        CreatePlatformRoot(Path.Join("real", "Platform"));
+        Environment.SetEnvironmentVariable("OMP_PLATFORM_ROOT", @"..\Platform");
+        var alias = Path.Join(_root, "Alias");
+        Assert.True(CreateJunction(_root, @"real\Consumer"));
+        try
+        {
+            AssertPlatformArgument(besideLink, PublishArguments(alias, CreatePlatformRoot("Developer")));
+        }
+        finally
+        {
+            Directory.Delete(alias);
+        }
     }
 
     [JunctionFact]

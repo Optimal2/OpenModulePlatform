@@ -124,6 +124,7 @@ Describe 'Manual HostAgent installation service and path guards' {
         @{ Folders = @('1.2.3', '1.2.3-rc.1'); Version = '1.2.3'; Expected = '1.2.3' }
         @{ Folders = @('1.2.3', '1.2.3-rc.1'); Version = '1.2.3-rc.1'; Expected = '1.2.3-rc.1' }
         @{ Folders = @('V1.2.3', '1.2.2', 'copy'); Version = '1.2.3'; Expected = 'V1.2.3' }
+        @{ Folders = @('2025.1.1', 'copy'); Version = '2026.1.1'; Expected = 'copy' }
     ) {
         $inputRoot = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N') + '\store')
         foreach ($folder in $Folders) {

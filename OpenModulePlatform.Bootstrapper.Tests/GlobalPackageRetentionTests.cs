@@ -429,6 +429,18 @@ public sealed class GlobalPackageRetentionTests : IDisposable
             written, () => throw new OutputFileExistsException(written), static _ => { }));
         Assert.False(File.Exists(written + ".inflight"));
 
+        // Another build can finish the same name while this one is still preparing.
+        var raced = PackagePath("20261227-0300");
+        Assert.Throws<InvalidDataException>(() => GlobalPackageRetention.WriteManualPackage<int>(
+            raced,
+            () =>
+            {
+                File.WriteAllBytes(raced, [1]);
+                throw new InvalidDataException("invalid configuration");
+            },
+            static _ => { }));
+        Assert.False(File.Exists(raced + ".inflight"));
+
         // The writer can also fail before it finds out that the file exists.
         Assert.Throws<InvalidDataException>(() => GlobalPackageRetention.WriteManualPackage<int>(
             written, static () => throw new InvalidDataException("invalid configuration"), static _ => { }));

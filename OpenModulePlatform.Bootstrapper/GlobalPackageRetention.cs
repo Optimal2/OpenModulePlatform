@@ -79,8 +79,9 @@ internal static class GlobalPackageRetention
 
     /// <summary>
     /// Writes a manually built package. A package with an automatic global name is
-    /// marked while it is written. The marker stays when the write failed and left a
-    /// file behind, so retention never counts that file as a finished package.
+    /// marked while it is written. The marker stays when the write failed and left its
+    /// empty claim file behind, so retention never counts that file as a finished
+    /// package. A file with content is always a package that another build published.
     /// </summary>
     internal static T WriteManualPackage<T>(string outputPath, Func<T> write, Action<string> log)
     {
@@ -108,7 +109,7 @@ internal static class GlobalPackageRetention
         }
         finally
         {
-            if (clearMarker || !File.Exists(outputPath))
+            if (clearMarker || new FileInfo(outputPath) is not { Exists: true, Length: 0 })
             {
                 ClearPackageInFlight(outputPath, log);
             }

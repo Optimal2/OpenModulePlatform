@@ -53,7 +53,8 @@ internal static class SelectivePublishPlatformRoot
             return null;
         }
 
-        var namedRoot = ResolveNamedRoot(consumerRoot);
+        // Anchor at the path as given, not at its link target, as in the script.
+        var namedRoot = ResolveNamedRoot(Path.GetFullPath(componentSourceRoot));
         if (namedRoot is not null)
         {
             return namedRoot;
