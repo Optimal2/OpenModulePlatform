@@ -66,6 +66,42 @@ public sealed class OmpTemplateMaterializationReplacementTests : IClassFixture<T
     }
 
     [Fact]
+    public async Task RenamedTemplateAppWithoutARecordedSource_NamesTheRowToTurnOff()
+    {
+        var seed = await SeedAsync("rename-unrecorded");
+        await _fixture.MaterializeAsync(instanceKey: seed.InstanceKey);
+
+        // A row from before the source column looks the same as a hand-created one.
+        await ExecuteAsync(
+            """
+            UPDATE omp.AppInstances
+            SET SourceTemplateAppInstanceId = NULL
+            WHERE SourceTemplateAppInstanceId = @id;
+            """,
+            new SqlParameter("@id", seed.TemplateAppInstanceId));
+        await ExecuteAsync(
+            "UPDATE omp.InstanceTemplateAppInstances SET AppInstanceKey = N'content2' WHERE InstanceTemplateAppInstanceId = @id;",
+            new SqlParameter("@id", seed.TemplateAppInstanceId));
+
+        var error = await Assert.ThrowsAsync<SqlException>(
+            () => _fixture.MaterializeAsync(instanceKey: seed.InstanceKey));
+        Assert.Equal(51052, error.Number);
+        Assert.Contains("'content2' needs the placement of the active app instance 'content'", error.Message, StringComparison.Ordinal);
+
+        await ExecuteAsync(
+            """
+            UPDATE ai
+            SET IsEnabled = 0
+            FROM omp.AppInstances ai
+            INNER JOIN omp.ModuleInstances mi ON mi.ModuleInstanceId = ai.ModuleInstanceId
+            WHERE mi.InstanceId = @instanceId;
+            """,
+            new SqlParameter("@instanceId", seed.InstanceId));
+        await _fixture.MaterializeAsync(instanceKey: seed.InstanceKey);
+        Assert.True(await _fixture.GetAppInstanceEnabledAsync(seed.InstanceKey, "mod", "content2"));
+    }
+
+    [Fact]
     public async Task RenamedTemplateModule_TurnsOffTheAppUnderTheOldModuleKey()
     {
         var seed = await SeedAsync("rename-module");

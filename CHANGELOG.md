@@ -599,6 +599,21 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Fixed
 
+- **Installation and HostAgent.** The installer refuses unusable platform roots
+  and artifact targets that collide. A failed HostAgent update is restored file
+  by file, so one locked file no longer leaves the rest behind. A host-wide
+  deployment lease is renewed before each app, and the sweep stops if the lease
+  is lost. Removed legacy service prefixes are named in a warning.
+- **Portal.** The dashboard draft keeps the stored widget IDs when removals
+  remain to be saved. Artifact upload fills blank fields from the file name and
+  checks the values. Links to modules and apps that are switched off are hidden.
+- **Database.** Overlapping telemetry roll-ups no longer add the same hourly rows
+  twice. Query cost snapshots keep the day's totals when the server's counters
+  restart. Error 51052 names the app instance that holds the placement. Setup no
+  longer stops on two local user names that fold to the same name.
+- **Scripts.** The validators and HostAgent scripts name what they could not
+  check, and local CI lanes report a lane that ended without a result.
+
 - **Shared packaging and version scripts.** Git warnings on stderr, for
   example about CRLF, are no longer read as changed files, so they cannot
   demand a version bump or mark a source tree as dirty. `bump-version.ps1

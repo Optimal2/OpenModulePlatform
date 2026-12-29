@@ -1290,6 +1290,20 @@ BEGIN
     -- symptom is a hole in a chart nobody is looking at yet.
     BEGIN TRANSACTION;
 
+    -- Every application process runs this on its own schedule. Two overlapping runs
+    -- can both read the same hourly rows and add them to the daily totals twice.
+    DECLARE @LockResult int;
+    EXEC @LockResult = sys.sp_getapplock
+        @Resource = N'omp.PruneHostResourceSamples',
+        @LockMode = N'Exclusive',
+        @LockOwner = N'Transaction',
+        @LockTimeout = 15000;
+
+    IF @LockResult < 0
+    BEGIN
+        THROW 51071, 'Another sample roll-up is still in progress.', 1;
+    END;
+
     MERGE omp.HostResourceSamplesDaily WITH (HOLDLOCK) AS target
     USING
     (
@@ -1601,7 +1615,9 @@ BEGIN
     USING folded AS source
         ON target.SampleDateUtc = @todayUtc
        AND target.QueryHash = source.QueryHash
-    WHEN MATCHED THEN
+    -- The counters restart from zero after a server restart or a plan eviction. Keep
+    -- the day's highest totals instead of replacing them with the smaller new ones.
+    WHEN MATCHED AND source.TotalElapsedTimeMs >= target.TotalElapsedTimeMs THEN
         UPDATE SET
             StatementText = source.StatementText,
             ExecutionCount = source.ExecutionCount,
@@ -1739,6 +1755,20 @@ BEGIN
     DECLARE @dayCutoffUtc date = CAST(DATEADD(day, -@RetainDays, SYSUTCDATETIME()) AS date);
 
     BEGIN TRANSACTION;
+
+    -- Every application process runs this on its own schedule. Two overlapping runs
+    -- can both read the same hourly rows and add them to the daily totals twice.
+    DECLARE @LockResult int;
+    EXEC @LockResult = sys.sp_getapplock
+        @Resource = N'omp.RollUpAndPrunePerformanceSamples',
+        @LockMode = N'Exclusive',
+        @LockOwner = N'Transaction',
+        @LockTimeout = 15000;
+
+    IF @LockResult < 0
+    BEGIN
+        THROW 51072, 'Another sample roll-up is still in progress.', 1;
+    END;
 
     -- Roll up everything about to be pruned, in the same transaction as the prune, so a
     -- crash between the two can never drop the hourly rows without having folded them
@@ -2756,33 +2786,43 @@ BEGIN
         RETURN;
     END;
 
-    IF EXISTS
-    (
-        SELECT 1
-        FROM inserted i
-        INNER JOIN omp.Apps a
-            ON a.AppId = i.AppId
-           AND a.AppType IN (N'Portal', N'WebApp')
-           AND a.AllowMultipleActiveInstances = 0
-        INNER JOIN omp.AppInstances existing
-            ON existing.ModuleInstanceId = i.ModuleInstanceId
-           AND existing.AppId = i.AppId
-           AND existing.AppInstanceId <> i.AppInstanceId
-           AND
-           (
-               (i.HostId IS NULL AND i.TargetHostTemplateId IS NULL AND existing.HostId IS NULL AND existing.TargetHostTemplateId IS NULL)
-               OR (i.HostId IS NOT NULL AND existing.HostId = i.HostId)
-               OR (i.TargetHostTemplateId IS NOT NULL AND existing.TargetHostTemplateId = i.TargetHostTemplateId)
-           )
-        WHERE i.IsEnabled = 1
-          AND i.IsAllowed = 1
-          AND i.DesiredState = 1
-          AND existing.IsEnabled = 1
-          AND existing.IsAllowed = 1
-          AND existing.DesiredState = 1
-    )
+    -- Name the row that is in the way. Template materialization stops on it every run
+    -- until an operator turns it off, for example when a template key was renamed
+    -- before the platform recorded which template row manages which runtime row.
+    DECLARE @blockedKey nvarchar(100), @activeKey nvarchar(100);
+    SELECT TOP (1)
+        @blockedKey = i.AppInstanceKey,
+        @activeKey = existing.AppInstanceKey
+    FROM inserted i
+    INNER JOIN omp.Apps a
+        ON a.AppId = i.AppId
+       AND a.AppType IN (N'Portal', N'WebApp')
+       AND a.AllowMultipleActiveInstances = 0
+    INNER JOIN omp.AppInstances existing
+        ON existing.ModuleInstanceId = i.ModuleInstanceId
+       AND existing.AppId = i.AppId
+       AND existing.AppInstanceId <> i.AppInstanceId
+       AND
+       (
+           (i.HostId IS NULL AND i.TargetHostTemplateId IS NULL AND existing.HostId IS NULL AND existing.TargetHostTemplateId IS NULL)
+           OR (i.HostId IS NOT NULL AND existing.HostId = i.HostId)
+           OR (i.TargetHostTemplateId IS NOT NULL AND existing.TargetHostTemplateId = i.TargetHostTemplateId)
+       )
+    WHERE i.IsEnabled = 1
+      AND i.IsAllowed = 1
+      AND i.DesiredState = 1
+      AND existing.IsEnabled = 1
+      AND existing.IsAllowed = 1
+      AND existing.DesiredState = 1
+    ORDER BY i.AppInstanceKey, existing.AppInstanceKey;
+
+    IF @activeKey IS NOT NULL
     BEGIN
-        THROW 51052, 'Only one active desired web app instance is allowed per module instance, web app definition and host placement.', 1;
+        DECLARE @placementMessage nvarchar(2048) = CONCAT(
+            N'Only one active desired web app instance is allowed per module instance, web app definition and host placement. App instance ''',
+            @blockedKey, N''' needs the placement of the active app instance ''', @activeKey,
+            N'''. Turn off the one that is no longer used.');
+        THROW 51052, @placementMessage, 1;
     END;
 
     IF EXISTS
@@ -4742,8 +4782,8 @@ GO
 -- here. The comparisons below are binary on purpose: under a
 -- case-insensitive collation 'Alice' = 'alice' would make the row look
 -- already canonical and self-match the collision guard. Rows whose canonical
--- form collides with another row (only possible on case-sensitive
--- collations, where the primary key allows both casings) are left untouched:
+-- form collides with the canonical form of another row (two casings on a
+-- case-sensitive collation, or a leading space on any) are left untouched:
 -- choosing which of two credential sets survives is an operator decision,
 -- not a migration decision.
 -- Note: LOWER() folds by the database collation, which differs from the
@@ -4764,7 +4804,8 @@ WHERE target.user_name COLLATE Latin1_General_100_BIN2 <> LOWER(LTRIM(RTRIM(targ
   (
       SELECT 1
       FROM omp.auth_provider_lpwd existing
-      WHERE existing.user_name COLLATE Latin1_General_100_BIN2 = LOWER(LTRIM(RTRIM(target.user_name)))
+      WHERE existing.user_name COLLATE Latin1_General_100_BIN2 <> target.user_name
+        AND LOWER(LTRIM(RTRIM(existing.user_name))) COLLATE Latin1_General_100_BIN2 = LOWER(LTRIM(RTRIM(target.user_name)))
   );
 GO
 
@@ -4782,7 +4823,8 @@ WHERE ap.display_name = N'lpwd'
       SELECT 1
       FROM omp.user_auth existing
       WHERE existing.provider_id = target.provider_id
-        AND existing.provider_user_key COLLATE Latin1_General_100_BIN2 = LOWER(LTRIM(RTRIM(target.provider_user_key)))
+        AND existing.provider_user_key COLLATE Latin1_General_100_BIN2 <> target.provider_user_key
+        AND LOWER(LTRIM(RTRIM(existing.provider_user_key))) COLLATE Latin1_General_100_BIN2 = LOWER(LTRIM(RTRIM(target.provider_user_key)))
   );
 GO
 

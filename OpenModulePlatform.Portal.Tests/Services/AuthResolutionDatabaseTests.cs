@@ -1,3 +1,4 @@
+using Microsoft.Data.SqlClient;
 using OpenModulePlatform.Auth.Services;
 using OpenModulePlatform.Web.Shared.Security;
 
@@ -164,6 +165,34 @@ public sealed class AuthResolutionDatabaseTests(AuthResolutionTestFixture fixtur
         Assert.Null(result.Error);
         Assert.NotNull(result.User);
         Assert.Equal(userId, result.User.UserId);
+    }
+
+    [Fact]
+    public async Task CoreSetupMigration_LeavesTwoRowsThatFoldToOneName()
+    {
+        // Neither row is canonical. Folding both fails on the primary key and stops core setup.
+        string[] names = ["F12-Collision", " f12-collision"];
+        foreach (var name in names)
+        {
+            var userId = await fixture.InsertUserAsync("f12-collision-user" + name.Length, active: true);
+            await fixture.InsertLocalPasswordAsync(name, "valid-password-1");
+            await fixture.InsertAuthLinkAsync(userId, LocalPasswordIdentity.ProviderDisplayName, name);
+        }
+
+        await fixture.RunLocalPasswordCanonicalizationMigrationAsync();
+
+        await using var conn = new SqlConnection(fixture.ConnectionString);
+        await conn.OpenAsync();
+        await using var cmd = new SqlCommand(
+            """
+            SELECT
+                (SELECT COUNT(1) FROM omp.auth_provider_lpwd
+                 WHERE user_name COLLATE Latin1_General_100_BIN2 IN (N'F12-Collision', N' f12-collision'))
+              + (SELECT COUNT(1) FROM omp.user_auth
+                 WHERE provider_user_key COLLATE Latin1_General_100_BIN2 IN (N'F12-Collision', N' f12-collision'));
+            """,
+            conn);
+        Assert.Equal(4, await cmd.ExecuteScalarAsync());
     }
 
     [Fact]

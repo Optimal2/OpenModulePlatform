@@ -48,6 +48,7 @@ public sealed class RuntimeDatabaseAccessReportTests
 
         Assert.Equal(RuntimeDatabaseAccessState.LoginMissing, finding.State);
         Assert.Contains(Account, finding.Detail, StringComparison.Ordinal);
+        Assert.Contains("Windows group login", finding.Detail, StringComparison.Ordinal);
     }
 
     [Fact]

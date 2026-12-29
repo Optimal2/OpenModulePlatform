@@ -95,7 +95,8 @@ public static class RuntimeDatabaseAccessReport
             return new RuntimeDatabaseAccessFinding(
                 observation.AccountName,
                 RuntimeDatabaseAccessState.LoginMissing,
-                $"No SQL Server login exists for '{observation.AccountName}'. The installer does not create logins.",
+                $"No SQL Server login exists for '{observation.AccountName}'. The installer does not create logins. "
+                    + "Access through a Windows group login is not checked; if the account has it, no action is needed.",
                 new(observation.UserExists, observation.DatabaseUser, observation.IsReader, observation.IsWriter));
         }
 
