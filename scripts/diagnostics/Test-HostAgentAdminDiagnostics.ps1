@@ -460,15 +460,27 @@ function Get-EventLogSignals {
     return $signals
 }
 
+function Test-HostAgentServiceCandidate {
+    param(
+        [string]$Name,
+        [string]$PathName
+    )
+
+    # A site can use its own service-name prefix. The executable is the same everywhere.
+    return $Name -like 'OMP.HostAgent*' -or
+        $Name -like 'OpenModulePlatform.HostAgent*' -or
+        $PathName -match '(^|[\\/"])OpenModulePlatform\.HostAgent\.WindowsService\.(exe|dll)("|\s|$)'
+}
+
 $service = $null
 try {
     $escapedServiceName = $ServiceName.Replace("'", "''")
     $service = Get-CimInstance Win32_Service -Filter "Name = '$escapedServiceName'" -ErrorAction Stop
     if ($null -eq $service) {
         $candidates = @(Get-CimInstance Win32_Service -ErrorAction Stop |
-            Where-Object { $_.Name -like 'OMP.HostAgent*' -or $_.Name -like 'OpenModulePlatform.HostAgent*' } |
+            Where-Object { Test-HostAgentServiceCandidate -Name $_.Name -PathName $_.PathName } |
             Select-Object Name, DisplayName, State, StartMode, StartName, PathName)
-        Add-Check 'Windows service' 'Configured service' 'Fail' "Service '$ServiceName' was not found." $candidates
+        Add-Check 'Windows service' 'Configured service' 'Fail' "Service '$ServiceName' was not found. Pass the name of a listed service with -ServiceName." $candidates
     }
     else {
         Add-Check 'Windows service' 'Configured service' 'OK' "Service '$($service.Name)' was found." ([ordered]@{

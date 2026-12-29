@@ -437,6 +437,29 @@ Describe 'Check 7: documentation-only changes in a shared project' {
         $result.Output | Should -Match "'SharedLib/SharedLib\.csproj' changed but the following consumers were not bumped: test_app"
     }
 
+    It 'Requires a bump of a component that references the project but is not listed as a consumer' {
+        $repo = Copy-ValidatorCascadeRepo -Template $script:cascadeTemplate -RootPath $script:repoRoot
+        $manifestPath = Join-Path $script:repoRoot 'omp-components.json'
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $manifest.sharedProjects[0].consumers = @()
+        $component = @($manifest.components | Where-Object { $_.componentKey -eq 'test_app' })[0]
+        $componentProject = Join-Path $script:repoRoot $component.projectPath
+        if (Test-Path -LiteralPath $componentProject -PathType Container) {
+            $componentProject = @(Get-ChildItem -LiteralPath $componentProject -Filter '*.csproj' -File)[0].FullName
+        }
+        $reference = '<ItemGroup><ProjectReference Include="' + (Join-Path $repo.SharedDirectory 'SharedLib.csproj') + '" /></ItemGroup></Project>'
+        $project = [System.IO.File]::ReadAllText($componentProject).Replace('</Project>', $reference)
+        [System.IO.File]::WriteAllText($componentProject, $project)
+        Write-AndCommitTestFile -RootPath $script:repoRoot -Path $manifestPath -Content ($manifest | ConvertTo-Json -Depth 10)
+        $baseCommit = (& git -C $script:repoRoot rev-parse HEAD).Trim()
+        Write-AndCommitTestFile -RootPath $script:repoRoot -Path (Join-Path $repo.SharedDirectory 'Shared.cs') -Content 'class Shared { int x; }'
+
+        $result = Invoke-ValidatorWithOutput -ValidatorPath $repo.ValidatorPath -BaseCommit $baseCommit
+
+        $result.ExitCode | Should -Not -Be 0
+        $result.Output | Should -Match "Component 'test_app' references changed project\(s\) \(SharedLib\)"
+    }
+
     It 'Still requires a consumer bump when the project file changed' {
         $repo = Copy-ValidatorCascadeRepo -Template $script:cascadeTemplate -RootPath $script:repoRoot
         $csproj = "<Project Sdk=`"Microsoft.NET.Sdk`">`r`n  <PropertyGroup>`r`n    <TargetFramework>net8.0</TargetFramework>`r`n    <Nullable>enable</Nullable>`r`n  </PropertyGroup>`r`n</Project>`r`n"

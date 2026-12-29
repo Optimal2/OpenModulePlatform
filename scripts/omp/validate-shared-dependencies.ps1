@@ -221,7 +221,8 @@ if (-not (Test-Path -LiteralPath $ComponentsPath -PathType Leaf)) {
     exit 1
 }
 
-$current = ConvertFrom-JsonWithDepth -Json (Remove-Utf8Bom (Get-Content -Raw -LiteralPath $ComponentsPath))
+# Windows PowerShell 5.1 reads a file without a BOM as ANSI, so state the encoding.
+$current = ConvertFrom-JsonWithDepth -Json (Remove-Utf8Bom (Get-Content -Raw -LiteralPath $ComponentsPath -Encoding UTF8))
 
 # --- Load baseline manifest ----------------------------------------------------
 
@@ -383,19 +384,27 @@ else {
     }
 
     if ($UpdateSharedDependencies -and $sharedDependencyUpdates.Count -gt 0) {
-        $manifestText = Get-Content -Raw -LiteralPath $ComponentsPath
+        $manifestText = Get-Content -Raw -LiteralPath $ComponentsPath -Encoding UTF8
+        $updatedCount = 0
         foreach ($update in $sharedDependencyUpdates) {
             $entry = $sharedDependencies | Where-Object { [string]::Equals($_.projectPath, $update.ProjectPath, [StringComparison]::Ordinal) } | Select-Object -First 1
-            if ($entry) {
-                $manifestText = $manifestText.Replace("`"treeId`": `"$($entry.treeId)`"", "`"treeId`": `"$($update.TreeId)`"")
+            $pattern = '("treeId"\s*:\s*")' + [regex]::Escape([string]$entry.treeId) + '"'
+            $updatedText = [regex]::Replace($manifestText, $pattern, ('${1}' + $update.TreeId + '"'))
+            if ([string]::Equals($updatedText, $manifestText, [StringComparison]::Ordinal)) {
+                Write-Check14Result -Message "Check 14: the treeId of '$($update.ProjectPath)' could not be re-recorded in '$ComponentsPath'. Set it to '$($update.TreeId)' by hand." -IsError
+                continue
             }
+            $manifestText = $updatedText
+            $updatedCount++
         }
 
         # Rewriting the text rather than reserializing the object: the manifest is
         # hand-maintained and a round-trip through ConvertTo-Json would reflow the
         # whole file into an unreviewable diff.
-        [System.IO.File]::WriteAllText($ComponentsPath, $manifestText, (New-Object System.Text.UTF8Encoding($false)))
-        Write-Host "Updated $($sharedDependencyUpdates.Count) sharedDependencies treeId value(s) in omp-components.json." -ForegroundColor Yellow
+        if ($updatedCount -gt 0) {
+            [System.IO.File]::WriteAllText($ComponentsPath, $manifestText, (New-Object System.Text.UTF8Encoding($false)))
+        }
+        Write-Host "Updated $updatedCount sharedDependencies treeId value(s) in omp-components.json." -ForegroundColor Yellow
     }
 }
 

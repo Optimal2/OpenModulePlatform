@@ -1924,7 +1924,9 @@ if ((Test-Path -LiteralPath $embedToolPath -PathType Leaf) -and (Test-Path -Lite
 # If a component's own project or any project it references (directly or
 # through one level of ProjectReference transitivity) changed since the base,
 # the component's version must be bumped. References already covered by
-# Check 7's sharedProjects cascade are excluded to avoid double-counting.
+# Check 7's sharedProjects cascade are excluded to avoid double-counting. That
+# cascade reaches only the listed consumers, so a component missing from the
+# list is checked here like for any other referenced project.
 # ---------------------------------------------------------------------------
 $transitiveCheckCount = 0
 $transitiveErrorCount = 0
@@ -1933,7 +1935,7 @@ if (-not $baseRefAvailable) {
     Add-ValidationWarning -Warnings $warnings -Message 'No valid base ref available; skipping transitive ProjectReference lockstep validation (Check 9). Pass -BaseCommit to enable it.'
 }
 else {
-    $sharedProjectDirs = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $sharedProjectConsumers = [System.Collections.Generic.Dictionary[string, string[]]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($sharedProject in @($sharedProjects)) {
         if ($null -eq $sharedProject) {
             continue
@@ -1951,7 +1953,8 @@ else {
         }
 
         if (Test-Path -LiteralPath $sharedProjectDir -PathType Container) {
-            [void]$sharedProjectDirs.Add([System.IO.Path]::GetFullPath($sharedProjectDir))
+            $sharedProjectConsumers[[System.IO.Path]::GetFullPath($sharedProjectDir)] = [string[]]@(
+                Get-OptionalPropertyValue -Object $sharedProject -Name 'consumers')
         }
     }
 
@@ -2004,7 +2007,7 @@ else {
 
         $changedRefDirs = [System.Collections.Generic.List[string]]::new()
         foreach ($refDir in $allRefDirs) {
-            if ($sharedProjectDirs.Contains($refDir)) {
+            if ($sharedProjectConsumers.ContainsKey($refDir) -and $sharedProjectConsumers[$refDir] -contains $componentKey) {
                 continue
             }
 

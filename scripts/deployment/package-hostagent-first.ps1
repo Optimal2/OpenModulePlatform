@@ -493,7 +493,21 @@ function Get-DeveloperSourceRoots {
                     break
                 }
             }
-            if (-not $isSelected) {
+            if ($isSelected) {
+                continue
+            }
+
+            # Another checkout of a selected repository is not a missing repository.
+            $candidateKey = ''
+            try {
+                $candidateManifest = Get-Content -LiteralPath (Join-Path $candidate.FullName 'omp-components.json') -Raw -Encoding UTF8 -ErrorAction Stop |
+                    ConvertFrom-Json -ErrorAction Stop
+                $candidateKey = [string](Get-ManifestPropertyValue -Object $candidateManifest -Name 'repositoryKey')
+            }
+            catch {
+                Write-Verbose "The manifest in '$($candidate.FullName)' could not be read: $($_.Exception.Message)"
+            }
+            if ([string]::IsNullOrWhiteSpace($candidateKey) -or -not $rootsByRepositoryKey.ContainsKey($candidateKey)) {
                 $unselectedSiblings.Add($candidate.FullName)
             }
         }

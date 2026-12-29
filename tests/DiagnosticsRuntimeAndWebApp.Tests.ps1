@@ -138,6 +138,28 @@ Describe 'HostAgent runtime identity diagnostics' {
     }
 }
 
+Describe 'HostAgent admin diagnostics service candidates' {
+    BeforeAll {
+        $ast = (Get-Command (Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\diagnostics\Test-HostAgentAdminDiagnostics.ps1')).ScriptBlock.Ast
+        $definition = $ast.Find({
+            param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-HostAgentServiceCandidate'
+        }, $true)
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+
+    It 'returns <Expected> for service <Name> that runs <PathName>' -ForEach @(
+        @{ Name = 'OMP.HostAgent.1.2.3'; PathName = $null; Expected = $true }
+        @{ Name = 'Contoso.Agent'; PathName = '"C:\OMP Runtime\OpenModulePlatform.HostAgent.WindowsService.exe" --environment Production'; Expected = $true }
+        @{ Name = 'Contoso.Agent'; PathName = 'C:\OMP\OpenModulePlatform.HostAgent.WindowsService.exe'; Expected = $true }
+        @{ Name = 'Contoso.Agent'; PathName = 'dotnet C:\OMP\OpenModulePlatform.HostAgent.WindowsService.dll'; Expected = $true }
+        @{ Name = 'Contoso.Other'; PathName = 'C:\OMP\OpenModulePlatform.HostAgent.WindowsService.exe.old\other.exe'; Expected = $false }
+        @{ Name = 'Spooler'; PathName = 'C:\Windows\System32\spoolsv.exe'; Expected = $false }
+    ) {
+        Test-HostAgentServiceCandidate -Name $Name -PathName $PathName | Should -Be $Expected
+    }
+}
+
 Describe 'HostAgent admin diagnostics procedure permission check' {
     BeforeAll {
         $ast = (Get-Command (Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\diagnostics\Test-HostAgentAdminDiagnostics.ps1')).ScriptBlock.Ast

@@ -270,7 +270,7 @@ foreach ($manifestDefinition in @($manifest.moduleDefinitions)) {
     $tableSources = @{}
     $setupPaths = [System.Collections.Generic.List[string]]::new()
 
-    foreach ($script in @($definition.sqlScripts)) {
+    foreach ($script in @(Get-OptionalPropertyValue -Object $definition -Name 'sqlScripts')) {
         if ($null -eq $script) {
             continue
         }
@@ -368,7 +368,13 @@ foreach ($manifestDefinition in @($manifest.moduleDefinitions)) {
             continue
         }
 
-        $stepSqlText = ConvertTo-PortableModuleDefinitionSql -SqlText (Get-Content -LiteralPath $stepSqlPath -Raw -Encoding UTF8)
+        $stepSqlText = Get-Content -LiteralPath $stepSqlPath -Raw -Encoding UTF8
+        # The embed tool stores the declared line-ending form for steps too.
+        $declaredLineEnding = Get-GitDeclaredLineEnding -RepositoryRoot $repositoryRootPath -RelativePath $stepPathValue
+        if ($null -ne $declaredLineEnding) {
+            $stepSqlText = ConvertTo-DeclaredLineEndings -Text $stepSqlText -Declared $declaredLineEnding
+        }
+        $stepSqlText = ConvertTo-PortableModuleDefinitionSql -SqlText $stepSqlText
         $expectedStepContent = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($stepSqlText))
         $expectedStepSha256 = Get-Sha256Hex -Text $stepSqlText
         if (-not [string]::Equals([string](Get-OptionalPropertyValue -Object $step -Name 'contentEncoding'), 'base64-utf8', [StringComparison]::Ordinal) `

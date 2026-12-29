@@ -120,6 +120,35 @@ Describe 'Check 14 ties a re-recorded treeId to the consumer bumps' {
         $check.ExitCode | Should -Be 0
     }
 
+    It 'Re-records a treeId written with other spacing and keeps non-ASCII text' {
+        # Build the letters from code points: 5.1 reads this file as ANSI.
+        $name = 'Bl' + [char]0xE5 + 'b' + [char]0xE4 + 'r'
+        Set-ConsumerManifest -TreeId $script:firstTreeId -Version '1.0.1'
+        $text = [System.IO.File]::ReadAllText($script:manifestPath).
+            Replace('"treeId": "', '"treeId" :  "').
+            Replace('"version": "1.0.1"', '"version": "1.0.1", "displayName": "' + $name + '"')
+        [System.IO.File]::WriteAllText($script:manifestPath, $text)
+
+        $update = Invoke-Check14 -Update
+
+        $update.ExitCode | Should -Be 0
+        $expected = $text.Replace($script:firstTreeId, $script:secondTreeId)
+        [System.IO.File]::ReadAllText($script:manifestPath) | Should -BeExactly $expected
+    }
+
+    It 'Fails instead of reporting an update when the treeId text cannot be found' {
+        Set-ConsumerManifest -TreeId $script:firstTreeId -Version '1.0.1'
+        $escaped = '\u' + ([int][char]$script:firstTreeId[0]).ToString('x4') + $script:firstTreeId.Substring(1)
+        $text = [System.IO.File]::ReadAllText($script:manifestPath).Replace($script:firstTreeId, $escaped)
+        [System.IO.File]::WriteAllText($script:manifestPath, $text)
+
+        $update = Invoke-Check14 -Update
+
+        $update.ExitCode | Should -Be 1
+        ($update.Output -replace '\s+', '') | Should -Match 'couldnotbere-recorded'
+        [System.IO.File]::ReadAllText($script:manifestPath) | Should -BeExactly $text
+    }
+
     It 'Fails with the re-record instruction when the consumer is bumped but the treeId is old' {
         Set-ConsumerManifest -TreeId $script:firstTreeId -Version '1.0.1'
 

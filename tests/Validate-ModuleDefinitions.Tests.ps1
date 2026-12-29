@@ -134,6 +134,38 @@ Describe 'Module definition manifest and embedding checks' {
         $result.Output | Should -Not -Match 'embedded content that does not match'
     }
 
+    It 'Reports the other errors when a definition has no sqlScripts' {
+        New-ModuleDefinitionFixture -RootPath $fixtureRoot -ManifestModuleKey other
+        $definitionPath = Join-Path $fixtureRoot 'sample.module-definition.json'
+        [System.IO.File]::WriteAllText($definitionPath, '{ "moduleKey": "sample", "definitionVersion": "1.0.0" }')
+        $result = Invoke-ModuleDefinitionValidator -RootPath $fixtureRoot
+        $result.ExitCode | Should -Be 1
+        $result.Output | Should -Match 'Module key mismatch'
+    }
+
+    It 'Compares a maintenance step with the declared line endings, not the ones on disk' {
+        New-ModuleDefinitionFixture -RootPath $fixtureRoot
+        & git -C $fixtureRoot init --quiet
+        [System.IO.File]::WriteAllText((Join-Path $fixtureRoot '.gitattributes'), "*.sql text eol=lf`n")
+        [System.IO.File]::WriteAllText((Join-Path $fixtureRoot 'step.sql'), "SELECT 1;`r`nSELECT 2;`r`n")
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes("SELECT 1;`nSELECT 2;`n")
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try { $hash = ([BitConverter]::ToString($sha256.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant() }
+        finally { $sha256.Dispose() }
+        $definitionPath = Join-Path $fixtureRoot 'sample.module-definition.json'
+        $definition = [System.IO.File]::ReadAllText($definitionPath) | ConvertFrom-Json
+        $step = [pscustomobject]@{
+            key = 'step'; path = 'step.sql'; contentEncoding = 'base64-utf8'
+            content = [Convert]::ToBase64String($bytes); sha256 = $hash
+        }
+        $definition | Add-Member -NotePropertyName runtimeMaintenance -NotePropertyValue ([pscustomobject]@{ steps = @($step) })
+        [System.IO.File]::WriteAllText($definitionPath, ($definition | ConvertTo-Json -Depth 8))
+
+        $result = Invoke-ModuleDefinitionValidator -RootPath $fixtureRoot
+
+        $result.Output | Should -Not -Match "maintenance step 'step'"
+    }
+
     It 'Accepts a fixture whose manifest, definition and embedding all agree' {
         New-ModuleDefinitionFixture -RootPath $fixtureRoot
         $result = Invoke-ModuleDefinitionValidator -RootPath $fixtureRoot

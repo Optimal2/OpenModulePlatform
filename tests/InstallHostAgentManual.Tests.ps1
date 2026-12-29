@@ -12,6 +12,7 @@ Describe 'Manual HostAgent installation service and path guards' {
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($script:sourcePath, [ref]$tokens, [ref]$errors)
         $errors.Count | Should -Be 0
         $script:functionDefinitions = foreach ($name in @(
+            'Find-HostAgentPayloadDirectory',
             'Get-ExistingHostAgentServices',
             'Resolve-ReferenceServiceName',
             'Stop-ServiceIfRunning',
@@ -82,6 +83,40 @@ Describe 'Manual HostAgent installation service and path guards' {
             $Arguments[0] -eq 'config' -and $Arguments[1] -eq 'OMP.HostAgent.1.2.2' -and
                 $Arguments[2] -eq 'start=' -and $Arguments[3] -eq 'disabled'
         }
+    }
+
+    It 'returns <Expected> for payload folders <Folders> below <Root>' -ForEach @(
+        @{ Root = 'publish'; Folders = @('.'); Expected = 'publish' }
+        @{ Root = '1.2.3'; Folders = @('.'); Expected = '1.2.3' }
+        @{ Root = 'store'; Folders = @('HostAgent'); Expected = 'store\HostAgent' }
+        @{ Root = 'store'; Folders = @('1.2.2', '1.2.3'); Expected = 'store\1.2.3' }
+        @{ Root = 'store'; Folders = @('v1.2.3\win-x64', '1.2.2'); Expected = 'store\v1.2.3\win-x64' }
+        @{ Root = 'empty'; Folders = @(); Expected = '' }
+    ) {
+        $caseRoot = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N') + '\9.9.9')
+        $inputRoot = Join-Path $caseRoot $Root
+        $null = New-Item -ItemType Directory -Path $inputRoot -Force
+        foreach ($folder in $Folders) {
+            $null = New-Item -ItemType File -Path (Join-Path $inputRoot "$folder\OpenModulePlatform.HostAgent.WindowsService.exe") -Force
+        }
+
+        $result = Find-HostAgentPayloadDirectory -Root $inputRoot -VersionText '1.2.3'
+
+        if ($Expected -eq '') { $result | Should -Be '' }
+        else { $result | Should -Be (Join-Path $caseRoot $Expected) }
+    }
+
+    It 'stops when the payload folders <Folders> below <Root> do not name one HostAgent 1.2.3' -ForEach @(
+        @{ Root = '1.2.2'; Folders = @('.'); Message = '*1.2.3 was not found*1.2.2*' }
+        @{ Root = 'store'; Folders = @('1.2.2'); Message = '*1.2.3 was not found*1.2.2*' }
+        @{ Root = 'store'; Folders = @('new', 'old'); Message = '*Several HostAgent folders*new*old*' }
+    ) {
+        $inputRoot = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N') + "\$Root")
+        foreach ($folder in $Folders) {
+            $null = New-Item -ItemType File -Path (Join-Path $inputRoot "$folder\OpenModulePlatform.HostAgent.WindowsService.exe") -Force
+        }
+
+        { Find-HostAgentPayloadDirectory -Root $inputRoot -VersionText '1.2.3' } | Should -Throw $Message
     }
 
     It 'rejects Sentinel as an explicit account reference service' {

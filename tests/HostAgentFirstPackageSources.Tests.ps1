@@ -128,9 +128,24 @@ Describe 'HostAgent-first package content' {
     It 'keeps the requested repository when a second checkout of it is configured' {
         Add-SourceRepository -Path (Join-Path $workspace 'PlatformOld') -RepositoryKey 'platform' -DefinitionName 'platform.json' -Sql 'SELECT 0;'
 
-        $roots = @(Get-DeveloperSourceRoots -ConfiguredRootsText '..\PlatformOld' -ConfigDirectory $platformRoot -RepositoryRoot $platformRoot -OpenDocViewerRoot $viewerRoot 3>$null)
+        $result = @(Get-DeveloperSourceRoots -ConfiguredRootsText '..\PlatformOld' -ConfigDirectory $platformRoot -RepositoryRoot $platformRoot -OpenDocViewerRoot $viewerRoot 3>&1)
+        $roots = @($result | Where-Object { $_ -is [string] })
+        $warnings = @($result | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
 
         ($roots | ForEach-Object { Split-Path -Leaf $_ }) -join ',' | Should -Be 'Platform,Viewer'
+        $warnings.Count | Should -Be 1
+        [string]$warnings[0] | Should -Match "Skipping source root '.*PlatformOld'"
+    }
+
+    It 'names a sibling repository whose manifest cannot be read' {
+        $null = New-Item -ItemType Directory -Path (Join-Path $workspace 'Broken')
+        [System.IO.File]::WriteAllText((Join-Path $workspace 'Broken\omp-components.json'), '{ broken')
+
+        $result = @(Get-DeveloperSourceRoots -ConfiguredRootsText '' -ConfigDirectory $platformRoot -RepositoryRoot $platformRoot -OpenDocViewerRoot $viewerRoot 3>&1)
+        $warnings = @($result | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+
+        $warnings.Count | Should -Be 1
+        [string]$warnings[0] | Should -Match 'were not selected.*Broken'
     }
 
     It 'stops when two repositories supply different SQL under the same package path' {

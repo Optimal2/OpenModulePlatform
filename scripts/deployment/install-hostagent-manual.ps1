@@ -344,21 +344,42 @@ function Expand-ZipToDirectory {
 }
 
 function Find-HostAgentPayloadDirectory {
-    param([Parameter(Mandatory = $true)][string]$Root)
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][string]$VersionText
+    )
 
     $direct = Join-Path $Root 'OpenModulePlatform.HostAgent.WindowsService.exe'
     if (Test-Path -LiteralPath $direct -PathType Leaf) {
-        return $Root
+        $candidates = @($Root)
+    }
+    else {
+        $candidates = @(Get-ChildItem -LiteralPath $Root -Recurse -Filter 'OpenModulePlatform.HostAgent.WindowsService.exe' -File -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.DirectoryName } |
+            Sort-Object)
     }
 
-    $match = Get-ChildItem -LiteralPath $Root -Recurse -Filter 'OpenModulePlatform.HostAgent.WindowsService.exe' -File -ErrorAction SilentlyContinue |
-        Sort-Object { $_.FullName.Length }, FullName |
-        Select-Object -First 1
-    if ($null -eq $match) {
+    if ($candidates.Count -eq 0) {
         return ''
     }
 
-    return $match.DirectoryName
+    # A folder named after a version states what it holds. Only the part from the
+    # selected folder down counts; a parent folder can carry any number.
+    $parent = Split-Path -Parent $Root
+    $selected = @($candidates | Where-Object {
+            $names = $_.Substring(([string]$parent).Length).Split([char[]]'\/')
+            $versions = @($names | Where-Object { $_ -match '^v?\d{1,3}(\.\d+){2,3}$' } | ForEach-Object { $_.TrimStart('v') })
+            $versions.Count -eq 0 -or $versions -contains $VersionText
+        })
+    if ($selected.Count -eq 0) {
+        throw "HostAgent $VersionText was not found below '$Root'. Folders found: $($candidates -join '; ')."
+    }
+
+    if ($selected.Count -gt 1) {
+        throw "Several HostAgent folders were found below '$Root'. Select one of them as the source: $($selected -join '; ')."
+    }
+
+    return $selected[0]
 }
 
 function Get-HostAgentArtifactVersion {
@@ -388,7 +409,7 @@ function Expand-HostAgentSource {
 
     $fullInputPath = Resolve-FullPath -Path $InputPath
     if (Test-Path -LiteralPath $fullInputPath -PathType Container) {
-        $payloadDirectory = Find-HostAgentPayloadDirectory -Root $fullInputPath
+        $payloadDirectory = Find-HostAgentPayloadDirectory -Root $fullInputPath -VersionText $VersionText
         if (-not [string]::IsNullOrWhiteSpace($payloadDirectory)) {
             Copy-DirectoryContents -SourceDirectory $payloadDirectory -DestinationDirectory $DestinationDirectory
             return
