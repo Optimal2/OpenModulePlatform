@@ -192,9 +192,15 @@ function Find-OmpRepositoryRoot {
             continue
         }
 
-        $resolved = Resolve-PathFromBase -Path $namedRoot.Path -BasePath $CurrentRepositoryRoot
+        $source = $namedRoot.Source
+        try {
+            $resolved = Get-BuildRepositoryFinalPath -Path $namedRoot.Path -BasePath $CurrentRepositoryRoot
+        }
+        catch {
+            throw "The OpenModulePlatform root named by $source cannot be used: $($_.Exception.Message)"
+        }
         if (-not (Test-Path -LiteralPath (Join-Path $resolved $packagingScript) -PathType Leaf)) {
-            throw "The OpenModulePlatform root named by $($namedRoot.Source) is not a platform checkout: '$resolved' does not contain $packagingScript."
+            throw "The OpenModulePlatform root named by $source is not a platform checkout: '$resolved' does not contain $packagingScript."
         }
         return $resolved
     }

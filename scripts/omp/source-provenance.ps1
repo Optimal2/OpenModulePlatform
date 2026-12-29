@@ -70,8 +70,9 @@ function Test-OmpOwnUniversalPackage {
     <#
     .SYNOPSIS
         True when a file is a universal package that this repository exported
-        earlier: a zip whose package manifest names the repository. Anything
-        that cannot be read as one is not, so it still makes the tree dirty.
+        earlier: a zip whose package manifest names the repository and lists
+        exactly the files in the zip. Anything else, or a file that cannot be
+        read, is not, so it still makes the tree dirty.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$RepositoryRoot,
@@ -88,6 +89,7 @@ function Test-OmpOwnUniversalPackage {
         $components = [System.IO.File]::ReadAllText((Join-Path $RepositoryRoot 'omp-components.json')) | ConvertFrom-Json
         $archive = [System.IO.Compression.ZipFile]::OpenRead($Path)
         try {
+            $entryNames = @($archive.Entries | ForEach-Object { $_.FullName } | Sort-Object)
             $entry = $archive.GetEntry('omp-universal-package.json')
             if ($null -eq $entry) {
                 return $false
@@ -105,7 +107,10 @@ function Test-OmpOwnUniversalPackage {
         }
 
         $repositoryKey = [string]$components.repositoryKey
+        $listedNames = @(@($package.items | ForEach-Object { [string]$_.path }) + 'omp-universal-package.json' | Sort-Object)
         return $repositoryKey -ne '' -and
+            $listedNames.Count -gt 1 -and
+            ($entryNames -join '|') -ceq ($listedNames -join '|') -and
             [string]$package.objectType -eq 'universal-module-package' -and
             [string]$package.sourceRepositoryKey -eq $repositoryKey
     }
@@ -124,8 +129,8 @@ function Get-ProvenanceChangedPaths {
         question to those repository-relative paths; empty means the whole
         tree. -PackageFolder names the folder the package is written to:
         untracked packages directly in it that this repository exported
-        earlier are output, not source, and are left out. A wwwroot folder is
-        always source, because a publish copies everything in it.
+        earlier are output, not source, and are left out. That does not apply
+        to a folder inside a project folder: a publish can include its files.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$RepositoryRoot,
@@ -136,8 +141,14 @@ function Get-ProvenanceChangedPaths {
     $ignoredFolder = ''
     if (-not [string]::IsNullOrWhiteSpace($PackageFolder)) {
         $ignoredFolder = [System.IO.Path]::GetFullPath($PackageFolder).TrimEnd('\', '/')
-        if ($ignoredFolder -match '[\\/]wwwroot([\\/]|$)') {
-            $ignoredFolder = ''
+        $folder = $ignoredFolder
+        while ((ConvertTo-OmpRepositoryRelativePath -RepositoryRoot $RepositoryRoot -FullPath $folder) -ne '') {
+            if ((Test-Path -LiteralPath $folder -PathType Container) -and
+                @(Get-ChildItem -LiteralPath $folder -Filter '*.*proj' -File).Count -gt 0) {
+                $ignoredFolder = ''
+                break
+            }
+            $folder = Split-Path -Parent $folder
         }
     }
 

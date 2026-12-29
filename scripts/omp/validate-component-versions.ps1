@@ -798,7 +798,7 @@ function Get-ProjectPackageReferenceClosure {
     transitive ProjectReference closure. XML or project read failures and
     references to missing projects are validation errors, never an empty
     dependency answer. Not judged here: a reference with an MSBuild expression
-    or wildcard, a conditional reference whose file is missing, and a missing
+    or wildcard, a missing file behind an Exists() condition, and a missing
     file outside the repository (Check 14 covers sibling repositories).
     #>
     param(
@@ -861,8 +861,9 @@ function Get-ProjectPackageReferenceClosure {
                     continue
                 }
 
-                $isConditional = $null -ne $projectReference.SelectSingleNode('ancestor-or-self::*[@Condition]')
-                if (-not $isConditional -and $referencedProject.StartsWith($repositoryPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                $isOptional = @($projectReference.SelectNodes('ancestor-or-self::*/@Condition') |
+                        Where-Object { $_.Value -match '(?i)(?<!!\s*)\bExists\s*\(' }).Count -gt 0
+                if (-not $isOptional -and $referencedProject.StartsWith($repositoryPrefix, [StringComparison]::OrdinalIgnoreCase)) {
                     Add-ValidationError -Errors $Errors -Message "The Directory.Packages.props check for component '$ComponentKey' could not run: '$currentProject' references the project '$referencedProject', which does not exist."
                     return $null
                 }

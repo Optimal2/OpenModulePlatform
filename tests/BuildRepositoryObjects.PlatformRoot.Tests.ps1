@@ -232,16 +232,23 @@ finally {
         { & $builderScript @arguments 3>$null } | Should -Throw "*root named by $Source*not-a-platform*"
     }
 
-    It 'names the link when a root is a junction whose target is missing' {
+    It 'names the link when <Case> is a junction whose target is missing' -ForEach @(
+        @{ Case = 'OMP_PLATFORM_ROOT'; First = $true; Second = $false; Explicit = $false }
+        @{ Case = 'OpenModulePlatformRoot'; First = $false; Second = $true; Explicit = $false }
+        @{ Case = '-OmpRepositoryRoot'; First = $false; Second = $false; Explicit = $true }
+        @{ Case = 'one of two environment roots'; First = $null; Second = $true; Explicit = $false }
+    ) {
         $target = Join-Path $workRoot 'removed-target'
         $null = New-Item -ItemType Directory -Path $target
         $dangling = Join-Path $workRoot 'dangling'
         $null = New-Item -ItemType Junction -Path $dangling -Target $target
         [System.IO.Directory]::Delete($target)
-        $env:OMP_PLATFORM_ROOT = $platform
-        $env:OpenModulePlatformRoot = $dangling
+        $env:OMP_PLATFORM_ROOT = if ($null -eq $First) { $platform } elseif ($First) { $dangling } else { $null }
+        $env:OpenModulePlatformRoot = if ($Second) { $dangling } else { $null }
+        $arguments = @{ RepositoryRoot = $consumer; OutputRoot = $output; ComponentKey = 'fake-worker'; BuildArtifacts = $true }
+        if ($Explicit) { $arguments.OmpRepositoryRoot = $dangling }
 
-        { & $builderScript -RepositoryRoot $consumer -OutputRoot $output -ComponentKey 'fake-worker' -BuildArtifacts 3>$null } |
+        { & $builderScript @arguments 3>$null } |
             Should -Throw "*dangling*links to*removed-target*does not exist*"
     }
 }

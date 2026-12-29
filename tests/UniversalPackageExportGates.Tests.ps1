@@ -117,10 +117,12 @@ Describe 'export-universal-package.ps1 gates' {
 
     It 'Does not count its own earlier package as a source change' {
         $root = New-ExportRepository
-        $first = Invoke-RepositoryExport -Root $root -OutputFolder (Join-Path $root 'out')
+        # A folder name outside ASCII, written so that this file needs no byte order mark.
+        $folder = Join-Path $root ('out\p' + [char]0xE5 + [char]0xE4 + [char]0xF6)
+        $first = Invoke-RepositoryExport -Root $root -OutputFolder $folder
         $first.Message | Should -BeNullOrEmpty
 
-        $second = Invoke-RepositoryExport -Root $root -OutputFolder (Join-Path $root 'out')
+        $second = Invoke-RepositoryExport -Root $root -OutputFolder $folder
 
         $second.Message | Should -BeNullOrEmpty
         (Read-UniversalManifest -PackagePath $second.PackagePath).sourceDirty | Should -BeFalse
@@ -130,19 +132,22 @@ Describe 'export-universal-package.ps1 gates' {
     It 'Still counts <Name> in the package folder as a source change' -ForEach @(
         @{ Name = 'a text file'; File = 'notes.txt' }
         @{ Name = 'a zip that is not a package'; File = 'other.zip' }
-        @{ Name = 'a package from another repository'; File = 'foreign.zip' }
+        @{ Name = 'a package from another repository'; File = 'foreign.zip'; Manifest = '{ "objectType": "universal-module-package", "sourceRepositoryKey": "another", "items": [ { "path": "data.json" } ] }' }
+        @{ Name = 'a package with files its manifest does not list'; File = 'changed.zip'; Manifest = '{ "objectType": "universal-module-package", "sourceRepositoryKey": "export-gates", "items": [ { "path": "other.json" } ] }' }
+        @{ Name = 'a zip with only a package manifest'; File = 'empty.zip'; Manifest = '{ "objectType": "universal-module-package", "sourceRepositoryKey": "export-gates" }'; NoData = $true }
     ) {
         $root = New-ExportRepository
         $folder = Join-Path $root 'out'
         $null = New-Item -ItemType Directory -Path $folder
         $path = Join-Path $folder $File
-        if ($File -eq 'foreign.zip') {
+        if ($Manifest) {
             Add-Type -AssemblyName System.IO.Compression
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             $archive = [System.IO.Compression.ZipFile]::Open($path, [System.IO.Compression.ZipArchiveMode]::Create)
             try {
                 $writer = [System.IO.StreamWriter]::new($archive.CreateEntry('omp-universal-package.json').Open())
-                try { $writer.Write('{ "objectType": "universal-module-package", "sourceRepositoryKey": "another" }') } finally { $writer.Dispose() }
+                try { $writer.Write($Manifest) } finally { $writer.Dispose() }
+                if (-not $NoData) { $null = $archive.CreateEntry('data.json') }
             }
             finally { $archive.Dispose() }
         }
@@ -156,13 +161,18 @@ Describe 'export-universal-package.ps1 gates' {
         $result.Message | Should -Match ([regex]::Escape("untracked: out/$File"))
     }
 
-    It 'Still counts an own package outside the package folder, or under wwwroot, as a source change' {
+    It 'Still counts an own package outside the package folder, or inside a project folder, as a source change' {
         $root = New-ExportRepository
         (Invoke-RepositoryExport -Root $root -OutputFolder (Join-Path $root 'out')).Message | Should -BeNullOrEmpty
         (Invoke-RepositoryExport -Root $root -OutputFolder (Join-Path $root 'elsewhere')).Message | Should -Match 'untracked: out/'
 
         $web = New-ExportRepository
         $folder = Join-Path $web 'Web\wwwroot'
+        $null = New-Item -ItemType Directory -Path (Join-Path $web 'Web')
+        [System.IO.File]::WriteAllText((Join-Path $web 'Web\Web.csproj'), '<Project />')
+        $null = Invoke-ProvenanceGit -Root $web -Arguments @('add', '-A')
+        $null = Invoke-ProvenanceGit -Root $web -Arguments @('-c', 'user.name=Export Fixture', '-c', 'user.email=export-fixture@example.local',
+            '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'add a project')
         (Invoke-RepositoryExport -Root $web -OutputFolder $folder).Message | Should -BeNullOrEmpty
         (Invoke-RepositoryExport -Root $web -OutputFolder $folder).Message | Should -Match 'untracked: Web/wwwroot/'
     }

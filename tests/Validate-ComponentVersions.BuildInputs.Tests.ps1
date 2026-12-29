@@ -175,7 +175,15 @@ Describe 'Check 13 watches repository-wide .NET build inputs' {
         $result.Output | Should -Match 'Directory\.Packages\.props \(Transitive\.Library\)'
     }
 
-    It 'Fails when a referenced project is missing in the repository' {
+    It 'Fails when a referenced project is missing in the repository<Suffix>' -ForEach @(
+        @{ Suffix = ''; Condition = '' }
+        @{ Suffix = ', also behind a condition on the configuration'; Condition = "'`$(Configuration)' == 'Release'" }
+    ) {
+        if ($Condition -ne '') {
+            $projectPath = Join-Path $script:repoRoot 'TestApp\TestApp.csproj'
+            [System.IO.File]::WriteAllText($projectPath,
+                [System.IO.File]::ReadAllText($projectPath).Replace('<ItemGroup>', "<ItemGroup Condition=""$Condition"">"))
+        }
         [System.IO.File]::Delete((Join-Path $script:repoRoot 'Library\Library.csproj'))
         Complete-BuildInputCommit -RootPath $script:repoRoot -Message 'Remove a referenced project'
         $baseCommit = (& git -C $script:repoRoot rev-parse HEAD).Trim()
@@ -188,7 +196,7 @@ Describe 'Check 13 watches repository-wide .NET build inputs' {
     }
 
     It 'Accepts a missing reference that is <Name>' -ForEach @(
-        @{ Name = 'conditional'; Reference = '<ProjectReference Include="..\Missing\Missing.csproj" Condition="Exists(''..\Missing\Missing.csproj'')" />' }
+        @{ Name = 'conditional on its existence'; Reference = '<ProjectReference Include="..\Missing\Missing.csproj" Condition="Exists(''..\Missing\Missing.csproj'')" />' }
         @{ Name = 'outside the repository'; Reference = '<ProjectReference Include="..\..\Elsewhere\Missing.csproj" />' }
         @{ Name = 'an MSBuild expression'; Reference = '<ProjectReference Include="$(SomeRoot)\Missing.csproj" />' }
     ) {
