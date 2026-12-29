@@ -79,12 +79,12 @@ public sealed class SampleRollUpTests(SampleRollUpTestFixture fixture) : IClassF
         // The totals of one row come from one capture, or the average time would be wrong.
         // The longest single execution is kept on its own.
         await fixture.ExecuteAsync(
-            "UPDATE omp.QueryCostSnapshots SET TotalElapsedTimeMs = 900000000, ExecutionCount = 0, TotalLogicalReads = -1, MaxElapsedTimeMs = -1;");
+            "UPDATE omp.QueryCostSnapshots SET TotalElapsedTimeMs = 900000000, ExecutionCount = 0, TotalLogicalReads = -1, MaxElapsedTimeMs = -1, StatementText = N'earlier', PlanCreatedUtc = '2020-01-01';");
         await fixture.ExecuteAsync(capture);
         Assert.Equal(
             0,
             await fixture.ScalarAsync<int>(
-                "SELECT COUNT(1) FROM omp.QueryCostSnapshots WHERE CapturedUtc > FirstCapturedUtc AND TotalElapsedTimeMs = 900000000 AND (ExecutionCount <> 0 OR TotalLogicalReads <> -1);"));
+                "SELECT COUNT(1) FROM omp.QueryCostSnapshots WHERE CapturedUtc > FirstCapturedUtc AND TotalElapsedTimeMs = 900000000 AND (ExecutionCount <> 0 OR TotalLogicalReads <> -1 OR StatementText <> N'earlier' OR PlanCreatedUtc <> '2020-01-01');"));
         Assert.NotEqual(
             0,
             await fixture.ScalarAsync<int>(

@@ -1620,7 +1620,8 @@ BEGIN
     -- the average time is elapsed time divided by executions.
     WHEN MATCHED THEN
         UPDATE SET
-            StatementText = source.StatementText,
+            StatementText = CASE WHEN source.TotalElapsedTimeMs >= target.TotalElapsedTimeMs
+                THEN source.StatementText ELSE target.StatementText END,
             ExecutionCount = CASE WHEN source.TotalElapsedTimeMs >= target.TotalElapsedTimeMs
                 THEN source.ExecutionCount ELSE target.ExecutionCount END,
             TotalWorkerTimeMs = CASE WHEN source.TotalElapsedTimeMs >= target.TotalElapsedTimeMs
@@ -1631,7 +1632,8 @@ BEGIN
                 THEN source.TotalLogicalReads ELSE target.TotalLogicalReads END,
             MaxElapsedTimeMs = CASE WHEN source.MaxElapsedTimeMs > target.MaxElapsedTimeMs
                                     THEN source.MaxElapsedTimeMs ELSE target.MaxElapsedTimeMs END,
-            PlanCreatedUtc = source.PlanCreatedUtc,
+            PlanCreatedUtc = CASE WHEN source.TotalElapsedTimeMs >= target.TotalElapsedTimeMs
+                THEN source.PlanCreatedUtc ELSE target.PlanCreatedUtc END,
             CapturedUtc = @nowUtc
     WHEN NOT MATCHED THEN
         INSERT(SampleDateUtc, QueryHash, SourceDatabaseId, StatementText, ExecutionCount,
