@@ -223,6 +223,188 @@ public sealed class RefreshPayloadMetadataMergeTests
         Assert.DoesNotContain(lines, line => line.Contains("WARNING", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void Apply_DropsProfileOverrideKeyWhoseFileNameMatchesShippedScript()
+    {
+        // F1: the generated map carries no key for this script, but the
+        // generated package ships a script with the same file name under
+        // another directory. The consumer (ResolveArtifactVersionOverride)
+        // matches on file name, so the stale profile key would come back for
+        // the shipped script: it must be dropped and logged by name.
+        var profile = ProfileConfig([ArtifactEntry(SharedSourceV1, "shop/web/1.0.0")]);
+        profile.Sql.ArtifactVersionOverrides["OpenModulePlatform.Auth/2-initialize-omp-auth.sql"] = "0.0.0-stale";
+        profile.Sql.ArtifactVersionVariableOverrides["OpenModulePlatform.Auth/2-initialize-omp-auth.sql"] =
+            new Dictionary<string, string> { ["AuthVersion"] = "0.0.0-stale" };
+        var generated = ProfileConfig([ArtifactEntry(SharedSourceV2, "shop/web/2.0.0")]);
+        var shipped = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "SomeOtherDir/2-initialize-omp-auth.sql"
+        };
+        var lines = new List<string>();
+
+        Program.ApplyGeneratedPayloadMetadata(
+            profile,
+            generated,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+            lines.Add,
+            shipped);
+
+        Assert.DoesNotContain(
+            profile.Sql.ArtifactVersionOverrides.Keys,
+            key => key.Contains("2-initialize-omp-auth.sql", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(
+            profile.Sql.ArtifactVersionVariableOverrides.Keys,
+            key => key.Contains("2-initialize-omp-auth.sql", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(
+            lines,
+            line => line.Contains("Dropped profile override key", StringComparison.Ordinal)
+                && line.Contains("2-initialize-omp-auth.sql", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Apply_KeepsProfileOverrideKeyForScriptNotShipped()
+    {
+        // F1: a profile-only key that resolves to no shipped script and to no
+        // generated key survives with its value, in both maps, and is logged.
+        var profile = ProfileConfig([ArtifactEntry(SharedSourceV1, "shop/web/1.0.0")]);
+        profile.Sql.ArtifactVersionOverrides["sql/custom-kept.sql"] = "9.9.9-custom";
+        profile.Sql.ArtifactVersionVariableOverrides["sql/custom-kept.sql"] =
+            new Dictionary<string, string> { ["CustomVersion"] = "9.9.9-custom" };
+        var generated = ProfileConfig([ArtifactEntry(SharedSourceV2, "shop/web/2.0.0")]);
+        generated.Sql.ArtifactVersionOverrides["sql/example-shared.sql"] = "2.0.0-new";
+        var shipped = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "OpenModulePlatform/2-initialize-openmoduleplatform.sql"
+        };
+        var lines = new List<string>();
+
+        Program.ApplyGeneratedPayloadMetadata(
+            profile,
+            generated,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+            lines.Add,
+            shipped);
+
+        Assert.Equal("9.9.9-custom", profile.Sql.ArtifactVersionOverrides["sql/custom-kept.sql"]);
+        Assert.Equal("9.9.9-custom", profile.Sql.ArtifactVersionVariableOverrides["sql/custom-kept.sql"]["CustomVersion"]);
+        Assert.Equal("2.0.0-new", profile.Sql.ArtifactVersionOverrides["sql/example-shared.sql"]);
+        Assert.Contains(
+            lines,
+            line => line.Contains("Kept profile-only override key", StringComparison.Ordinal)
+                && line.Contains("sql/custom-kept.sql", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Apply_GeneratedOverrideKeyWinsOverProfileKeyWithOtherSlashesAndCasing()
+    {
+        // F1/F4: a profile key that names the same script as a generated key
+        // with other slashes/casing takes the generated value; the two raw
+        // keys collapse to one normalized entry.
+        var profile = ProfileConfig([ArtifactEntry(SharedSourceV1, "shop/web/1.0.0")]);
+        profile.Sql.ArtifactVersionOverrides["SQL\\EXAMPLE-SHARED.SQL"] = "1.0.0-old";
+        var generated = ProfileConfig([ArtifactEntry(SharedSourceV2, "shop/web/2.0.0")]);
+        generated.Sql.ArtifactVersionOverrides["sql/example-shared.sql"] = "2.0.0-new";
+        var lines = new List<string>();
+
+        Program.ApplyGeneratedPayloadMetadata(
+            profile,
+            generated,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+            lines.Add,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+
+        var merged = Assert.Single(profile.Sql.ArtifactVersionOverrides);
+        Assert.Equal("sql/example-shared.sql", merged.Key);
+        Assert.Equal("2.0.0-new", merged.Value);
+    }
+
+    [Fact]
+    public void Apply_CollapsesSlashVariantsToOneKey()
+    {
+        // F4: 'a\b.sql' and 'a/b.sql' name the same script under the
+        // consumer's NormalizePathForMatch rule, so they collapse to one key.
+        var profile = ProfileConfig([ArtifactEntry(SharedSourceV1, "shop/web/1.0.0")]);
+        profile.Sql.ArtifactVersionOverrides["a\\b.sql"] = "1.0.0-first";
+        profile.Sql.ArtifactVersionOverrides["a/b.sql"] = "1.0.0-second";
+        var generated = ProfileConfig([ArtifactEntry(SharedSourceV2, "shop/web/2.0.0")]);
+        var lines = new List<string>();
+
+        Program.ApplyGeneratedPayloadMetadata(
+            profile,
+            generated,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+            lines.Add,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+
+        Assert.Single(profile.Sql.ArtifactVersionOverrides);
+    }
+
+    [Fact]
+    public async Task MergeOutsidePackage_LogsEachKeptEntryOnce()
+    {
+        // F3: a host profile config outside the package is merged through the
+        // JSON file path exactly once per kept entry (the in-memory apply and
+        // the file merge used to log the same entry twice).
+        var root = Path.Join(Path.GetTempPath(), "omp-refresh-merge-" + Guid.NewGuid().ToString("N"));
+        var currentPackageRoot = Path.Join(root, "current");
+        var generatedPackageRoot = Path.Join(root, "generated");
+        Directory.CreateDirectory(currentPackageRoot);
+        Directory.CreateDirectory(Path.Join(generatedPackageRoot, "configs"));
+        Directory.CreateDirectory(Path.Join(generatedPackageRoot, "data", "global", "artifacts"));
+        Directory.CreateDirectory(Path.Join(generatedPackageRoot, "data", "global", "sql"));
+        try
+        {
+            var outsideConfigPath = Path.Join(root, "outside", "bootstrap.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(outsideConfigPath)!);
+            await File.WriteAllTextAsync(outsideConfigPath, """
+                {
+                  "artifacts": [
+                    { "source": "data/global/artifacts/example_extra__example_extra__web-app__extra__1.0.0.zip", "target": "extra/web/1.0.0" }
+                  ]
+                }
+                """);
+            await File.WriteAllTextAsync(
+                Path.Join(generatedPackageRoot, "configs", "bootstrap.local.sample.json"),
+                """
+                {
+                  "artifacts": [
+                    { "source": "data/global/artifacts/example_shop__example_app__web-app__shop__2.0.0.zip", "target": "shop/web/2.0.0" }
+                  ]
+                }
+                """);
+            await File.WriteAllTextAsync(
+                Path.Join(generatedPackageRoot, "data", "global", "sql", "setup-only.sql"),
+                "-- test script");
+
+            var currentConfig = ProfileConfig([]);
+
+            var writer = new StringWriter();
+            var previous = Console.Out;
+            Console.SetOut(writer);
+            try
+            {
+                await Program.MergeCurrentBootstrapConfigAsync(
+                    currentConfig,
+                    outsideConfigPath,
+                    currentPackageRoot,
+                    generatedPackageRoot);
+            }
+            finally
+            {
+                Console.SetOut(previous);
+            }
+
+            var matching = writer.ToString().Split(Environment.NewLine)
+                .Count(line => line.Contains("Kept profile-only artifact entry", StringComparison.Ordinal)
+                    && line.Contains(ProfileOnlySource, StringComparison.Ordinal));
+            Assert.Equal(1, matching);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     private static BootstrapConfig ProfileConfig(IReadOnlyList<ArtifactPayloadOptions> artifacts)
         => new() { Artifacts = [.. artifacts] };
 

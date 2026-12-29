@@ -604,11 +604,17 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   SQL version-override maps with the generated values, so an artifact entry that
   existed only in the host profile was lost without a message. Entries whose
   component identity (module, app, package type, target) is missing from the
-  generated list are now kept with their own override entries and logged, one
-  line per kept entry. A kept entry whose module no longer exists in the package
-  sources is still kept, with a named warning. Entries with a generated
-  counterpart are still replaced, and shared override keys still take the
-  generated values, so no old version comes back.
+  generated list are now kept and logged, one line per kept entry. A kept entry
+  whose module no longer exists in the package sources is still kept, with a
+  named warning. Entries with a generated counterpart are still replaced.
+  The generated package owns the SQL version-override keys for every script
+  it ships: a profile-only override key survives only when it resolves - under
+  the same matching rule the installer uses (normalized path, suffix, or file
+  name) - to neither a shipped script nor a generated key. Dropped and kept
+  keys are each logged by name, and slash/case variants collapse to one entry
+  with the generated value winning, so no stale version comes back through a
+  file-name twin or a retired script. Each kept or dropped entry is logged
+  once per config file.
 
 - **Shared scripts accept Unix absolute platform roots.** `Get-OmpPlatformFullPath`
   in `scripts/omp/validate-component-versions.helpers.ps1` rejected every path

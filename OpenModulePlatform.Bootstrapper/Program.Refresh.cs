@@ -457,7 +457,7 @@ internal static partial class Program
         }
     }
 
-    private static async Task MergeCurrentBootstrapConfigAsync(
+    internal static async Task MergeCurrentBootstrapConfigAsync(
         BootstrapConfig currentConfig,
         string currentConfigPath,
         string currentPackageRoot,
@@ -466,6 +466,7 @@ internal static partial class Program
         var generatedTemplateConfigPath = ResolveGeneratedTemplateConfigPath(generatedPackageRoot);
         var generatedConfig = await ReadJsonAsync<BootstrapConfig>(generatedTemplateConfigPath);
         var packageSourceModuleKeys = CollectPackageSourceModuleKeys(generatedPackageRoot, generatedConfig);
+        var generatedPackageSqlScripts = CollectGeneratedPackageSqlScriptKeys(generatedPackageRoot);
         var currentConfigRoot = Path.Join(currentPackageRoot, "configs");
         // Sample templates are never operative configs: merging one would
         // round-trip it through BootstrapConfig (stamping the build machine's
@@ -495,15 +496,6 @@ internal static partial class Program
         var wroteAnyConfig = false;
         foreach (var configPath in configsToMerge)
         {
-            var profileConfig = string.Equals(
-                Path.GetFullPath(configPath),
-                Path.GetFullPath(currentConfigPath),
-                StringComparison.OrdinalIgnoreCase)
-                    ? currentConfig
-                    : await ReadJsonAsync<BootstrapConfig>(configPath);
-
-            ApplyGeneratedPayloadMetadata(profileConfig, generatedConfig, packageSourceModuleKeys);
-            var json = JsonSerializer.Serialize(profileConfig, JsonOptions);
             var fullConfigPath = Path.GetFullPath(configPath);
 
             // A host-profile config outside the package root is the operative
@@ -516,14 +508,26 @@ internal static partial class Program
             // the original JSON - a full BootstrapConfig round-trip would
             // drop properties the model does not carry (schema, profile
             // metadata). It gets no copy inside the generated package, where
-            // the fallback path is the sample template.
+            // the fallback path is the sample template. This branch merges
+            // straight into the file (logging each entry once); the in-memory
+            // apply below is only for configs written into the package.
             if (!IsSameOrParentPath(currentPackageRoot, fullConfigPath))
             {
-                await WriteGeneratedPayloadMetadataIntoJsonFileAsync(fullConfigPath, generatedConfig, packageSourceModuleKeys);
+                await WriteGeneratedPayloadMetadataIntoJsonFileAsync(fullConfigPath, generatedConfig, packageSourceModuleKeys, generatedPackageSqlScripts: generatedPackageSqlScripts);
                 Console.WriteLine($"Updated host profile config with generated artifact versions: {fullConfigPath}");
                 wroteAnyConfig = true;
                 continue;
             }
+
+            var profileConfig = string.Equals(
+                fullConfigPath,
+                Path.GetFullPath(currentConfigPath),
+                StringComparison.OrdinalIgnoreCase)
+                    ? currentConfig
+                    : await ReadJsonAsync<BootstrapConfig>(configPath);
+
+            ApplyGeneratedPayloadMetadata(profileConfig, generatedConfig, packageSourceModuleKeys, generatedPackageSqlScripts: generatedPackageSqlScripts);
+            var json = JsonSerializer.Serialize(profileConfig, JsonOptions);
 
             var generatedConfigPath = ResolveGeneratedCurrentConfigPath(
                 configPath,
@@ -740,7 +744,8 @@ internal static partial class Program
         string configPath,
         BootstrapConfig generatedConfig,
         IReadOnlySet<string>? packageSourceModuleKeys = null,
-        Action<string>? logLine = null)
+        Action<string>? logLine = null,
+        IReadOnlySet<string>? generatedPackageSqlScripts = null)
     {
         // Same field set as ApplyGeneratedPayloadMetadata, but merged into the
         // original JSON document so hand-maintained properties survive.
@@ -770,7 +775,8 @@ internal static partial class Program
             profileVariableOverrides,
             generatedConfig,
             packageSourceModuleKeys,
-            logLine);
+            logLine,
+            generatedPackageSqlScripts);
 
         originalNode["artifacts"] = JsonSerializer.SerializeToNode(merged.Artifacts, JsonOptions);
         sqlNode["artifactVersionOverrides"] = JsonSerializer.SerializeToNode(merged.ArtifactVersionOverrides, JsonOptions);
@@ -796,7 +802,8 @@ internal static partial class Program
         BootstrapConfig profileConfig,
         BootstrapConfig generatedConfig,
         IReadOnlySet<string>? packageSourceModuleKeys = null,
-        Action<string>? logLine = null)
+        Action<string>? logLine = null,
+        IReadOnlySet<string>? generatedPackageSqlScripts = null)
     {
         logLine ??= Console.WriteLine;
         packageSourceModuleKeys ??= ResolveConfiguredModuleKeys(generatedConfig);
@@ -806,7 +813,8 @@ internal static partial class Program
             profileConfig.Sql.ArtifactVersionVariableOverrides,
             generatedConfig,
             packageSourceModuleKeys,
-            logLine);
+            logLine,
+            generatedPackageSqlScripts);
         profileConfig.Artifacts = merged.Artifacts;
         profileConfig.Sql.ArtifactVersionOverrides = merged.ArtifactVersionOverrides;
         profileConfig.Sql.ArtifactVersionVariableOverrides = merged.ArtifactVersionVariableOverrides;

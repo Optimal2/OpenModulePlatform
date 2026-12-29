@@ -2837,6 +2837,20 @@ END
             _ => $"DECLARE @BootstrapPortalAdminPrincipalType nvarchar(50) = {principalTypeLiteral};");
     }
 
+    // The single matching rule for SQL version-override keys, shared by the
+    // installer SQL preprocess step and the installer-package refresh merge:
+    // a key matches a script by normalized full path, by path suffix, or by
+    // file name. Both inputs must already be normalized with
+    // NormalizePathForMatch (backslashes to forward slashes, trimmed).
+    internal static bool OverrideKeyMatchesScript(string normalizedScriptRelativePath, string normalizedKey)
+    {
+        var keyFileName = Path.GetFileName(normalizedKey);
+        return normalizedScriptRelativePath.Equals(normalizedKey, StringComparison.OrdinalIgnoreCase)
+            || normalizedScriptRelativePath.EndsWith("/" + normalizedKey, StringComparison.OrdinalIgnoreCase)
+            || Path.GetFileName(normalizedScriptRelativePath).Equals(normalizedKey, StringComparison.OrdinalIgnoreCase)
+            || Path.GetFileName(normalizedScriptRelativePath).Equals(keyFileName, StringComparison.OrdinalIgnoreCase);
+    }
+
     internal static string? ResolveArtifactVersionOverride(
         SqlBootstrapOptions options,
         string scriptPath,
@@ -2850,12 +2864,7 @@ END
         var relative = NormalizeScriptPathForOverrideMatch(scriptPath, payloadRoot);
         foreach (var item in options.ArtifactVersionOverrides)
         {
-            var key = NormalizePathForMatch(item.Key);
-            var keyFileName = Path.GetFileName(key);
-            if (relative.Equals(key, StringComparison.OrdinalIgnoreCase)
-                || relative.EndsWith("/" + key, StringComparison.OrdinalIgnoreCase)
-                || Path.GetFileName(relative).Equals(key, StringComparison.OrdinalIgnoreCase)
-                || Path.GetFileName(relative).Equals(keyFileName, StringComparison.OrdinalIgnoreCase))
+            if (OverrideKeyMatchesScript(relative, NormalizePathForMatch(item.Key)))
             {
                 return item.Value;
             }
@@ -2877,12 +2886,7 @@ END
         var relative = NormalizeScriptPathForOverrideMatch(scriptPath, payloadRoot);
         foreach (var item in options.ArtifactVersionVariableOverrides)
         {
-            var key = NormalizePathForMatch(item.Key);
-            var keyFileName = Path.GetFileName(key);
-            if (relative.Equals(key, StringComparison.OrdinalIgnoreCase)
-                || relative.EndsWith("/" + key, StringComparison.OrdinalIgnoreCase)
-                || Path.GetFileName(relative).Equals(key, StringComparison.OrdinalIgnoreCase)
-                || Path.GetFileName(relative).Equals(keyFileName, StringComparison.OrdinalIgnoreCase))
+            if (OverrideKeyMatchesScript(relative, NormalizePathForMatch(item.Key)))
             {
                 return item.Value;
             }

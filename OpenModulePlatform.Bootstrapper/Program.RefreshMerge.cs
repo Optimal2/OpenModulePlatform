@@ -30,19 +30,25 @@ internal static partial class Program
     // no comparable identity: it is matched by exact Source comparison only and
     // is otherwise always kept, never silently dropped.
     //
-    // The two SQL maps need no identity of their own. Their keys are SQL script
-    // paths matched by ResolveArtifactVersionOverride /
-    // ResolveArtifactVersionVariableOverrides (InstallationEngine.Sql.cs), not
-    // artifact identities, so a stale version can only come back through a key
-    // the generated maps also carry. The merge therefore lets the generated maps
-    // win on every shared key and keeps profile-only keys untouched.
+    // The two SQL maps need no artifact identity of their own. Their keys are
+    // SQL script paths matched by ResolveArtifactVersionOverride /
+    // ResolveArtifactVersionVariableOverrides (InstallationEngine.Sql.cs),
+    // which compare on normalized full path, path suffix, or file name - not
+    // on artifact identity. The generated package therefore owns the override
+    // keys for every SQL script it ships: a profile-only key survives only
+    // when it resolves (under that same matching rule) to neither a shipped
+    // script nor a generated key, so no stale version can come back through a
+    // file-name twin or a dropped generated key. Keys are compared after
+    // NormalizePathForMatch, so slash/case variants collapse to one entry
+    // with the generated value winning.
     internal static MergedPayloadMetadata MergePayloadMetadata(
         IReadOnlyList<ArtifactPayloadOptions> profileArtifacts,
         IReadOnlyDictionary<string, string> profileOverrides,
         IReadOnlyDictionary<string, Dictionary<string, string>> profileVariableOverrides,
         BootstrapConfig generatedConfig,
         IReadOnlySet<string> packageSourceModuleKeys,
-        Action<string> logLine)
+        Action<string> logLine,
+        IReadOnlySet<string>? generatedPackageSqlScripts = null)
     {
         var generatedSlots = new List<ConfiguredArtifactIdentity>();
         var generatedSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -82,32 +88,72 @@ internal static partial class Program
             }
         }
 
-        // Generated values win on shared keys, so no old version comes back for a
-        // replaced entry; keys only the profile carries survive untouched. Key
-        // comparison is case-insensitive, matching the override consumers.
-        var mergedOverrides = new Dictionary<string, string>(
+        // The generated package owns the override keys for every SQL script it
+        // ships. Generated seed keys win on every shared key (compared after
+        // NormalizePathForMatch, so slash/case variants collapse to one
+        // entry); a profile-only key survives only when it resolves - under
+        // the consumer's own OverrideKeyMatchesScript rule - to neither a
+        // shipped script nor a generated key. Anything else is dropped and
+        // logged by name, so a stale version cannot come back for a script
+        // the generator stopped writing an override for.
+        var shippedScripts = generatedPackageSqlScripts
+            ?? (IReadOnlySet<string>)new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var mergedOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        MergeProfileOverrideMap(
+            mergedOverrides,
             generatedConfig.Sql.ArtifactVersionOverrides,
-            StringComparer.OrdinalIgnoreCase);
-        foreach (var (key, value) in profileOverrides)
-        {
-            if (!mergedOverrides.ContainsKey(key))
-            {
-                mergedOverrides[key] = value;
-            }
-        }
+            profileOverrides,
+            shippedScripts,
+            logLine);
 
-        var mergedVariableOverrides = new Dictionary<string, Dictionary<string, string>>(
+        var mergedVariableOverrides = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+        MergeProfileOverrideMap(
+            mergedVariableOverrides,
             generatedConfig.Sql.ArtifactVersionVariableOverrides,
-            StringComparer.OrdinalIgnoreCase);
-        foreach (var (key, value) in profileVariableOverrides)
-        {
-            if (!mergedVariableOverrides.ContainsKey(key))
-            {
-                mergedVariableOverrides[key] = value;
-            }
-        }
+            profileVariableOverrides,
+            shippedScripts,
+            logLine);
 
         return new MergedPayloadMetadata(mergedArtifacts, mergedOverrides, mergedVariableOverrides);
+    }
+
+    private static void MergeProfileOverrideMap<TValue>(
+        Dictionary<string, TValue> merged,
+        IReadOnlyDictionary<string, TValue> generatedMap,
+        IReadOnlyDictionary<string, TValue> profileMap,
+        IReadOnlySet<string> shippedScripts,
+        Action<string> logLine)
+    {
+        var generatedKeys = generatedMap.Keys.Select(NormalizePathForMatch).ToList();
+        foreach (var (generatedKey, value) in generatedMap)
+        {
+            merged[NormalizePathForMatch(generatedKey)] = value;
+        }
+
+        foreach (var (key, value) in profileMap)
+        {
+            var normalizedKey = NormalizePathForMatch(key);
+            if (generatedKeys.Any(generatedKey => OverrideKeyMatchesScript(generatedKey, normalizedKey)))
+            {
+                logLine($"Dropped profile override key '{key}': the generated package already carries that key.");
+                continue;
+            }
+
+            if (shippedScripts.Any(shipped => OverrideKeyMatchesScript(shipped, normalizedKey)))
+            {
+                logLine($"Dropped profile override key '{key}': the package ships that script.");
+                continue;
+            }
+
+            if (merged.ContainsKey(normalizedKey))
+            {
+                logLine($"Dropped duplicate profile override key '{key}': it names the same script.");
+                continue;
+            }
+
+            merged[normalizedKey] = value;
+            logLine($"Kept profile-only override key '{key}'.");
+        }
     }
 
     private static bool IsSupersededByGeneratedEntry(
@@ -127,6 +173,31 @@ internal static partial class Program
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Collects the SQL scripts the generated package ships, as paths relative
+    /// to its SQL root (data/global/sql), normalized with the consumer's
+    /// NormalizePathForMatch rule. The refresh merge uses this set to decide
+    /// which profile-only override keys must go: a key that resolves to a
+    /// shipped script under the consumer's own matching rule would otherwise
+    /// reintroduce an old version for that script.
+    /// </summary>
+    internal static HashSet<string> CollectGeneratedPackageSqlScriptKeys(string generatedPackageRoot)
+    {
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var sqlRoot = Path.Join(generatedPackageRoot, "data", "global", "sql");
+        if (!Directory.Exists(sqlRoot))
+        {
+            return keys;
+        }
+
+        foreach (var file in Directory.EnumerateFiles(sqlRoot, "*.sql", SearchOption.AllDirectories))
+        {
+            keys.Add(NormalizePathForMatch(Path.GetRelativePath(sqlRoot, file)));
+        }
+
+        return keys;
     }
 
     /// <summary>
