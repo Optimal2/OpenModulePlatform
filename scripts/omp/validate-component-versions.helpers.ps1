@@ -633,7 +633,7 @@ function Get-ProjectReferences {
     $projectReferenceMatches = [System.Text.RegularExpressions.Regex]::Matches($csprojText, '<ProjectReference\s+Include="([^"]+)"')
     foreach ($match in $projectReferenceMatches) {
         $includePath = $match.Groups[1].Value
-        $resolvedRefPath = [System.IO.Path]::GetFullPath((Join-Path $csprojDir $includePath))
+        $resolvedRefPath = Resolve-RepositoryPath -Path $includePath -BasePath $csprojDir
         if (Test-Path -LiteralPath $resolvedRefPath -PathType Leaf) {
             $refDir = [System.IO.Path]::GetFullPath((Split-Path -Parent $resolvedRefPath))
             if (-not $referencedDirs.Contains($refDir)) {

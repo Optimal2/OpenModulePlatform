@@ -291,6 +291,37 @@ Describe 'shared source gate' {
         finally { Remove-ProvenanceConsumer -Consumer $consumer }
     }
 
+    It 'Judges the platform checkout that OMP_PLATFORM_ROOT selects, not the sibling' {
+        # The build compiles against the selected checkout, so that is the one that must be clean.
+        $consumer = Copy-ProvenanceConsumer -Template $script:consumerTemplate
+        $previous = $env:OMP_PLATFORM_ROOT
+        try {
+            $manifestPath = Join-Path $consumer.Root 'omp-components.json'
+            [System.IO.File]::WriteAllText($manifestPath,
+                [System.IO.File]::ReadAllText($manifestPath).Replace('"provenance-sibling"', '"openmoduleplatform"'))
+            $selected = Join-Path $consumer.Parent 'SelectedPlatform'
+            Copy-Item -LiteralPath $consumer.Sibling -Destination $selected -Recurse -Force
+            [System.IO.File]::AppendAllText((Join-Path $selected 'SharedProject/shared.txt'), 'uncommitted')
+            $env:OMP_PLATFORM_ROOT = $selected
+
+            $result = Invoke-ChildScript -ScriptPath $script:ObjectBuilderScript -Arguments @(
+                '-RepositoryRoot', $consumer.Root,
+                '-OutputRoot', (Join-Path $consumer.Parent 'objects'),
+                '-ComponentKey', 'provenance-app',
+                '-SourceCommitSha', 'fixture',
+                '-EnforceCleanSharedSources')
+
+            $result.ExitCode | Should -Not -Be 0
+            $output = $result.Output -replace '\s', ''
+            $output | Should -Match 'dirtysourcetree'
+            $output | Should -Match 'SelectedPlatform'
+        }
+        finally {
+            $env:OMP_PLATFORM_ROOT = $previous
+            Remove-ProvenanceConsumer -Consumer $consumer
+        }
+    }
+
     It 'Neither gates nor stamps a dirty sibling that a built component does not consume' {
         $consumer = Copy-ProvenanceConsumer -Template $script:consumerTemplate -DirtySibling
         $report = Join-Path $consumer.Parent 'shared-sources.json'

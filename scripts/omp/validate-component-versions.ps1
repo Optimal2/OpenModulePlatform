@@ -798,7 +798,7 @@ function Get-ProjectPackageReferenceClosure {
     transitive ProjectReference closure. XML or project read failures and
     references to missing projects are validation errors, never an empty
     dependency answer. Not judged here: a reference with an MSBuild expression
-    or wildcard, a missing file behind an Exists() condition, and a missing
+    or wildcard, a missing file whose condition is Exists() on itself, and a missing
     file outside the repository (Check 14 covers sibling repositories).
     #>
     param(
@@ -855,14 +855,22 @@ function Get-ProjectPackageReferenceClosure {
                     continue
                 }
 
-                $referencedProject = [System.IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $currentProject) $include))
+                $projectFolder = Split-Path -Parent $currentProject
+                $referencedProject = Resolve-RepositoryPath -Path $include -BasePath $projectFolder
                 if (Test-Path -LiteralPath $referencedProject -PathType Leaf) {
                     $pendingProjects.Push($referencedProject)
                     continue
                 }
 
-                $isOptional = @($projectReference.SelectNodes('ancestor-or-self::*/@Condition') |
-                        Where-Object { $_.Value -match '(?i)(?<!!\s*)\bExists\s*\(' }).Count -gt 0
+                # Optional only when a whole condition asks whether this very file exists.
+                $isOptional = $false
+                foreach ($condition in @($projectReference.SelectNodes('ancestor-or-self::*/@Condition'))) {
+                    $existsMatch = [System.Text.RegularExpressions.Regex]::Match($condition.Value, "(?i)^\s*Exists\s*\(\s*'([^'`$@%]+)'\s*\)\s*$")
+                    if ($existsMatch.Success -and
+                        [string]::Equals((Resolve-RepositoryPath -Path $existsMatch.Groups[1].Value -BasePath $projectFolder), $referencedProject, [StringComparison]::OrdinalIgnoreCase)) {
+                        $isOptional = $true
+                    }
+                }
                 if (-not $isOptional -and $referencedProject.StartsWith($repositoryPrefix, [StringComparison]::OrdinalIgnoreCase)) {
                     Add-ValidationError -Errors $Errors -Message "The Directory.Packages.props check for component '$ComponentKey' could not run: '$currentProject' references the project '$referencedProject', which does not exist."
                     return $null

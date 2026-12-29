@@ -185,6 +185,16 @@ finally {
         @($dotnetArguments | Where-Object { $_ -like '-p:OpenModulePlatformRoot=*' }).Count | Should -Be 0
     }
 
+    It 'builds a platform that is named explicitly, also when the environment variables disagree' {
+        # build-omp-objects.ps1 passes its own repository as -OmpRepositoryRoot.
+        $worktree = Join-Path $workRoot 'platform-worktree'
+        New-PublishFixture -Root $worktree
+        $env:OMP_PLATFORM_ROOT = $platform
+        $env:OpenModulePlatformRoot = $consumer
+
+        { Invoke-PublishFixture -Repository $worktree -Platform $worktree -Output $output } | Should -Not -Throw
+    }
+
     It 'refuses two environment variables that name different checkouts' {
         $other = Join-Path $workRoot 'other-platform'
         New-PublishFixture -Root $other

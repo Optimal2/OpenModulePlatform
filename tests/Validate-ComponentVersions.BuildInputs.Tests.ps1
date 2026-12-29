@@ -178,6 +178,8 @@ Describe 'Check 13 watches repository-wide .NET build inputs' {
     It 'Fails when a referenced project is missing in the repository<Suffix>' -ForEach @(
         @{ Suffix = ''; Condition = '' }
         @{ Suffix = ', also behind a condition on the configuration'; Condition = "'`$(Configuration)' == 'Release'" }
+        @{ Suffix = ', also when another file exists'; Condition = "Exists('TestApp.csproj')" }
+        @{ Suffix = ', also when its existence is not the whole condition'; Condition = "Exists('..\Library\Library.csproj') Or '`$(Configuration)' == 'Release'" }
     ) {
         if ($Condition -ne '') {
             $projectPath = Join-Path $script:repoRoot 'TestApp\TestApp.csproj'
@@ -193,6 +195,20 @@ Describe 'Check 13 watches repository-wide .NET build inputs' {
 
         $result.ExitCode | Should -Not -Be 0
         ($result.Output -replace '\s', '') | Should -Match "component'test_app'.*referencestheproject.*Library\.csproj.*doesnotexist"
+    }
+
+    It 'Follows a reference with an absolute path' {
+        $projectPath = Join-Path $script:repoRoot 'TestApp\TestApp.csproj'
+        [System.IO.File]::WriteAllText($projectPath, [System.IO.File]::ReadAllText($projectPath).Replace(
+                '..\Library\Library.csproj', (Join-Path $script:repoRoot 'Library\Library.csproj')))
+        Complete-BuildInputCommit -RootPath $script:repoRoot -Message 'Use an absolute reference'
+        $baseCommit = (& git -C $script:repoRoot rev-parse HEAD).Trim()
+        Update-CentralPackageVersion -RootPath $script:repoRoot -PackageId 'Transitive.Library' -Version '1.0.1'
+
+        $result = Invoke-ValidatorWithOutput -ValidatorPath $script:repo.ValidatorPath -BaseCommit $baseCommit
+
+        $result.ExitCode | Should -Not -Be 0
+        $result.Output | Should -Match 'Directory\.Packages\.props \(Transitive\.Library\)'
     }
 
     It 'Accepts a missing reference that is <Name>' -ForEach @(

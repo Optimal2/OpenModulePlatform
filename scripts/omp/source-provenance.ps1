@@ -144,7 +144,7 @@ function Get-ProvenanceChangedPaths {
         $folder = $ignoredFolder
         while ((ConvertTo-OmpRepositoryRelativePath -RepositoryRoot $RepositoryRoot -FullPath $folder) -ne '') {
             if ((Test-Path -LiteralPath $folder -PathType Container) -and
-                @(Get-ChildItem -LiteralPath $folder -Filter '*.*proj' -File).Count -gt 0) {
+                @(Get-ChildItem -LiteralPath $folder -Filter '*.*proj' -File -Force).Count -gt 0) {
                 $ignoredFolder = ''
                 break
             }
@@ -446,13 +446,17 @@ function Get-OmpSharedSourceRoots {
         component. Each entry also lists its Dependencies (projectPath plus
         consumers), so a build can judge only the project folders a published
         component compiles against, the way Check 14 does per projectPath.
+        -PlatformRoot is the checkout the build selected for the platform. It
+        is used for the platform's own dependencies, so the checkout that is
+        verified is the one that is compiled against.
         The consumer's own root is never returned. Returns an
         empty array when the manifest is missing or declares no shared
         dependencies.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$RepositoryRoot,
-        [string]$ExplicitRoot = ''
+        [string]$ExplicitRoot = '',
+        [string]$PlatformRoot = ''
     )
 
     $root = [System.IO.Path]::GetFullPath($RepositoryRoot)
@@ -470,6 +474,10 @@ function Get-OmpSharedSourceRoots {
     $byRoot = [ordered]@{}
     foreach ($dependency in @($property.Value)) {
         $siblingRoot = $ExplicitRoot
+        $dependencyKey = $dependency.PSObject.Properties['repositoryKey']
+        if ([string]::IsNullOrWhiteSpace($siblingRoot) -and $null -ne $dependencyKey -and [string]$dependencyKey.Value -eq 'openmoduleplatform') {
+            $siblingRoot = $PlatformRoot
+        }
         if ([string]::IsNullOrWhiteSpace($siblingRoot)) {
             $siblingRoot = $env:OpenModulePlatformRoot
         }

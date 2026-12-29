@@ -170,6 +170,7 @@ Describe 'export-universal-package.ps1 gates' {
         $folder = Join-Path $web 'Web\wwwroot'
         $null = New-Item -ItemType Directory -Path (Join-Path $web 'Web')
         [System.IO.File]::WriteAllText((Join-Path $web 'Web\Web.csproj'), '<Project />')
+        [System.IO.File]::SetAttributes((Join-Path $web 'Web\Web.csproj'), [System.IO.FileAttributes]::Hidden)
         $null = Invoke-ProvenanceGit -Root $web -Arguments @('add', '-A')
         $null = Invoke-ProvenanceGit -Root $web -Arguments @('-c', 'user.name=Export Fixture', '-c', 'user.email=export-fixture@example.local',
             '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'add a project')

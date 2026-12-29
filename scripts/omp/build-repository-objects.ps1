@@ -168,9 +168,12 @@ function Find-OmpRepositoryRoot {
     )
 
     $packagingScript = 'scripts\deployment\new-omp-artifact-package.ps1'
-    if ([string]::IsNullOrWhiteSpace($ConfiguredRoot) -and
-        (Test-Path -LiteralPath (Join-Path $CurrentRepositoryRoot $packagingScript) -PathType Leaf)) {
-        return $CurrentRepositoryRoot
+    if (Test-Path -LiteralPath (Join-Path $CurrentRepositoryRoot $packagingScript) -PathType Leaf) {
+        $currentRoot = Get-BuildRepositoryFinalPath -Path $CurrentRepositoryRoot -BasePath $CurrentRepositoryRoot
+        if ([string]::IsNullOrWhiteSpace($ConfiguredRoot) -or
+            [string]::Equals($currentRoot, (Resolve-PathFromBase -Path $ConfiguredRoot -BasePath $CurrentRepositoryRoot).TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase)) {
+            return $currentRoot
+        }
     }
 
     if (-not [string]::IsNullOrWhiteSpace($env:OMP_PLATFORM_ROOT) -and
@@ -1197,7 +1200,7 @@ if ([string]::IsNullOrWhiteSpace($SourceCommitSha)) {
 # its state neither blocks the build nor is stamped (PR review, 2026-09-29).
 $componentSharedSources = @{}
 $usedSharedSources = [ordered]@{}
-$sharedSourceRoots = @(Get-OmpSharedSourceRoots -RepositoryRoot $repositoryRoot -ExplicitRoot $OmpRepositoryRoot)
+$sharedSourceRoots = @(Get-OmpSharedSourceRoots -RepositoryRoot $repositoryRoot -ExplicitRoot $OmpRepositoryRoot -PlatformRoot $ompRoot)
 if ($sharedSourceRoots.Count -gt 0) {
     foreach ($component in $selectedComponents) {
         if (-not (Test-ComponentBuiltFromSource -Component $component -RepositoryRoot $repositoryRoot -ArtifactsRoot $artifactsRoot -BuildArtifacts:$BuildArtifacts)) {
