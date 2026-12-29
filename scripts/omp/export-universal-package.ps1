@@ -647,7 +647,12 @@ if (-not [string]::IsNullOrWhiteSpace($OutputPath) -and (Test-Path -LiteralPath 
 }
 # Fail fast on a dirty source tree, before creating any package objects: the
 # same version must never leave with different content and no trace of it.
-$sourceProvenance = Assert-OmpSourceTreeClean -RepositoryRoot $repositoryRoot -AllowDirtySource:$AllowDirtySource
+# Packages from earlier exports to the same folder are not source.
+$packageFolder = Join-Path $repositoryRoot 'artifacts\universal-packages'
+if (-not [string]::IsNullOrWhiteSpace($OutputPath)) {
+    $packageFolder = Split-Path -Parent ([System.IO.Path]::GetFullPath($OutputPath))
+}
+$sourceProvenance = Assert-OmpSourceTreeClean -RepositoryRoot $repositoryRoot -PackageFolder $packageFolder -AllowDirtySource:$AllowDirtySource
 # Validate before creating any package objects, including reuse of existing artifacts.
 $global:LASTEXITCODE = 0
 & (Join-Path $scriptDirectory 'validate-module-definitions.ps1') -RepositoryRoot $repositoryRoot

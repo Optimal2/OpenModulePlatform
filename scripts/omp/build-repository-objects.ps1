@@ -106,7 +106,13 @@ function Get-BuildRepositoryFinalPath {
     $full = Resolve-PathFromBase -Path $Path -BasePath $BasePath
     # Resolve direct link aliases even when Add-Type is unavailable in a restricted child process.
     for ($linkHop = 0; $linkHop -lt 10; $linkHop++) {
-        $item = Get-Item -LiteralPath $full -Force
+        $item = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
+        if ($null -eq $item) {
+            if ($linkHop -gt 0) {
+                throw "'$Path' links to '$full', which does not exist."
+            }
+            throw "Folder '$full' does not exist."
+        }
         $targetProperty = $item.PSObject.Properties['Target']
         if ($null -eq $targetProperty) {
             break
@@ -141,47 +147,67 @@ function Get-BuildRepositoryFinalPath {
 }
 
 function Find-OmpRepositoryRoot {
+    <#
+    .SYNOPSIS
+        Returns the OpenModulePlatform checkout whose packaging script is used.
+    .DESCRIPTION
+        Order: -OmpRepositoryRoot, then the repository being built when it is
+        the platform itself, then OMP_PLATFORM_ROOT, OpenModulePlatformRoot and
+        the sibling checkout. The platform always packages itself, so a build
+        in a second checkout or worktree does not use another commit's script.
+
+        For a consumer the rules are those of resolve-platform-root.ps1: a root
+        that is named but is not a platform checkout is an error, and so are two
+        environment variables that name different checkouts. The rules are
+        repeated here because this script also runs without the shared helpers.
+        Relative values are anchored at the repository being built.
+    #>
     param(
         [string]$ConfiguredRoot,
         [string]$CurrentRepositoryRoot
     )
 
-    $candidates = @()
-    if (-not [string]::IsNullOrWhiteSpace($ConfiguredRoot)) {
-        $candidates += $ConfiguredRoot
+    $packagingScript = 'scripts\deployment\new-omp-artifact-package.ps1'
+    if ([string]::IsNullOrWhiteSpace($ConfiguredRoot) -and
+        (Test-Path -LiteralPath (Join-Path $CurrentRepositoryRoot $packagingScript) -PathType Leaf)) {
+        return $CurrentRepositoryRoot
     }
 
-    # A direct run honours the same platform-root precedence as
-    # resolve-platform-root.ps1: the explicit parameter wins, then
-    # OMP_PLATFORM_ROOT, then OpenModulePlatformRoot, then the current
-    # repository when it is the platform, then the sibling checkout.
-    # resolve-platform-root.ps1 itself cannot be dot-sourced side-effect
-    # free (it resolves and throws on load), so the ordering is mirrored here
-    # over candidates that still prove they are a platform checkout through
-    # the marker file below. Relative values stay anchored at the current
-    # repository root, the same way Get-OmpPlatformFullPath anchors them at
-    # the consumer root.
-    if (-not [string]::IsNullOrWhiteSpace($env:OMP_PLATFORM_ROOT)) {
-        $candidates += $env:OMP_PLATFORM_ROOT
-    }
-    if (-not [string]::IsNullOrWhiteSpace($env:OpenModulePlatformRoot)) {
-        $candidates += $env:OpenModulePlatformRoot
-    }
-
-    $candidates += $CurrentRepositoryRoot
-    $parent = Split-Path -Parent $CurrentRepositoryRoot
-    if (-not [string]::IsNullOrWhiteSpace($parent)) {
-        $candidates += (Join-Path $parent 'OpenModulePlatform')
-    }
-
-    foreach ($candidate in $candidates) {
-        $resolved = Resolve-PathFromBase -Path $candidate -BasePath $CurrentRepositoryRoot
-        if (Test-Path -LiteralPath (Join-Path $resolved 'scripts\deployment\new-omp-artifact-package.ps1') -PathType Leaf) {
-            return $resolved
+    if (-not [string]::IsNullOrWhiteSpace($env:OMP_PLATFORM_ROOT) -and
+        -not [string]::IsNullOrWhiteSpace($env:OpenModulePlatformRoot)) {
+        $ompRootPath = Get-BuildRepositoryFinalPath -Path $env:OMP_PLATFORM_ROOT -BasePath $CurrentRepositoryRoot
+        $buildRootPath = Get-BuildRepositoryFinalPath -Path $env:OpenModulePlatformRoot -BasePath $CurrentRepositoryRoot
+        if (-not [string]::Equals($ompRootPath, $buildRootPath, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "OMP_PLATFORM_ROOT and OpenModulePlatformRoot name different platform checkouts. OMP_PLATFORM_ROOT='$ompRootPath'; OpenModulePlatformRoot='$buildRootPath'. Set both to the same checkout, or clear one."
         }
     }
 
-    throw 'Could not locate an OpenModulePlatform repository with scripts\deployment\new-omp-artifact-package.ps1.'
+    $namedRoots = @(
+        @{ Source = '-OmpRepositoryRoot'; Path = $ConfiguredRoot },
+        @{ Source = 'OMP_PLATFORM_ROOT'; Path = $env:OMP_PLATFORM_ROOT },
+        @{ Source = 'OpenModulePlatformRoot'; Path = $env:OpenModulePlatformRoot }
+    )
+    foreach ($namedRoot in $namedRoots) {
+        if ([string]::IsNullOrWhiteSpace($namedRoot.Path)) {
+            continue
+        }
+
+        $resolved = Resolve-PathFromBase -Path $namedRoot.Path -BasePath $CurrentRepositoryRoot
+        if (-not (Test-Path -LiteralPath (Join-Path $resolved $packagingScript) -PathType Leaf)) {
+            throw "The OpenModulePlatform root named by $($namedRoot.Source) is not a platform checkout: '$resolved' does not contain $packagingScript."
+        }
+        return $resolved
+    }
+
+    $parent = Split-Path -Parent $CurrentRepositoryRoot
+    if (-not [string]::IsNullOrWhiteSpace($parent)) {
+        $sibling = Join-Path $parent 'OpenModulePlatform'
+        if (Test-Path -LiteralPath (Join-Path $sibling $packagingScript) -PathType Leaf) {
+            return $sibling
+        }
+    }
+
+    throw "Could not locate an OpenModulePlatform repository with $packagingScript."
 }
 
 function Get-JsonPropertyValue {
@@ -504,11 +530,17 @@ function Merge-ComponentConfigurationMappings {
     # and NormalizeRelativeDeploymentPath in ArtifactPackageExtractor: trim,
     # unify '\' and '/', drop empty segments (so 'config//x.json' folds to
     # 'config/x.json'), and compare case-insensitively (OrdinalIgnoreCase),
-    # exactly like the duplicate detection on both sides of the package.
+    # exactly like the duplicate detection on both sides of the package. The
+    # same paths are refused as well ('.', '..' and ':'), here with the
+    # component named, so './x.json' never passes for another file than 'x.json'.
     $normalizeRelativePath = {
         param([string]$Value)
         $unified = $Value.Trim().Replace('\', '/').Trim('/')
-        return ($unified.Split('/', [System.StringSplitOptions]::RemoveEmptyEntries) -join '/')
+        $segments = $unified.Split('/', [System.StringSplitOptions]::RemoveEmptyEntries)
+        if ($unified.Contains(':') -or $segments -contains '.' -or $segments -contains '..') {
+            throw "Configuration mapping for component '$ComponentKey' must stay inside the package, without '.', '..' or ':': $Value"
+        }
+        return ($segments -join '/')
     }
 
     $merged = [System.Collections.Generic.List[string]]::new()

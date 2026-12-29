@@ -228,6 +228,19 @@ Describe 'Artifact configuration mapping merge' {
         $message | Should -Match 'appsettings\.json'
     }
 
+    It 'Names the component when a <Source> mapping uses the path <Path>' -ForEach @(
+        @{ Source = 'manifest'; Path = './config/site.json' }
+        @{ Source = 'caller'; Path = './config/site.json' }
+        @{ Source = 'caller'; Path = 'config\..\site.json' }
+        @{ Source = 'caller'; Path = 'C:\config\site.json' }
+    ) {
+        $mappings = @{ ManifestMappings = @('config/site.json=C:\x\site.json'); CallerMappings = @() }
+        $mappings["$($Source)Mappings"] = @("$Path=C:\y\site.json")
+
+        { Merge-ComponentConfigurationMappings -ComponentKey 'fake-web' @mappings } |
+            Should -Throw "*component 'fake-web'*must stay inside the package*"
+    }
+
     It 'Builds one package entry from merged mappings and the extractor reads back the caller content' {
         $layout = New-MergePackageLayout -Root $tempRoot
         $merged = Merge-ComponentConfigurationMappings `

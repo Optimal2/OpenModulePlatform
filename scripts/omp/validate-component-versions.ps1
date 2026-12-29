@@ -795,8 +795,11 @@ function Get-ProjectPackageReferenceClosure {
     <#
     .SYNOPSIS
     Returns PackageReference ids from a component project and its complete
-    transitive ProjectReference closure. XML or project read failures are
-    validation errors, never an empty dependency answer.
+    transitive ProjectReference closure. XML or project read failures and
+    references to missing projects are validation errors, never an empty
+    dependency answer. Not judged here: a reference with an MSBuild expression
+    or wildcard, a conditional reference whose file is missing, and a missing
+    file outside the repository (Check 14 covers sibling repositories).
     #>
     param(
         [Parameter(Mandatory = $true)][string]$ProjectPath,
@@ -821,6 +824,7 @@ function Get-ProjectPackageReferenceClosure {
     $visitedProjects = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $pendingProjects = [System.Collections.Generic.Stack[string]]::new()
     $pendingProjects.Push([System.IO.Path]::GetFullPath($rootProject))
+    $repositoryPrefix = [System.IO.Path]::GetFullPath($RepositoryRoot).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
 
     while ($pendingProjects.Count -gt 0) {
         $currentProject = $pendingProjects.Pop()
@@ -844,11 +848,24 @@ function Get-ProjectPackageReferenceClosure {
             }
         }
 
-        $referencedDirectories = @(Get-ProjectReferences -CsprojPath $currentProject | Sort-Object)
-        for ($index = $referencedDirectories.Count - 1; $index -ge 0; $index--) {
-            $referencedProjects = @(Get-ChildItem -LiteralPath $referencedDirectories[$index] -Filter '*.csproj' -File -ErrorAction SilentlyContinue | Sort-Object -Property Name)
-            if ($referencedProjects.Count -gt 0) {
-                $pendingProjects.Push($referencedProjects[0].FullName)
+        foreach ($projectReference in @($document.SelectNodes('//*[local-name()="ProjectReference"]'))) {
+            foreach ($includeValue in ($projectReference.GetAttribute('Include') -split ';')) {
+                $include = $includeValue.Trim().Replace('\', '/')
+                if ($include -eq '' -or $include.Contains('$(') -or $include.Contains('@(') -or $include.IndexOfAny([char[]]@('*', '?')) -ge 0) {
+                    continue
+                }
+
+                $referencedProject = [System.IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $currentProject) $include))
+                if (Test-Path -LiteralPath $referencedProject -PathType Leaf) {
+                    $pendingProjects.Push($referencedProject)
+                    continue
+                }
+
+                $isConditional = $null -ne $projectReference.SelectSingleNode('ancestor-or-self::*[@Condition]')
+                if (-not $isConditional -and $referencedProject.StartsWith($repositoryPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    Add-ValidationError -Errors $Errors -Message "The Directory.Packages.props check for component '$ComponentKey' could not run: '$currentProject' references the project '$referencedProject', which does not exist."
+                    return $null
+                }
             }
         }
     }

@@ -100,6 +100,8 @@ finally {
         $output = Join-Path $workRoot 'output'
         New-PublishFixture -Root $consumer
         New-PublishFixture -Root $platform
+        # Only a platform checkout carries the packaging script.
+        Remove-Item -LiteralPath (Join-Path $consumer 'scripts') -Recurse -Force
         $previousDotnetArgumentsPath = $env:OMP_TEST_DOTNET_ARGUMENTS
         $env:OMP_TEST_DOTNET_ARGUMENTS = Join-Path $workRoot 'dotnet-arguments.txt'
         $previousOmpPlatformRoot = $env:OMP_PLATFORM_ROOT
@@ -110,6 +112,12 @@ finally {
         $env:OMP_TEST_DOTNET_ARGUMENTS = $previousDotnetArgumentsPath
         $env:OMP_PLATFORM_ROOT = $previousOmpPlatformRoot
         $env:OpenModulePlatformRoot = $previousBuildPlatformRoot
+        # Remove a dangling junction before Pester cleans up its test drive.
+        $danglingRoot = Join-Path $workRoot 'dangling'
+        if ([System.IO.Directory]::Exists($danglingRoot) -or
+            (Get-ChildItem -LiteralPath $workRoot -Force | Where-Object { $_.Name -eq 'dangling' })) {
+            [System.IO.Directory]::Delete($danglingRoot)
+        }
     }
 
     It 'passes the configured platform root to a consumer dotnet publish' {
@@ -124,6 +132,7 @@ finally {
     }
 
     It 'does not add the platform root when publishing the platform itself' {
+        New-PublishFixture -Root $consumer
         $platformAlias = Join-Path $workRoot 'platform-alias'
         $null = New-Item -ItemType Junction -Path $platformAlias -Target $consumer
         $configuredRoot = $platformAlias + [System.IO.Path]::DirectorySeparatorChar
@@ -160,5 +169,79 @@ finally {
         $dotnetArguments = @(Get-Content -LiteralPath $env:OMP_TEST_DOTNET_ARGUMENTS)
         $dotnetArguments[0] | Should -Be 'publish'
         $dotnetArguments | Should -Contain ('-p:OpenModulePlatformRoot={0}' -f $expectedRoot)
+    }
+
+    It 'builds the platform with its own packaging script, whatever OMP_PLATFORM_ROOT names' {
+        $worktree = Join-Path $workRoot 'platform-worktree'
+        New-PublishFixture -Root $worktree
+        $env:OMP_PLATFORM_ROOT = $platform
+        $env:OpenModulePlatformRoot = $null
+
+        & $builderScript -RepositoryRoot $worktree `
+            -OutputRoot $output -ComponentKey 'fake-worker' -BuildArtifacts `
+            -SourceCommitSha '0000000000000000000000000000000000000000' 3>$null | Out-Null
+
+        $dotnetArguments = @(Get-Content -LiteralPath $env:OMP_TEST_DOTNET_ARGUMENTS)
+        @($dotnetArguments | Where-Object { $_ -like '-p:OpenModulePlatformRoot=*' }).Count | Should -Be 0
+    }
+
+    It 'refuses two environment variables that name different checkouts' {
+        $other = Join-Path $workRoot 'other-platform'
+        New-PublishFixture -Root $other
+        $env:OMP_PLATFORM_ROOT = $platform
+        $env:OpenModulePlatformRoot = $other
+
+        { & $builderScript -RepositoryRoot $consumer -OutputRoot $output -ComponentKey 'fake-worker' -BuildArtifacts 3>$null } |
+            Should -Throw '*OMP_PLATFORM_ROOT and OpenModulePlatformRoot name different platform checkouts*'
+    }
+
+    It 'accepts two environment variables that name the same checkout in different ways' {
+        $platformAlias = Join-Path $workRoot 'platform-alias-same'
+        $null = New-Item -ItemType Junction -Path $platformAlias -Target $platform
+        $env:OMP_PLATFORM_ROOT = $platform
+        $env:OpenModulePlatformRoot = $platformAlias + '\'
+
+        & $builderScript -RepositoryRoot $consumer `
+            -OutputRoot $output -ComponentKey 'fake-worker' -BuildArtifacts `
+            -SourceCommitSha '0000000000000000000000000000000000000000' 3>$null | Out-Null
+
+        $expectedRoot = Get-ExpectedCanonicalPlatformRoot -Path $platform
+        @(Get-Content -LiteralPath $env:OMP_TEST_DOTNET_ARGUMENTS) |
+            Should -Contain ('-p:OpenModulePlatformRoot={0}' -f $expectedRoot)
+    }
+
+    It 'refuses a root named by <Source> that is not a platform checkout' -ForEach @(
+        @{ Source = 'OMP_PLATFORM_ROOT' }
+        @{ Source = 'OpenModulePlatformRoot' }
+        @{ Source = '-OmpRepositoryRoot' }
+    ) {
+        # The sibling is a valid checkout. It must not replace the root that was named.
+        New-PublishFixture -Root (Join-Path $workRoot 'OpenModulePlatform')
+        $named = Join-Path $workRoot 'not-a-platform'
+        $null = New-Item -ItemType Directory -Path $named
+        $env:OMP_PLATFORM_ROOT = $null
+        $env:OpenModulePlatformRoot = $null
+        $arguments = @{ RepositoryRoot = $consumer; OutputRoot = $output; ComponentKey = 'fake-worker'; BuildArtifacts = $true }
+        if ($Source -eq '-OmpRepositoryRoot') {
+            $arguments.OmpRepositoryRoot = $named
+        }
+        else {
+            [Environment]::SetEnvironmentVariable($Source, $named)
+        }
+
+        { & $builderScript @arguments 3>$null } | Should -Throw "*root named by $Source*not-a-platform*"
+    }
+
+    It 'names the link when a root is a junction whose target is missing' {
+        $target = Join-Path $workRoot 'removed-target'
+        $null = New-Item -ItemType Directory -Path $target
+        $dangling = Join-Path $workRoot 'dangling'
+        $null = New-Item -ItemType Junction -Path $dangling -Target $target
+        [System.IO.Directory]::Delete($target)
+        $env:OMP_PLATFORM_ROOT = $platform
+        $env:OpenModulePlatformRoot = $dangling
+
+        { & $builderScript -RepositoryRoot $consumer -OutputRoot $output -ComponentKey 'fake-worker' -BuildArtifacts 3>$null } |
+            Should -Throw "*dangling*links to*removed-target*does not exist*"
     }
 }

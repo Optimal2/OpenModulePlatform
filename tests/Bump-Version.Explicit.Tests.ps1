@@ -68,6 +68,14 @@ Describe 'bump-version.ps1 with an explicit version' {
             Should -BeTrue -Because "maxVersion became $($result.MaxVersion) while definitionVersion stayed $($result.Definition)"
     }
 
+    It 'Gives a definition it selected by itself a patch version, not the component version' {
+        $result = Invoke-ExplicitBump -DefinitionVersion '0.1.13' -Version '0.2.0'
+        $result.Component | Should -Be ([version]'0.2.0')
+        $result.MaxVersion | Should -Be ([version]'0.2.0')
+        $result.Definition | Should -Be ([version]'0.1.14')
+        $result.ManifestDefinition | Should -Be $result.Definition
+    }
+
     It 'Never lowers a component version' {
         $result = Invoke-ExplicitBump -DefinitionVersion '0.1.13' -Version '0.1.5'
         ($result.Component -ge [version]'0.1.13') | Should -BeTrue -Because "the component went from 0.1.13 to $($result.Component)"

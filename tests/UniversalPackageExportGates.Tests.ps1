@@ -85,10 +85,11 @@ Describe 'export-universal-package.ps1 gates' {
         function Invoke-RepositoryExport {
             param(
                 [Parameter(Mandatory = $true)][string]$Root,
-                [hashtable]$ExtraArguments = @{}
+                [hashtable]$ExtraArguments = @{},
+                [string]$OutputFolder = $TestDrive
             )
 
-            $packagePath = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N') + '.zip')
+            $packagePath = Join-Path $OutputFolder ([Guid]::NewGuid().ToString('N') + '.zip')
             $message = ''
             try {
                 & (Join-Path $Root 'scripts\omp\export-universal-package.ps1') `
@@ -112,6 +113,58 @@ Describe 'export-universal-package.ps1 gates' {
         $manifest = Read-UniversalManifest -PackagePath $result.PackagePath
         $manifest.targetHostProfile | Should -BeNullOrEmpty
         @($manifest.items | ForEach-Object { $_.path }) | Should -Be @('module-definitions/sample.module-definition.json')
+    }
+
+    It 'Does not count its own earlier package as a source change' {
+        $root = New-ExportRepository
+        $first = Invoke-RepositoryExport -Root $root -OutputFolder (Join-Path $root 'out')
+        $first.Message | Should -BeNullOrEmpty
+
+        $second = Invoke-RepositoryExport -Root $root -OutputFolder (Join-Path $root 'out')
+
+        $second.Message | Should -BeNullOrEmpty
+        (Read-UniversalManifest -PackagePath $second.PackagePath).sourceDirty | Should -BeFalse
+        $first.PackagePath | Should -Exist
+    }
+
+    It 'Still counts <Name> in the package folder as a source change' -ForEach @(
+        @{ Name = 'a text file'; File = 'notes.txt' }
+        @{ Name = 'a zip that is not a package'; File = 'other.zip' }
+        @{ Name = 'a package from another repository'; File = 'foreign.zip' }
+    ) {
+        $root = New-ExportRepository
+        $folder = Join-Path $root 'out'
+        $null = New-Item -ItemType Directory -Path $folder
+        $path = Join-Path $folder $File
+        if ($File -eq 'foreign.zip') {
+            Add-Type -AssemblyName System.IO.Compression
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $archive = [System.IO.Compression.ZipFile]::Open($path, [System.IO.Compression.ZipArchiveMode]::Create)
+            try {
+                $writer = [System.IO.StreamWriter]::new($archive.CreateEntry('omp-universal-package.json').Open())
+                try { $writer.Write('{ "objectType": "universal-module-package", "sourceRepositoryKey": "another" }') } finally { $writer.Dispose() }
+            }
+            finally { $archive.Dispose() }
+        }
+        else {
+            [System.IO.File]::WriteAllText($path, 'content')
+        }
+
+        $result = Invoke-RepositoryExport -Root $root -OutputFolder $folder
+
+        $result.Message | Should -Match 'dirty source tree'
+        $result.Message | Should -Match ([regex]::Escape("untracked: out/$File"))
+    }
+
+    It 'Still counts an own package outside the package folder, or under wwwroot, as a source change' {
+        $root = New-ExportRepository
+        (Invoke-RepositoryExport -Root $root -OutputFolder (Join-Path $root 'out')).Message | Should -BeNullOrEmpty
+        (Invoke-RepositoryExport -Root $root -OutputFolder (Join-Path $root 'elsewhere')).Message | Should -Match 'untracked: out/'
+
+        $web = New-ExportRepository
+        $folder = Join-Path $web 'Web\wwwroot'
+        (Invoke-RepositoryExport -Root $web -OutputFolder $folder).Message | Should -BeNullOrEmpty
+        (Invoke-RepositoryExport -Root $web -OutputFolder $folder).Message | Should -Match 'untracked: Web/wwwroot/'
     }
 
     It 'Refuses to write a package without any objects' {

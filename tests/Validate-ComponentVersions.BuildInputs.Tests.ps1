@@ -158,6 +158,52 @@ Describe 'Check 13 watches repository-wide .NET build inputs' {
         $result.Output | Should -Match 'Directory\.Packages\.props \(Transitive\.Library\)'
     }
 
+    It 'Reads the referenced project file, not the first one in its folder' {
+        # Another.csproj sorts before Library.csproj, but TestApp references only Library.csproj.
+        [System.IO.File]::WriteAllText((Join-Path $script:repoRoot 'Library\Another.csproj'),
+            '<Project><ItemGroup><PackageReference Include="Unrelated.Library" /></ItemGroup></Project>')
+        Complete-BuildInputCommit -RootPath $script:repoRoot -Message 'Add a second project to the folder'
+        $baseCommit = (& git -C $script:repoRoot rev-parse HEAD).Trim()
+
+        Update-CentralPackageVersion -RootPath $script:repoRoot -PackageId 'Unrelated.Library' -Version '1.0.1'
+        $unrelated = Invoke-ValidatorWithOutput -ValidatorPath $script:repo.ValidatorPath -BaseCommit $baseCommit
+        $unrelated.ExitCode | Should -Be 0 -Because $unrelated.Output
+
+        Update-CentralPackageVersion -RootPath $script:repoRoot -PackageId 'Transitive.Library' -Version '1.0.1'
+        $result = Invoke-ValidatorWithOutput -ValidatorPath $script:repo.ValidatorPath -BaseCommit $baseCommit
+        $result.ExitCode | Should -Not -Be 0
+        $result.Output | Should -Match 'Directory\.Packages\.props \(Transitive\.Library\)'
+    }
+
+    It 'Fails when a referenced project is missing in the repository' {
+        [System.IO.File]::Delete((Join-Path $script:repoRoot 'Library\Library.csproj'))
+        Complete-BuildInputCommit -RootPath $script:repoRoot -Message 'Remove a referenced project'
+        $baseCommit = (& git -C $script:repoRoot rev-parse HEAD).Trim()
+        Update-CentralPackageVersion -RootPath $script:repoRoot -PackageId 'Transitive.Library' -Version '1.0.1'
+
+        $result = Invoke-ValidatorWithOutput -ValidatorPath $script:repo.ValidatorPath -BaseCommit $baseCommit
+
+        $result.ExitCode | Should -Not -Be 0
+        ($result.Output -replace '\s', '') | Should -Match "component'test_app'.*referencestheproject.*Library\.csproj.*doesnotexist"
+    }
+
+    It 'Accepts a missing reference that is <Name>' -ForEach @(
+        @{ Name = 'conditional'; Reference = '<ProjectReference Include="..\Missing\Missing.csproj" Condition="Exists(''..\Missing\Missing.csproj'')" />' }
+        @{ Name = 'outside the repository'; Reference = '<ProjectReference Include="..\..\Elsewhere\Missing.csproj" />' }
+        @{ Name = 'an MSBuild expression'; Reference = '<ProjectReference Include="$(SomeRoot)\Missing.csproj" />' }
+    ) {
+        $projectPath = Join-Path $script:repoRoot 'TestApp\TestApp.csproj'
+        $text = [System.IO.File]::ReadAllText($projectPath)
+        [System.IO.File]::WriteAllText($projectPath, $text.Replace('  </ItemGroup>', "    $Reference`n  </ItemGroup>"))
+        Complete-BuildInputCommit -RootPath $script:repoRoot -Message 'Add a reference that cannot be judged here'
+        $baseCommit = (& git -C $script:repoRoot rev-parse HEAD).Trim()
+        Update-CentralPackageVersion -RootPath $script:repoRoot -PackageId 'Unrelated.Library' -Version '1.0.1'
+
+        $result = Invoke-ValidatorWithOutput -ValidatorPath $script:repo.ValidatorPath -BaseCommit $baseCommit
+
+        $result.ExitCode | Should -Be 0 -Because $result.Output
+    }
+
     It 'Allows a test-only package update without a component bump' {
         Update-CentralPackageVersion -RootPath $script:repoRoot -PackageId 'TestOnly.Library' -Version '1.0.1'
 

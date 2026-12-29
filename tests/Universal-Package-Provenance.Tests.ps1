@@ -96,6 +96,21 @@ Describe 'source provenance helper' {
         finally { Remove-ProvenanceRepo -Repo $repo }
     }
 
+    It 'Does not count a git warning as a changed file' {
+        # git diff warns on stderr that the file will get other line endings.
+        $repo = Copy-ProvenanceRepo -Template $script:provenanceTemplate -AutoCrlf -TouchOnly
+        try {
+            $warning = (Invoke-ProvenanceGit -Root $repo.Root -Arguments @('-c', 'core.safecrlf=warn', 'diff', '--name-only')) -join "`n"
+            $warning | Should -Match 'warning:.*LF'
+            Invoke-ProvenanceGit -Root $repo.Root -Arguments @('config', 'core.safecrlf', 'warn')
+            [System.IO.File]::SetLastWriteTimeUtc((Join-Path $repo.Root 'notes.txt'), [DateTime]::UtcNow.AddMinutes(9))
+            $provenance = Get-OmpSourceProvenance -RepositoryRoot $repo.Root
+            $provenance.ChangedPaths | Should -Be ''
+            $provenance.Dirty | Should -Be $false
+        }
+        finally { Remove-ProvenanceRepo -Repo $repo }
+    }
+
     It 'Judges content, not timestamps' {
         $repo = Copy-ProvenanceRepo -Template $script:provenanceTemplate -TouchOnly
         try {

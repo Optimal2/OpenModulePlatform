@@ -38,6 +38,8 @@ function Invoke-SourceProvenanceGit {
     .SYNOPSIS
         Runs git and captures stdout lines plus the exit code without letting
         Windows PowerShell 5.1 turn stderr into a terminating RemoteException.
+        Lines holds stdout only, so a git warning (for example about CRLF) is
+        never read as a changed path. ErrorText holds stderr, for messages.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$RepositoryRoot,
@@ -48,14 +50,67 @@ function Invoke-SourceProvenanceGit {
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $output = @(& git -C $RepositoryRoot @Arguments 2>&1)
+        # Paths outside ASCII are otherwise printed as quoted escape sequences.
+        $output = @(& git -c core.quotepath=off -C $RepositoryRoot @Arguments 2>&1)
+        $exitCode = $LASTEXITCODE
+        # 2>&1 delivers stderr as ErrorRecord objects and stdout as strings.
+        $errorLines = @($output | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
         return [pscustomobject]@{
-            ExitCode = $LASTEXITCODE
-            Lines    = @($output | ForEach-Object { "$_" })
+            ExitCode  = $exitCode
+            Lines     = @($output | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_" })
+            ErrorText = ($errorLines -join "`n").Trim()
         }
     }
     finally {
         $ErrorActionPreference = $previous
+    }
+}
+
+function Test-OmpOwnUniversalPackage {
+    <#
+    .SYNOPSIS
+        True when a file is a universal package that this repository exported
+        earlier: a zip whose package manifest names the repository. Anything
+        that cannot be read as one is not, so it still makes the tree dirty.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$RepositoryRoot,
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+
+    if ([System.IO.Path]::GetExtension($Path) -ne '.zip') {
+        return $false
+    }
+
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    try {
+        $components = [System.IO.File]::ReadAllText((Join-Path $RepositoryRoot 'omp-components.json')) | ConvertFrom-Json
+        $archive = [System.IO.Compression.ZipFile]::OpenRead($Path)
+        try {
+            $entry = $archive.GetEntry('omp-universal-package.json')
+            if ($null -eq $entry) {
+                return $false
+            }
+            $reader = [System.IO.StreamReader]::new($entry.Open())
+            try {
+                $package = $reader.ReadToEnd() | ConvertFrom-Json
+            }
+            finally {
+                $reader.Dispose()
+            }
+        }
+        finally {
+            $archive.Dispose()
+        }
+
+        $repositoryKey = [string]$components.repositoryKey
+        return $repositoryKey -ne '' -and
+            [string]$package.objectType -eq 'universal-module-package' -and
+            [string]$package.sourceRepositoryKey -eq $repositoryKey
+    }
+    catch {
+        return $false
     }
 }
 
@@ -67,12 +122,24 @@ function Get-ProvenanceChangedPaths {
         git cannot answer any of the three questions. Callers wrap the result
         in @() so an empty answer counts as zero paths. -Paths limits every
         question to those repository-relative paths; empty means the whole
-        tree.
+        tree. -PackageFolder names the folder the package is written to:
+        untracked packages directly in it that this repository exported
+        earlier are output, not source, and are left out. A wwwroot folder is
+        always source, because a publish copies everything in it.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$RepositoryRoot,
-        [string[]]$Paths = @()
+        [string[]]$Paths = @(),
+        [string]$PackageFolder = ''
     )
+
+    $ignoredFolder = ''
+    if (-not [string]::IsNullOrWhiteSpace($PackageFolder)) {
+        $ignoredFolder = [System.IO.Path]::GetFullPath($PackageFolder).TrimEnd('\', '/')
+        if ($ignoredFolder -match '[\\/]wwwroot([\\/]|$)') {
+            $ignoredFolder = ''
+        }
+    }
 
     $questions = @(
         @{ Label = 'worktree';  Arguments = @('diff', '--name-only') },
@@ -92,11 +159,19 @@ function Get-ProvenanceChangedPaths {
     foreach ($question in $questions) {
         $answer = Invoke-SourceProvenanceGit -RepositoryRoot $RepositoryRoot -Arguments (@($question.Arguments) + $pathspec)
         if ($answer.ExitCode -ne 0) {
-            throw "Could not determine whether the source tree of '$RepositoryRoot' is clean: 'git $($question.Arguments -join ' ')' exited with $($answer.ExitCode). $(($answer.Lines -join "`n")) Refusing to stamp an unknown provenance."
+            throw "Could not determine whether the source tree of '$RepositoryRoot' is clean: 'git $($question.Arguments -join ' ')' exited with $($answer.ExitCode). $($answer.ErrorText) Refusing to stamp an unknown provenance."
         }
 
         foreach ($line in $answer.Lines) {
             if (-not [string]::IsNullOrWhiteSpace($line)) {
+                if ($ignoredFolder -ne '' -and $question.Label -eq 'untracked' -and -not $line.StartsWith('"')) {
+                    $file = [System.IO.Path]::GetFullPath((Join-Path $RepositoryRoot $line))
+                    if ([string]::Equals((Split-Path -Parent $file), $ignoredFolder, [System.StringComparison]::OrdinalIgnoreCase) -and
+                        (Test-OmpOwnUniversalPackage -RepositoryRoot $RepositoryRoot -Path $file)) {
+                        continue
+                    }
+                }
+
                 $changed.Add(('{0}: {1}' -f $question.Label, $line.Trim()))
             }
         }
@@ -271,23 +346,26 @@ function Get-OmpSourceProvenance {
         so a build never stamps an unknown state as clean. -Paths limits the
         clean-tree verdict to those repository-relative project paths and
         everything else their build reads (Get-OmpBuildInputPaths).
+        -PackageFolder leaves out packages this repository exported there
+        earlier (Get-ProvenanceChangedPaths).
     #>
     param(
         [Parameter(Mandatory = $true)][string]$RepositoryRoot,
-        [string[]]$Paths = @()
+        [string[]]$Paths = @(),
+        [string]$PackageFolder = ''
     )
 
     $root = [System.IO.Path]::GetFullPath($RepositoryRoot)
     $head = Invoke-SourceProvenanceGit -RepositoryRoot $root -Arguments @('rev-parse', 'HEAD')
     if ($head.ExitCode -ne 0) {
-        throw "Could not determine the source commit of '$root': $(($head.Lines -join "`n")). Refusing to stamp an unknown provenance."
+        throw "Could not determine the source commit of '$root': $($head.ErrorText). Refusing to stamp an unknown provenance."
     }
 
     $judgedPaths = @($Paths | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     if ($judgedPaths.Count -gt 0 -and -not ($judgedPaths -contains '.')) {
         $judgedPaths = @(Get-OmpBuildInputPaths -RepositoryRoot $root -Paths $judgedPaths)
     }
-    $changedPaths = @(Get-ProvenanceChangedPaths -RepositoryRoot $root -Paths $judgedPaths)
+    $changedPaths = @(Get-ProvenanceChangedPaths -RepositoryRoot $root -Paths $judgedPaths -PackageFolder $PackageFolder)
 
     return [pscustomobject]@{
         RepositoryRoot = $root
@@ -326,15 +404,16 @@ function Assert-OmpSourceTreeClean {
         is passed for local troubleshooting. Returns the provenance either way
         so the caller can stamp it into the package manifests. -Paths limits
         the verdict to those repository-relative project paths and their
-        build inputs.
+        build inputs. -PackageFolder is the folder the package is written to.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$RepositoryRoot,
         [string[]]$Paths = @(),
+        [string]$PackageFolder = '',
         [switch]$AllowDirtySource
     )
 
-    $provenance = Get-OmpSourceProvenance -RepositoryRoot $RepositoryRoot -Paths $Paths
+    $provenance = Get-OmpSourceProvenance -RepositoryRoot $RepositoryRoot -Paths $Paths -PackageFolder $PackageFolder
     if ($provenance.Dirty -and -not $AllowDirtySource) {
         throw ("Refusing to build a package from a dirty source tree in '{0}'. Commit the changes first, or rebuild with -AllowDirtySource for local troubleshooting (the package is then stamped sourceDirty=true). Uncommitted changes:`n{1}" -f $provenance.RepositoryRoot, $provenance.ChangedPaths)
     }

@@ -236,8 +236,8 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   package when configuration was supplied for it, and a package for one host
   must name its target host profile.
 - **Version script.** `bump-version.ps1 -Version` refuses to lower a component,
-  module definition or widget. A definition that only follows a component gets
-  its own next patch version when the given version does not raise it.
+  module definition or widget. A definition that only follows a component
+  always gets its own next patch version.
 
 - **Faster universal package export.** `export-universal-package.ps1` validates
   all generated module definitions in one `Test-ModuleSqlGuards.ps1` call
@@ -598,6 +598,18 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   suites or carries a copy of either.
 
 ### Fixed
+
+- **Shared packaging and version scripts.** Git warnings on stderr, for
+  example about CRLF, are no longer read as changed files, so they cannot
+  demand a version bump or mark a source tree as dirty. `bump-version.ps1
+  -Version` no longer copies a component's version to a module definition that
+  only follows it. `export-universal-package.ps1` no longer counts packages it
+  wrote earlier to the same folder as source changes. The package version check
+  follows the exact project a `ProjectReference` names and fails when that
+  project is missing. `build-repository-objects.ps1` packages the platform with
+  its own script, refuses a named platform root that is not a checkout or two
+  environment variables that disagree, and names the component when a
+  configuration path uses `.`, `..` or `:`.
 
 - **`--refresh-installer-package` keeps profile-only artifact entries.** The
   payload-metadata merge replaced the profile's whole `artifacts` array and both
