@@ -219,8 +219,61 @@ public sealed class RefreshPayloadMetadataMergeTests
         Program.ApplyGeneratedPayloadMetadata(profile, generated, new HashSet<string>(StringComparer.OrdinalIgnoreCase), lines.Add);
 
         Assert.Contains(profile.Artifacts, item => item.Source == customSource);
-        Assert.Contains(lines, line => line.Contains(customSource, StringComparison.Ordinal));
+        Assert.Contains(lines, line => line.StartsWith("Kept profile-only", StringComparison.Ordinal)
+            && line.Contains(customSource, StringComparison.Ordinal));
+        Assert.Contains(lines, line => line.Contains("compared with the generated entries by source and target only", StringComparison.Ordinal));
         Assert.DoesNotContain(lines, line => line.Contains("WARNING", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("payload/shop-directory")]
+    [InlineData("data/global/artifacts/example_shop__example_app__web-app__shop__v2__2.0.0.zip")]
+    [InlineData(ProfileOnlySource)]
+    public void Apply_DropsProfileEntryWithGeneratedTarget(string source)
+    {
+        // Entries are prepared in order and overwrite their target, so the kept
+        // profile entry would replace the artifact the package just delivered.
+        var profile = ProfileConfig([ArtifactEntry(source, "Shop\\web\\2.0.0")]);
+        var generated = ProfileConfig([ArtifactEntry(SharedSourceV2, "shop/web/2.0.0")]);
+        var lines = new List<string>();
+
+        Program.ApplyGeneratedPayloadMetadata(profile, generated, new HashSet<string>(StringComparer.OrdinalIgnoreCase), lines.Add);
+
+        Assert.Equal(SharedSourceV2, Assert.Single(profile.Artifacts).Source);
+        Assert.Contains(lines, line =>
+            line.StartsWith("Dropped profile artifact entry", StringComparison.Ordinal)
+            && line.Contains(source, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Apply_GeneratedOverrideKeyWinsOverBareFileName()
+    {
+        // The consumer matches on file name, so both keys name the same script even
+        // though the raw keys differ.
+        var profile = ProfileConfig([]);
+        profile.Sql.ArtifactVersionOverrides["2-INITIALIZE-omp-auth.sql"] = "0.0.0-stale";
+        var generated = ProfileConfig([]);
+        generated.Sql.ArtifactVersionOverrides["OpenModulePlatform.Auth/2-initialize-omp-auth.sql"] = "2.0.0-new";
+
+        Program.ApplyGeneratedPayloadMetadata(
+            profile,
+            generated,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+            static _ => { },
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+
+        Assert.Equal("2.0.0-new", Assert.Single(profile.Sql.ArtifactVersionOverrides).Value);
+    }
+
+    [Fact]
+    public void CollectSqlScriptKeys_WarnsWhenThePackageHasNoSqlFolder()
+    {
+        var root = Path.Join(Path.GetTempPath(), "omp-refresh-merge-" + Guid.NewGuid().ToString("N"));
+        var lines = new List<string>();
+
+        Assert.Empty(Program.CollectGeneratedPackageSqlScriptKeys(root, lines.Add));
+
+        Assert.StartsWith("WARNING", Assert.Single(lines), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -376,7 +429,11 @@ public sealed class RefreshPayloadMetadataMergeTests
                 Path.Join(generatedPackageRoot, "data", "global", "sql", "setup-only.sql"),
                 "-- test script");
 
-            var currentConfig = ProfileConfig([]);
+            // As in the installer: the in-memory config was read from the same file.
+            var currentConfig = System.Text.Json.JsonSerializer.Deserialize<BootstrapConfig>(
+                await File.ReadAllTextAsync(outsideConfigPath),
+                BootstrapConfigLoader.SerializerOptions)!;
+            Assert.Single(currentConfig.Artifacts);
 
             var writer = new StringWriter();
             var previous = Console.Out;

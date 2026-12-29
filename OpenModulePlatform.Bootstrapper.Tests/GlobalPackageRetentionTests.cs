@@ -391,6 +391,46 @@ public sealed class GlobalPackageRetentionTests : IDisposable
     }
 
     [Fact]
+    public void FailedManualWriteKeepsTheMarkerOnlyForALeftoverFile()
+    {
+        var leftover = PackagePath("20261227-0100");
+        Assert.Throws<IOException>(() => GlobalPackageRetention.WriteManualPackage<int>(
+            leftover,
+            () =>
+            {
+                File.WriteAllBytes(leftover, []);
+                throw new IOException("write failed");
+            },
+            static _ => { }));
+        Assert.True(File.Exists(leftover + ".inflight"));
+
+        var clean = PackagePath("20261227-0200");
+        Assert.Throws<IOException>(() => GlobalPackageRetention.WriteManualPackage<int>(
+            clean, static () => throw new IOException("write failed"), static _ => { }));
+        Assert.False(File.Exists(clean + ".inflight"));
+    }
+
+    [Fact]
+    public void ManualWriteClearsTheMarkerOnSuccessAndForAnotherBuildsPackage()
+    {
+        var written = PackagePath("20261227-0100");
+        Assert.Equal(7, GlobalPackageRetention.WriteManualPackage(
+            written,
+            () =>
+            {
+                Assert.True(File.Exists(written + ".inflight"));
+                File.WriteAllBytes(written, [1]);
+                return 7;
+            },
+            static _ => { }));
+        Assert.False(File.Exists(written + ".inflight"));
+
+        Assert.Throws<OutputFileExistsException>(() => GlobalPackageRetention.WriteManualPackage<int>(
+            written, () => throw new OutputFileExistsException(written), static _ => { }));
+        Assert.False(File.Exists(written + ".inflight"));
+    }
+
+    [Fact]
     public void FreshInFlightPackageIsKeptDuringNormalPruning()
     {
         WritePackage("20261201-0100", 10, 2);

@@ -87,10 +87,10 @@ public sealed class SelectivePublishPlatformRootTests : IDisposable
     [Theory]
     [InlineData("OMP_PLATFORM_ROOT")]
     [InlineData("OpenModulePlatformRoot")]
-    public void Publish_EnvironmentWinsOverSelfSiblingAndDeveloperRoot(string variable)
+    public void Publish_EnvironmentWinsOverSiblingAndDeveloperRoot(string variable)
     {
         var feature = CreatePlatformRoot("Feature");
-        var source = CreatePlatformRoot("Source");
+        var source = CreateConsumerRoot("Source");
         CreatePlatformRoot("OpenModulePlatform");
         Environment.SetEnvironmentVariable(variable, feature);
 
@@ -98,8 +98,9 @@ public sealed class SelectivePublishPlatformRootTests : IDisposable
     }
 
     [Fact]
-    public void Publish_SelfSuppressesSiblingAndDeveloperRoot()
+    public void Publish_SelfSuppressesEnvironmentSiblingAndDeveloperRoot()
     {
+        Environment.SetEnvironmentVariable("OMP_PLATFORM_ROOT", CreatePlatformRoot("Feature"));
         var source = CreatePlatformRoot("Source");
         CreatePlatformRoot("OpenModulePlatform");
         var arguments = PublishArguments(source, CreatePlatformRoot("Developer"));
@@ -165,7 +166,13 @@ public sealed class SelectivePublishPlatformRootTests : IDisposable
             CreateNoWindow = true
         };
         using var process = System.Diagnostics.Process.Start(start)!;
-        Assert.True(process.WaitForExit(10_000));
+        if (!process.WaitForExit(10_000))
+        {
+            process.Kill(entireProcessTree: true);
+            process.WaitForExit(10_000);
+            return false;
+        }
+
         return process.ExitCode == 0;
     }
 
@@ -236,37 +243,78 @@ public sealed class SelectivePublishPlatformRootTests : IDisposable
     }
 
     [Fact]
-    public void OmpPlatformRootEnvironmentVariable_WinsOverLegacyVariable()
+    public void DifferentEnvironmentRoots_AreRefused()
     {
-        var first = CreatePlatformRoot("FirstPlatform");
-        var second = CreatePlatformRoot("SecondPlatform");
         var consumerRoot = CreateConsumerRoot("Consumer");
-        Environment.SetEnvironmentVariable(SelectivePublishPlatformRoot.OmpPlatformRootEnvironmentVariable, first);
-        Environment.SetEnvironmentVariable(SelectivePublishPlatformRoot.LegacyPlatformRootEnvironmentVariable, second);
+        Environment.SetEnvironmentVariable("OMP_PLATFORM_ROOT", CreatePlatformRoot("FirstPlatform"));
+        Environment.SetEnvironmentVariable("OpenModulePlatformRoot", CreatePlatformRoot("SecondPlatform"));
 
-        var resolved = SelectivePublishPlatformRoot.ResolvePublishPlatformRoot(consumerRoot);
+        var error = Assert.Throws<InvalidOperationException>(
+            () => SelectivePublishPlatformRoot.ResolvePublishPlatformRoot(consumerRoot));
 
-        Assert.Equal(SelectivePublishPlatformRoot.CanonicalizeDirectoryPath(first), resolved);
+        Assert.Contains("OMP_PLATFORM_ROOT", error.Message, StringComparison.Ordinal);
+        Assert.Contains("OpenModulePlatformRoot", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void CandidateWithoutMarkerFile_IsSkipped()
+    public void EnvironmentRootsWithTheSameCheckout_AreAccepted()
     {
-        var emptyDirectory = CreateConsumerRoot("Empty");
-        var platformRoot = CreatePlatformRoot("OpenModulePlatform");
+        var platformRoot = CreatePlatformRoot("Platform");
+        Environment.SetEnvironmentVariable("OMP_PLATFORM_ROOT", platformRoot);
+        Environment.SetEnvironmentVariable("OpenModulePlatformRoot", platformRoot.ToUpperInvariant() + "\\");
+
+        Assert.Equal(
+            SelectivePublishPlatformRoot.CanonicalizeDirectoryPath(platformRoot),
+            SelectivePublishPlatformRoot.ResolvePublishPlatformRoot(CreateConsumerRoot("Consumer")));
+    }
+
+    [Theory]
+    [InlineData("OMP_PLATFORM_ROOT")]
+    [InlineData("OpenModulePlatformRoot")]
+    public void NamedRootWithoutMarkerFile_IsRefusedInsteadOfSkipped(string variable)
+    {
+        CreatePlatformRoot("OpenModulePlatform");
         var consumerRoot = CreateConsumerRoot("Consumer");
-        Environment.SetEnvironmentVariable(SelectivePublishPlatformRoot.OmpPlatformRootEnvironmentVariable, emptyDirectory);
+        Environment.SetEnvironmentVariable(variable, CreateConsumerRoot("Empty"));
 
-        var resolved = SelectivePublishPlatformRoot.ResolvePublishPlatformRoot(consumerRoot);
+        var error = Assert.Throws<InvalidOperationException>(
+            () => SelectivePublishPlatformRoot.ResolvePublishPlatformRoot(consumerRoot));
 
-        Assert.Equal(SelectivePublishPlatformRoot.CanonicalizeDirectoryPath(platformRoot), resolved);
+        Assert.Contains(variable, error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("C:Feature")]
+    [InlineData("\\Feature")]
+    [InlineData("/Feature")]
+    public void DriveOrRootRelativeNamedRoot_IsRefused(string value)
+    {
+        // The anchored spelling is a real checkout, so only the refusal explains the error.
+        var consumerRoot = CreateConsumerRoot("Consumer");
+        CreatePlatformRoot(Path.Join("Consumer", "Feature"));
+        Environment.SetEnvironmentVariable("OMP_PLATFORM_ROOT", value);
+
+        var error = Assert.Throws<InvalidOperationException>(
+            () => SelectivePublishPlatformRoot.ResolvePublishPlatformRoot(consumerRoot));
+
+        Assert.Contains("root-relative", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void NoPlatformCandidate_ResolvesToNull()
+    public void NoPlatformCheckout_IsRefused()
     {
         var consumerRoot = CreateConsumerRoot("Consumer");
 
-        Assert.Null(SelectivePublishPlatformRoot.ResolvePublishPlatformRoot(consumerRoot));
+        Assert.Throws<InvalidOperationException>(
+            () => SelectivePublishPlatformRoot.ResolvePublishPlatformRoot(consumerRoot, CreateConsumerRoot("Developer")));
+    }
+
+    [Fact]
+    public void UnresolvableFinalPath_IsRefusedInsteadOfUnresolved()
+    {
+        var platformRoot = CreatePlatformRoot("Platform");
+
+        Assert.Throws<IOException>(
+            () => SelectivePublishPlatformRoot.CanonicalizeDirectoryPath(platformRoot, static _ => null));
     }
 }

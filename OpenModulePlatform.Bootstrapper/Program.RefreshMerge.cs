@@ -52,6 +52,10 @@ internal static partial class Program
     {
         var generatedSlots = new List<ConfiguredArtifactIdentity>();
         var generatedSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var generatedTargets = generatedConfig.Artifacts
+            .Where(static entry => !string.IsNullOrWhiteSpace(entry.Target))
+            .Select(static entry => NormalizePathForMatch(entry.Target))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in generatedConfig.Artifacts)
         {
             if (!string.IsNullOrWhiteSpace(entry.Source))
@@ -75,11 +79,28 @@ internal static partial class Program
                 continue;
             }
 
+            // The last entry prepared for a target overwrites the earlier ones, so a
+            // kept entry with a generated target would replace the new artifact.
+            if (!string.IsNullOrWhiteSpace(entry.Target)
+                && generatedTargets.Contains(NormalizePathForMatch(entry.Target)))
+            {
+                logLine(
+                    $"Dropped profile artifact entry '{entry.Source}': the generated package already carries target '{entry.Target}'.");
+                continue;
+            }
+
             mergedArtifacts.Add(entry);
             logLine($"Kept profile-only artifact entry: source '{entry.Source}', target '{entry.Target}'.");
             var identity = string.IsNullOrWhiteSpace(entry.Source)
                 ? null
                 : ParseConfiguredArtifactIdentity(entry.Source);
+            if (identity is null)
+            {
+                logLine(
+                    $"Artifact entry '{entry.Source}' has no module__app__type__target__version name, "
+                    + "so it was compared with the generated entries by source and target only.");
+            }
+
             if (identity is not null && !packageSourceModuleKeys.Contains(identity.ModuleKey))
             {
                 logLine(
@@ -183,12 +204,17 @@ internal static partial class Program
     /// shipped script under the consumer's own matching rule would otherwise
     /// reintroduce an old version for that script.
     /// </summary>
-    internal static HashSet<string> CollectGeneratedPackageSqlScriptKeys(string generatedPackageRoot)
+    internal static HashSet<string> CollectGeneratedPackageSqlScriptKeys(
+        string generatedPackageRoot,
+        Action<string>? logLine = null)
     {
         var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var sqlRoot = Path.Join(generatedPackageRoot, "data", "global", "sql");
         if (!Directory.Exists(sqlRoot))
         {
+            (logLine ?? Console.WriteLine)(
+                $"WARNING: The generated package has no '{sqlRoot}' folder, so version overrides in the "
+                + "profile could not be compared with the delivered SQL scripts and may be stale.");
             return keys;
         }
 

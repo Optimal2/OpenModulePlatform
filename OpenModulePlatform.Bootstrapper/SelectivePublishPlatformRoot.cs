@@ -10,11 +10,11 @@ namespace OpenModulePlatform.Bootstrapper;
 /// (<c>Find-OmpRepositoryRoot</c> plus the self-build suppression).
 /// </summary>
 /// <remarks>
-/// Selective publish has no explicit script override. It checks
-/// <c>OMP_PLATFORM_ROOT</c>, then <c>OpenModulePlatformRoot</c>, then the component
-/// source root itself, then the sibling <c>OpenModulePlatform</c> checkout,
-/// then the developer source root as a fallback. A
-/// candidate only counts when it contains the script marker
+/// Selective publish has no explicit script override. The component source root
+/// itself comes first, then <c>OMP_PLATFORM_ROOT</c>, <c>OpenModulePlatformRoot</c>
+/// and the sibling <c>OpenModulePlatform</c> checkout, as in the script. The
+/// developer source root is an extra last fallback. A named root that cannot be
+/// used is an error, never skipped. A checkout only counts when it contains
 /// <c>scripts/deployment/new-omp-artifact-package.ps1</c>. The Bootstrapper's
 /// <c>IsDeveloperSourceRoot</c> check is intentionally NOT reused here: it requires
 /// the solution and packaging entry script, while the publish argument needs the
@@ -29,59 +29,98 @@ internal static class SelectivePublishPlatformRoot
     private const string SiblingPlatformDirectoryName = "OpenModulePlatform";
     private const int MaxLinkHops = 10;
 
+    private static readonly string PackagingScript =
+        Path.Join("scripts", "deployment", "new-omp-artifact-package.ps1");
+
     /// <summary>
     /// Returns the canonical platform root to pass as
-    /// <c>-p:OpenModulePlatformRoot</c>, or <c>null</c> when the argument must be
-    /// omitted: no candidate proves it is a platform checkout, or the winning
-    /// candidate is the component source root itself (the platform building
-    /// itself, like the script's <c>$publishPlatformRoot</c> suppression).
+    /// <c>-p:OpenModulePlatformRoot</c>, or <c>null</c> when the component source
+    /// root is the platform itself and the argument must be omitted (like the
+    /// script's <c>$publishPlatformRoot</c> suppression).
     /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// A named root is not a usable platform checkout, the two environment variables
+    /// name different checkouts, or no platform checkout was found. Publishing anyway
+    /// would build against a checkout nobody chose.
+    /// </exception>
     internal static string? ResolvePublishPlatformRoot(string componentSourceRoot, string? developerSourceRoot = null)
     {
-        if (string.IsNullOrWhiteSpace(componentSourceRoot))
+        ArgumentException.ThrowIfNullOrWhiteSpace(componentSourceRoot);
+
+        var consumerRoot = CanonicalizeDirectoryPath(componentSourceRoot);
+        if (IsPlatformRoot(consumerRoot))
         {
             return null;
         }
 
-        string consumerRoot;
-        try
+        var namedRoot = ResolveNamedRoot(consumerRoot);
+        if (namedRoot is not null)
         {
-            consumerRoot = CanonicalizeDirectoryPath(componentSourceRoot);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-        {
-            return null;
+            return namedRoot;
         }
 
-        foreach (var candidate in EnumerateCandidates(componentSourceRoot, developerSourceRoot))
+        var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(componentSourceRoot)));
+        var sibling = string.IsNullOrWhiteSpace(parent) ? null : Path.Join(parent, SiblingPlatformDirectoryName);
+        foreach (var candidate in new[] { sibling, developerSourceRoot })
         {
-            var anchored = AnchorCandidate(candidate, componentSourceRoot);
-            if (anchored is null || !IsPlatformRoot(anchored))
+            if (!string.IsNullOrWhiteSpace(candidate) && IsPlatformRoot(candidate))
+            {
+                return CanonicalizeDirectoryPath(candidate);
+            }
+        }
+
+        throw new InvalidOperationException(
+            $"No OpenModulePlatform checkout with {PackagingScript} was found for '{componentSourceRoot}'. "
+            + $"Set {OmpPlatformRootEnvironmentVariable} to the checkout, or place it beside the component's repository.");
+    }
+
+    private static string? ResolveNamedRoot(string consumerRoot)
+    {
+        string? resolved = null;
+        string? resolvedSource = null;
+        foreach (var source in new[] { OmpPlatformRootEnvironmentVariable, LegacyPlatformRootEnvironmentVariable })
+        {
+            var value = Environment.GetEnvironmentVariable(source);
+            if (string.IsNullOrWhiteSpace(value))
             {
                 continue;
             }
 
-            string canonical;
+            string root;
             try
             {
-                canonical = CanonicalizeDirectoryPath(anchored);
+                root = CanonicalizeDirectoryPath(AnchorNamedRoot(value.Trim(), consumerRoot));
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
             {
+                throw new InvalidOperationException(
+                    $"The OpenModulePlatform root named by {source} cannot be used: {ex.Message}", ex);
+            }
+
+            if (resolved is not null)
+            {
+                if (!string.Equals(resolved, root, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        $"{resolvedSource} and {source} name different platform checkouts. "
+                        + $"{resolvedSource}='{resolved}'; {source}='{root}'. Set both to the same checkout, or clear one.");
+                }
+
                 continue;
             }
 
-            // First candidate with the marker wins; when it is the component
-            // source root itself the argument is suppressed, not re-resolved.
-            if (string.Equals(canonical, consumerRoot, StringComparison.OrdinalIgnoreCase))
-            {
-                return null;
-            }
-
-            return canonical;
+            resolved = root;
+            resolvedSource = source;
         }
 
-        return null;
+        if (resolved is not null && !IsPlatformRoot(resolved))
+        {
+            throw new InvalidOperationException(
+                $"The OpenModulePlatform root named by {resolvedSource} is not a platform checkout: "
+                + $"'{resolved}' does not contain {PackagingScript}.");
+        }
+
+        return resolved;
     }
 
     /// <summary>
@@ -136,7 +175,8 @@ internal static class SelectivePublishPlatformRoot
         return string.IsNullOrWhiteSpace(sanitized) ? "repository" : sanitized;
     }
 
-    internal static string CanonicalizeDirectoryPath(string path)
+    /// <param name="resolveFinalPath">Replaces the Windows lookup in tests.</param>
+    internal static string CanonicalizeDirectoryPath(string path, Func<string, string?>? resolveFinalPath = null)
     {
         var full = Path.GetFullPath(path);
         for (var hop = 0; hop < MaxLinkHops; hop++)
@@ -184,7 +224,10 @@ internal static class SelectivePublishPlatformRoot
         // resolves junctions in parent directories and expands short names.
         if (OperatingSystem.IsWindows() && Directory.Exists(full))
         {
-            full = TryGetFinalDirectoryPath(full) ?? full;
+            // Falling back to the unresolved spelling would make a checkout behind
+            // a junction look like another checkout, without any signal.
+            full = (resolveFinalPath ?? TryGetFinalDirectoryPath)(full)
+                ?? throw new IOException($"Could not resolve the final path of directory '{full}'.");
         }
 
         var root = Path.GetPathRoot(full);
@@ -230,72 +273,28 @@ internal static class SelectivePublishPlatformRoot
     private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path,
         uint capacity, uint flags);
 
-    private static IEnumerable<string> EnumerateCandidates(string componentSourceRoot, string? developerSourceRoot)
+    /// <summary>
+    /// Anchors a relative root at the component's repository. Drive-relative
+    /// (<c>C:dir</c>) and root-relative (<c>\dir</c>) values depend on the process
+    /// drive state and are refused, as in the script's <c>Get-OmpPlatformFullPath</c>.
+    /// </summary>
+    private static string AnchorNamedRoot(string value, string consumerRoot)
     {
-        var ompPlatformRoot = Environment.GetEnvironmentVariable(OmpPlatformRootEnvironmentVariable);
-        if (!string.IsNullOrWhiteSpace(ompPlatformRoot))
+        if (Path.IsPathFullyQualified(value))
         {
-            yield return ompPlatformRoot;
+            return Path.GetFullPath(value);
         }
 
-        var legacyPlatformRoot = Environment.GetEnvironmentVariable(LegacyPlatformRootEnvironmentVariable);
-        if (!string.IsNullOrWhiteSpace(legacyPlatformRoot))
+        if (Path.IsPathRooted(value))
         {
-            yield return legacyPlatformRoot;
+            throw new ArgumentException(
+                $"'{value}' is drive-relative or root-relative. Use a fully qualified path "
+                + "or a path relative to the component's repository.");
         }
 
-        yield return componentSourceRoot;
-
-        string? parent = null;
-        try
-        {
-            parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(componentSourceRoot)));
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-        {
-            // No sibling candidate when the source root has no usable parent.
-        }
-
-        if (!string.IsNullOrWhiteSpace(parent))
-        {
-            yield return Path.Join(parent, SiblingPlatformDirectoryName);
-        }
-
-        if (!string.IsNullOrWhiteSpace(developerSourceRoot))
-        {
-            yield return developerSourceRoot;
-        }
+        return Path.GetFullPath(Path.Join(consumerRoot, value));
     }
 
-    private static string? AnchorCandidate(string candidate, string componentSourceRoot)
-    {
-        var trimmed = candidate.Trim();
-        if (string.IsNullOrWhiteSpace(trimmed))
-        {
-            return null;
-        }
-
-        try
-        {
-            // Fully qualified paths resolve as-is (Resolve-PathFromBase). Anything
-            // else anchors at the consumer root (Get-OmpPlatformFullPath); unlike
-            // the script, drive-relative (C:dir) and root-relative (\dir) spellings
-            // anchor instead of throwing, so the result never depends on process
-            // drive state. The marker check below still decides.
-            return Path.IsPathFullyQualified(trimmed)
-                ? Path.GetFullPath(trimmed)
-                : Path.GetFullPath(Path.Join(Path.GetFullPath(componentSourceRoot), trimmed));
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-        {
-            return null;
-        }
-    }
-
-    private static bool IsPlatformRoot(string anchoredCandidate)
-        => File.Exists(Path.Join(
-            anchoredCandidate,
-            "scripts",
-            "deployment",
-            "new-omp-artifact-package.ps1"));
+    private static bool IsPlatformRoot(string directory)
+        => File.Exists(Path.Join(directory, PackagingScript));
 }
