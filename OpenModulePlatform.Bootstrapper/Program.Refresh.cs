@@ -465,6 +465,7 @@ internal static partial class Program
     {
         var generatedTemplateConfigPath = ResolveGeneratedTemplateConfigPath(generatedPackageRoot);
         var generatedConfig = await ReadJsonAsync<BootstrapConfig>(generatedTemplateConfigPath);
+        var packageSourceModuleKeys = CollectPackageSourceModuleKeys(generatedPackageRoot, generatedConfig);
         var currentConfigRoot = Path.Join(currentPackageRoot, "configs");
         // Sample templates are never operative configs: merging one would
         // round-trip it through BootstrapConfig (stamping the build machine's
@@ -501,7 +502,7 @@ internal static partial class Program
                     ? currentConfig
                     : await ReadJsonAsync<BootstrapConfig>(configPath);
 
-            ApplyGeneratedPayloadMetadata(profileConfig, generatedConfig);
+            ApplyGeneratedPayloadMetadata(profileConfig, generatedConfig, packageSourceModuleKeys);
             var json = JsonSerializer.Serialize(profileConfig, JsonOptions);
             var fullConfigPath = Path.GetFullPath(configPath);
 
@@ -518,7 +519,7 @@ internal static partial class Program
             // the fallback path is the sample template.
             if (!IsSameOrParentPath(currentPackageRoot, fullConfigPath))
             {
-                await WriteGeneratedPayloadMetadataIntoJsonFileAsync(fullConfigPath, generatedConfig);
+                await WriteGeneratedPayloadMetadataIntoJsonFileAsync(fullConfigPath, generatedConfig, packageSourceModuleKeys);
                 Console.WriteLine($"Updated host profile config with generated artifact versions: {fullConfigPath}");
                 wroteAnyConfig = true;
                 continue;
@@ -735,25 +736,45 @@ internal static partial class Program
         await AtomicJsonFile.WriteAsync(configPath, json + Environment.NewLine, new UTF8Encoding(false));
     }
 
-    private static async Task WriteGeneratedPayloadMetadataIntoJsonFileAsync(string configPath, BootstrapConfig generatedConfig)
+    internal static async Task WriteGeneratedPayloadMetadataIntoJsonFileAsync(
+        string configPath,
+        BootstrapConfig generatedConfig,
+        IReadOnlySet<string>? packageSourceModuleKeys = null,
+        Action<string>? logLine = null)
     {
         // Same field set as ApplyGeneratedPayloadMetadata, but merged into the
         // original JSON document so hand-maintained properties survive.
+        logLine ??= Console.WriteLine;
+        packageSourceModuleKeys ??= ResolveConfiguredModuleKeys(generatedConfig);
         var originalNode = JsonNode.Parse(
                 await File.ReadAllTextAsync(configPath),
                 documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true })
             as JsonObject
             ?? throw new InvalidOperationException($"Host profile config is not a JSON object: {configPath}");
 
-        originalNode["artifacts"] = JsonSerializer.SerializeToNode(generatedConfig.Artifacts, JsonOptions);
+        var profileArtifacts =
+            originalNode["artifacts"]?.Deserialize<List<ArtifactPayloadOptions>>(JsonOptions) ?? [];
         if (originalNode["sql"] is not JsonObject sqlNode)
         {
             sqlNode = new JsonObject();
             originalNode["sql"] = sqlNode;
         }
 
-        sqlNode["artifactVersionOverrides"] = JsonSerializer.SerializeToNode(generatedConfig.Sql.ArtifactVersionOverrides, JsonOptions);
-        sqlNode["artifactVersionVariableOverrides"] = JsonSerializer.SerializeToNode(generatedConfig.Sql.ArtifactVersionVariableOverrides, JsonOptions);
+        var profileOverrides =
+            sqlNode["artifactVersionOverrides"]?.Deserialize<Dictionary<string, string>>(JsonOptions) ?? new();
+        var profileVariableOverrides =
+            sqlNode["artifactVersionVariableOverrides"]?.Deserialize<Dictionary<string, Dictionary<string, string>>>(JsonOptions) ?? new();
+        var merged = MergePayloadMetadata(
+            profileArtifacts,
+            profileOverrides,
+            profileVariableOverrides,
+            generatedConfig,
+            packageSourceModuleKeys,
+            logLine);
+
+        originalNode["artifacts"] = JsonSerializer.SerializeToNode(merged.Artifacts, JsonOptions);
+        sqlNode["artifactVersionOverrides"] = JsonSerializer.SerializeToNode(merged.ArtifactVersionOverrides, JsonOptions);
+        sqlNode["artifactVersionVariableOverrides"] = JsonSerializer.SerializeToNode(merged.ArtifactVersionVariableOverrides, JsonOptions);
 
         if (generatedConfig.HostAgent.AppSettings?["HostAgent"] is JsonObject generatedHostAgentSettings
             && generatedHostAgentSettings.TryGetPropertyValue("Version", out var generatedVersion)
@@ -771,11 +792,24 @@ internal static partial class Program
         await AtomicJsonFile.WriteAsync(configPath, json + Environment.NewLine, new UTF8Encoding(false));
     }
 
-    private static void ApplyGeneratedPayloadMetadata(BootstrapConfig profileConfig, BootstrapConfig generatedConfig)
+    internal static void ApplyGeneratedPayloadMetadata(
+        BootstrapConfig profileConfig,
+        BootstrapConfig generatedConfig,
+        IReadOnlySet<string>? packageSourceModuleKeys = null,
+        Action<string>? logLine = null)
     {
-        profileConfig.Artifacts = generatedConfig.Artifacts;
-        profileConfig.Sql.ArtifactVersionOverrides = generatedConfig.Sql.ArtifactVersionOverrides;
-        profileConfig.Sql.ArtifactVersionVariableOverrides = generatedConfig.Sql.ArtifactVersionVariableOverrides;
+        logLine ??= Console.WriteLine;
+        packageSourceModuleKeys ??= ResolveConfiguredModuleKeys(generatedConfig);
+        var merged = MergePayloadMetadata(
+            profileConfig.Artifacts,
+            profileConfig.Sql.ArtifactVersionOverrides,
+            profileConfig.Sql.ArtifactVersionVariableOverrides,
+            generatedConfig,
+            packageSourceModuleKeys,
+            logLine);
+        profileConfig.Artifacts = merged.Artifacts;
+        profileConfig.Sql.ArtifactVersionOverrides = merged.ArtifactVersionOverrides;
+        profileConfig.Sql.ArtifactVersionVariableOverrides = merged.ArtifactVersionVariableOverrides;
 
         var generatedHostAgentSettings = generatedConfig.HostAgent.AppSettings?["HostAgent"] as JsonObject;
         var profileHostAgentSettings = profileConfig.HostAgent.AppSettings?["HostAgent"] as JsonObject;

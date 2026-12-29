@@ -599,6 +599,17 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Fixed
 
+- **`--refresh-installer-package` keeps profile-only artifact entries.** The
+  payload-metadata merge replaced the profile's whole `artifacts` array and both
+  SQL version-override maps with the generated values, so an artifact entry that
+  existed only in the host profile was lost without a message. Entries whose
+  component identity (module, app, package type, target) is missing from the
+  generated list are now kept with their own override entries and logged, one
+  line per kept entry. A kept entry whose module no longer exists in the package
+  sources is still kept, with a named warning. Entries with a generated
+  counterpart are still replaced, and shared override keys still take the
+  generated values, so no old version comes back.
+
 - **Shared scripts accept Unix absolute platform roots.** `Get-OmpPlatformFullPath`
   in `scripts/omp/validate-component-versions.helpers.ps1` rejected every path
   with a leading slash as Windows root-relative, so consumer builds on Linux
