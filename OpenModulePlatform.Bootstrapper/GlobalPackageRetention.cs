@@ -16,6 +16,10 @@ internal static class GlobalPackageRetention
 
     private const string TimestampFormat = "yyyyMMdd-HHmm";
     private const string InFlightSuffix = ".inflight";
+
+    // A package write should take minutes, not a full day. Waiting 24 hours also
+    // protects work that is still running or was interrupted during the same day.
+    private static readonly TimeSpan AbandonedInFlightAge = TimeSpan.FromHours(24);
     private static readonly Regex AutomaticPackageName = new(
         @"\Aomp-universal__global__(?<timestamp>[0-9]{8}-[0-9]{4})(?<extension>\.zip|\.innehall\.txt)\z",
         RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture);
@@ -37,9 +41,9 @@ internal static class GlobalPackageRetention
     private sealed record ParsedEntry(FileEntry File, DateTime Timestamp, bool IsContentList);
 
     /// <summary>
-    /// Marks a package before it is written. The marker is deliberately removed only
-    /// after staging succeeds; a failed or interrupted build therefore stays outside
-    /// retention. Marker failures are best-effort and never fail the build or stage.
+    /// Marks a package before it is written. A failed or interrupted automatic build
+    /// stays outside normal retention until its marker is old enough to be abandoned.
+    /// Marker failures are best-effort and never fail the build or stage.
     /// </summary>
     internal static void MarkPackageInFlight(string outputPath, Action<string> log)
     {
@@ -59,7 +63,7 @@ internal static class GlobalPackageRetention
         }
     }
 
-    internal static void MarkPackageStaged(string outputPath, Action<string> log)
+    internal static void ClearPackageInFlight(string outputPath, Action<string> log)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
         ArgumentNullException.ThrowIfNull(log);
@@ -71,6 +75,13 @@ internal static class GlobalPackageRetention
         {
             ReportMarkerWarning(log, outputPath, ex);
         }
+    }
+
+    internal static bool IsAutomaticGlobalPackage(string outputPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
+        return ParseName(Path.GetFileName(outputPath)) is { } match
+            && string.Equals(match.Groups["extension"].Value, ".zip", StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -182,6 +193,7 @@ internal static class GlobalPackageRetention
             return new RetentionResult(0, 0, 0);
         }
 
+        var abandonedResult = new RetentionResult(0, 0, 0);
         List<FileEntry> files;
         try
         {
@@ -196,6 +208,7 @@ internal static class GlobalPackageRetention
                 return new RetentionResult(0, 0, 0);
             }
 
+            abandonedResult = RemoveAbandonedInFlightPackages(exportsRoot, log);
             files = [];
             foreach (var path in Directory.EnumerateFiles(exportsRoot))
             {
@@ -219,13 +232,13 @@ internal static class GlobalPackageRetention
         catch (Exception ex) when (IsFileSystemFailure(ex))
         {
             log($"WARN: Global package retention could not inspect {exportsRoot}: {ex.Message}");
-            return new RetentionResult(0, 0, 0);
+            return abandonedResult;
         }
 
         var plan = Plan(files, keepCount);
-        var removedPackages = 0;
-        var removedLists = 0;
-        long freedBytes = 0;
+        var removedPackages = abandonedResult.RemovedPackageCount;
+        var removedLists = abandonedResult.RemovedContentListCount;
+        var freedBytes = abandonedResult.FreedBytes;
         foreach (var removal in plan.PackagesToRemove)
         {
             if (!TryDelete(exportsRoot, removal.Package, log, out var packageBytes, guardInFlight: true))
@@ -257,6 +270,136 @@ internal static class GlobalPackageRetention
             $"Global package retention: removed {removedPackages} package(s) and {removedLists} content list(s), "
             + $"freed {freedBytes} byte(s); keep limit {keepCount}.");
         return new RetentionResult(removedPackages, removedLists, freedBytes);
+    }
+
+    private static RetentionResult RemoveAbandonedInFlightPackages(string exportsRoot, Action<string> log)
+    {
+        var removedPackages = 0;
+        var removedLists = 0;
+        long freedBytes = 0;
+        var abandonedBeforeUtc = DateTime.UtcNow - AbandonedInFlightAge;
+        try
+        {
+            foreach (var markerPath in Directory.EnumerateFiles(
+                exportsRoot,
+                "*" + InFlightSuffix,
+                SearchOption.TopDirectoryOnly))
+            {
+                var markerName = Path.GetFileName(markerPath);
+                var packageName = markerName[..^InFlightSuffix.Length];
+                if (!IsAutomaticGlobalPackage(packageName))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    if ((File.GetAttributes(markerPath) & FileAttributes.ReparsePoint) != 0)
+                    {
+                        log($"WARN: Global package retention skipped reparse-point file: {markerName}");
+                        continue;
+                    }
+
+                    if (File.GetLastWriteTimeUtc(markerPath) > abandonedBeforeUtc)
+                    {
+                        continue;
+                    }
+
+                    if (File.Exists(Path.Join(exportsRoot, packageName)))
+                    {
+                        var package = new FileEntry(
+                            packageName,
+                            new FileInfo(Path.Join(exportsRoot, packageName)).Length);
+                        if (!TryDeleteAbandonedFile(
+                            exportsRoot,
+                            package,
+                            markerPath,
+                            abandonedBeforeUtc,
+                            log,
+                            out var packageBytes))
+                        {
+                            continue;
+                        }
+
+                        removedPackages++;
+                        freedBytes += packageBytes;
+                    }
+
+                    var listName = packageName[..^".zip".Length] + ".innehall.txt";
+                    if (File.Exists(Path.Join(exportsRoot, listName)))
+                    {
+                        var list = new FileEntry(listName, new FileInfo(Path.Join(exportsRoot, listName)).Length);
+                        if (!TryDeleteAbandonedFile(
+                            exportsRoot,
+                            list,
+                            markerPath,
+                            abandonedBeforeUtc,
+                            log,
+                            out var listBytes))
+                        {
+                            // Keep the marker so a later pass retries the content list.
+                            continue;
+                        }
+
+                        removedLists++;
+                        freedBytes += listBytes;
+                    }
+
+                    var marker = new FileEntry(markerName, new FileInfo(markerPath).Length);
+                    if (TryDeleteAbandonedFile(
+                        exportsRoot,
+                        marker,
+                        markerPath,
+                        abandonedBeforeUtc,
+                        log,
+                        out var markerBytes))
+                    {
+                        freedBytes += markerBytes;
+                    }
+                }
+                catch (Exception ex) when (IsFileSystemFailure(ex))
+                {
+                    log($"WARN: Global package retention could not remove abandoned files for {markerName}: {ex.Message}");
+                }
+            }
+        }
+        catch (Exception ex) when (IsFileSystemFailure(ex))
+        {
+            log($"WARN: Global package retention could not inspect in-flight markers in {exportsRoot}: {ex.Message}");
+        }
+
+        return new RetentionResult(removedPackages, removedLists, freedBytes);
+    }
+
+    private static bool TryDeleteAbandonedFile(
+        string exportsRoot,
+        FileEntry file,
+        string markerPath,
+        DateTime abandonedBeforeUtc,
+        Action<string> log,
+        out long freedBytes)
+    {
+        freedBytes = 0;
+        try
+        {
+            if (!File.Exists(markerPath))
+            {
+                return false;
+            }
+
+            if (File.GetLastWriteTimeUtc(markerPath) > abandonedBeforeUtc)
+            {
+                log($"Global package retention: kept in-flight package {Path.GetFileName(markerPath)[..^InFlightSuffix.Length]}.");
+                return false;
+            }
+        }
+        catch (Exception ex) when (IsFileSystemFailure(ex))
+        {
+            log($"WARN: Global package retention could not recheck {Path.GetFileName(markerPath)}: {ex.Message}");
+            return false;
+        }
+
+        return TryDelete(exportsRoot, file, log, out freedBytes);
     }
 
     private static bool TryDelete(

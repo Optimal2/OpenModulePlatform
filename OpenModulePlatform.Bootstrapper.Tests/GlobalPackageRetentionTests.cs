@@ -356,6 +356,81 @@ public sealed class GlobalPackageRetentionTests : IDisposable
     }
 
     [Fact]
+    public void AbandonedRefusedPackageIsRemovedWithoutDisplacingStagedPackages()
+    {
+        var importRoot = Path.Join(_testRoot, "import");
+        string[] stagedTimestamps = ["20261201-0100", "20261201-0200"];
+        foreach (var timestamp in stagedTimestamps)
+        {
+            WritePackage(timestamp, 10, 2);
+            Assert.NotNull(Program.StageGlobalPackage(PackagePath(timestamp), importRoot, 0, _ => { }));
+        }
+
+        WritePackage("20261201-0300", 30, 3);
+        var refusedTarget = Path.Join(importRoot, Path.GetFileName(PackagePath("20261201-0300")));
+        File.WriteAllText(refusedTarget, "existing");
+        Assert.Null(Program.StageGlobalPackage(PackagePath("20261201-0300"), importRoot, 2, _ => { }));
+        var marker = PackagePath("20261201-0300") + ".inflight";
+        File.SetLastWriteTimeUtc(marker, DateTime.UtcNow.AddHours(-25));
+        var lines = new List<string>();
+
+        var result = GlobalPackageRetention.Execute(_testRoot, 2, lines.Add);
+
+        Assert.Equal(1, result.RemovedPackageCount);
+        Assert.Equal(1, result.RemovedContentListCount);
+        Assert.False(File.Exists(PackagePath("20261201-0300")));
+        Assert.False(File.Exists(ListPath("20261201-0300")));
+        Assert.False(File.Exists(marker));
+        foreach (var timestamp in stagedTimestamps)
+        {
+            Assert.True(File.Exists(PackagePath(timestamp)));
+            Assert.True(File.Exists(ListPath(timestamp)));
+        }
+
+        Assert.Contains(lines, line => line.Contains("removed omp-universal__global__20261201-0300.zip.inflight", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void FreshInFlightPackageIsKeptDuringNormalPruning()
+    {
+        WritePackage("20261201-0100", 10, 2);
+        WritePackage("20261201-0200", 20, 2);
+        WritePackage("20261201-0300", 30, 3);
+        var marker = PackagePath("20261201-0300") + ".inflight";
+        File.WriteAllBytes(marker, []);
+        File.SetLastWriteTimeUtc(marker, DateTime.UtcNow);
+
+        var result = GlobalPackageRetention.Execute(_testRoot, 1, _ => { });
+
+        Assert.Equal(1, result.RemovedPackageCount);
+        Assert.True(File.Exists(PackagePath("20261201-0200")));
+        Assert.True(File.Exists(PackagePath("20261201-0300")));
+        Assert.True(File.Exists(ListPath("20261201-0300")));
+        Assert.True(File.Exists(marker));
+    }
+
+    [Fact]
+    public void OnlyAbandonedOrphanMarkersAndTheirListsAreRemoved()
+    {
+        var abandonedMarker = PackagePath("20261201-0100") + ".inflight";
+        var freshMarker = PackagePath("20261201-0200") + ".inflight";
+        File.WriteAllBytes(abandonedMarker, []);
+        File.WriteAllBytes(freshMarker, []);
+        File.WriteAllBytes(ListPath("20261201-0100"), [1]);
+        File.WriteAllBytes(ListPath("20261201-0200"), [1]);
+        File.SetLastWriteTimeUtc(abandonedMarker, DateTime.UtcNow.AddHours(-25));
+        File.SetLastWriteTimeUtc(freshMarker, DateTime.UtcNow);
+
+        var result = GlobalPackageRetention.Execute(_testRoot, 3, _ => { });
+
+        Assert.Equal(1, result.RemovedContentListCount);
+        Assert.False(File.Exists(abandonedMarker));
+        Assert.False(File.Exists(ListPath("20261201-0100")));
+        Assert.True(File.Exists(freshMarker));
+        Assert.True(File.Exists(ListPath("20261201-0200")));
+    }
+
+    [Fact]
     public void PackagesWithoutInFlightMarkersKeepLegacyPruningBehavior()
     {
         WritePackage("20261201-0100", 10, 2);

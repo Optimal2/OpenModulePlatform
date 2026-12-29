@@ -2275,6 +2275,12 @@ internal static partial class Program
                     }
 
                     UniversalPackageBuildResult result;
+                    var markAutomaticPackage = GlobalPackageRetention.IsAutomaticGlobalPackage(request.OutputPath);
+                    if (markAutomaticPackage)
+                    {
+                        GlobalPackageRetention.MarkPackageInFlight(request.OutputPath, message => Console.WriteLine("> " + message));
+                    }
+
                     try
                     {
                         result = CreateUniversalPackageZip(request, message => Console.WriteLine("> Warning: " + message));
@@ -2285,6 +2291,15 @@ internal static partial class Program
                         // including one another build wrote meanwhile, is never replaced.
                         Console.WriteLine($"> Refusing to create the package: {ex.Message}");
                         return 1;
+                    }
+                    finally
+                    {
+                        if (markAutomaticPackage)
+                        {
+                            // A manual package is not staged, so its write attempt is the
+                            // whole in-flight lifetime regardless of the outcome.
+                            GlobalPackageRetention.ClearPackageInFlight(request.OutputPath, message => Console.WriteLine("> " + message));
+                        }
                     }
 
                     Console.WriteLine($"> Universal module package: {result.PackagePath}");
@@ -7231,7 +7246,7 @@ ORDER BY ar.ArtifactId DESC;
             }
         }
 
-        GlobalPackageRetention.MarkPackageStaged(outputPath, ReportSafely);
+        GlobalPackageRetention.ClearPackageInFlight(outputPath, ReportSafely);
         ReportSafely($"Step 3/3 stage: staged package in HostAgent import folder: {importTarget}");
 
         // Only prune after the no-overwrite copy succeeds, before the optional import watch.
