@@ -170,8 +170,12 @@ function Find-OmpRepositoryRoot {
     $packagingScript = 'scripts\deployment\new-omp-artifact-package.ps1'
     if (Test-Path -LiteralPath (Join-Path $CurrentRepositoryRoot $packagingScript) -PathType Leaf) {
         $currentRoot = Get-BuildRepositoryFinalPath -Path $CurrentRepositoryRoot -BasePath $CurrentRepositoryRoot
-        if ([string]::IsNullOrWhiteSpace($ConfiguredRoot) -or
-            [string]::Equals($currentRoot, (Resolve-PathFromBase -Path $ConfiguredRoot -BasePath $CurrentRepositoryRoot).TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase)) {
+        if ([string]::IsNullOrWhiteSpace($ConfiguredRoot)) {
+            return $currentRoot
+        }
+        $explicitPath = Resolve-PathFromBase -Path $ConfiguredRoot -BasePath $CurrentRepositoryRoot
+        if ((Test-Path -LiteralPath (Join-Path $explicitPath $packagingScript) -PathType Leaf) -and
+            [string]::Equals($currentRoot, (Get-BuildRepositoryFinalPath -Path $explicitPath -BasePath $CurrentRepositoryRoot), [StringComparison]::OrdinalIgnoreCase)) {
             return $currentRoot
         }
     }

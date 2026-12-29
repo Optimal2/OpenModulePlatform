@@ -129,8 +129,9 @@ function Get-ProvenanceChangedPaths {
         question to those repository-relative paths; empty means the whole
         tree. -PackageFolder names the folder the package is written to:
         untracked packages directly in it that this repository exported
-        earlier are output, not source, and are left out. That does not apply
-        to a folder inside a project folder: a publish can include its files.
+        earlier are output, not source, and are left out. That applies only
+        when its top folder in the repository has no tracked files: a build can
+        include files from any folder that holds source.
     #>
     param(
         [Parameter(Mandatory = $true)][string]$RepositoryRoot,
@@ -141,14 +142,13 @@ function Get-ProvenanceChangedPaths {
     $ignoredFolder = ''
     if (-not [string]::IsNullOrWhiteSpace($PackageFolder)) {
         $ignoredFolder = [System.IO.Path]::GetFullPath($PackageFolder).TrimEnd('\', '/')
-        $folder = $ignoredFolder
-        while ((ConvertTo-OmpRepositoryRelativePath -RepositoryRoot $RepositoryRoot -FullPath $folder) -ne '') {
-            if ((Test-Path -LiteralPath $folder -PathType Container) -and
-                @(Get-ChildItem -LiteralPath $folder -Filter '*.*proj' -File -Force).Count -gt 0) {
+        $relativeFolder = ConvertTo-OmpRepositoryRelativePath -RepositoryRoot $RepositoryRoot -FullPath $ignoredFolder
+        if ($relativeFolder -ne '') {
+            $topFolder = @($relativeFolder -split '/')[0]
+            $tracked = Invoke-SourceProvenanceGit -RepositoryRoot $RepositoryRoot -Arguments @('ls-files', '--', ":(top,literal)$topFolder")
+            if ($tracked.ExitCode -ne 0 -or $tracked.Lines.Count -gt 0) {
                 $ignoredFolder = ''
-                break
             }
-            $folder = Split-Path -Parent $folder
         }
     }
 

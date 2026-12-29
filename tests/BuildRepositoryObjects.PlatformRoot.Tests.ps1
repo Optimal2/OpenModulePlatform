@@ -193,6 +193,10 @@ finally {
         $env:OpenModulePlatformRoot = $consumer
 
         { Invoke-PublishFixture -Repository $worktree -Platform $worktree -Output $output } | Should -Not -Throw
+
+        $alias = Join-Path $workRoot 'worktree-alias'
+        $null = New-Item -ItemType Junction -Path $alias -Target $worktree
+        { Invoke-PublishFixture -Repository $worktree -Platform $alias -Output $output } | Should -Not -Throw
     }
 
     It 'refuses two environment variables that name different checkouts' {

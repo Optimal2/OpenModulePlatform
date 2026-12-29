@@ -2008,6 +2008,13 @@ else {
                 continue
             }
 
+            # Check 14 covers projects outside the repository.
+            $refDirPrefix = $refDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+            $rootPrefix = $repositoryRoot.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+            if (-not $refDirPrefix.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                continue
+            }
+
             $relRefDir = $refDir.Substring($repositoryRoot.Length).TrimStart('\', '/')
             # A referenced project also compiles the files it links from outside its folder.
             foreach ($refWatchPath in @(@($relRefDir) + @(Get-OutOfProjectIncludePaths -ProjectPath $refDir -RepositoryRoot $repositoryRoot))) {

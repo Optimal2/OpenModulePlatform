@@ -161,21 +161,21 @@ Describe 'export-universal-package.ps1 gates' {
         $result.Message | Should -Match ([regex]::Escape("untracked: out/$File"))
     }
 
-    It 'Still counts an own package outside the package folder, or inside a project folder, as a source change' {
+    It 'Still counts an own package outside the package folder, or in a folder with tracked files, as a source change' {
         $root = New-ExportRepository
         (Invoke-RepositoryExport -Root $root -OutputFolder (Join-Path $root 'out')).Message | Should -BeNullOrEmpty
         (Invoke-RepositoryExport -Root $root -OutputFolder (Join-Path $root 'elsewhere')).Message | Should -Match 'untracked: out/'
 
         $web = New-ExportRepository
-        $folder = Join-Path $web 'Web\wwwroot'
-        $null = New-Item -ItemType Directory -Path (Join-Path $web 'Web')
-        [System.IO.File]::WriteAllText((Join-Path $web 'Web\Web.csproj'), '<Project />')
-        [System.IO.File]::SetAttributes((Join-Path $web 'Web\Web.csproj'), [System.IO.FileAttributes]::Hidden)
+        # Another project may publish everything under such a folder.
+        $folder = Join-Path $web 'tools\packages'
+        $null = New-Item -ItemType Directory -Path (Join-Path $web 'tools')
+        [System.IO.File]::WriteAllText((Join-Path $web 'tools\readme.txt'), 'published')
         $null = Invoke-ProvenanceGit -Root $web -Arguments @('add', '-A')
         $null = Invoke-ProvenanceGit -Root $web -Arguments @('-c', 'user.name=Export Fixture', '-c', 'user.email=export-fixture@example.local',
-            '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'add a project')
+            '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'add a tracked file')
         (Invoke-RepositoryExport -Root $web -OutputFolder $folder).Message | Should -BeNullOrEmpty
-        (Invoke-RepositoryExport -Root $web -OutputFolder $folder).Message | Should -Match 'untracked: Web/wwwroot/'
+        (Invoke-RepositoryExport -Root $web -OutputFolder $folder).Message | Should -Match 'untracked: tools/packages/'
     }
 
     It 'Refuses to write a package without any objects' {

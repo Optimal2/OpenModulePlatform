@@ -211,6 +211,30 @@ Describe 'Check 13 watches repository-wide .NET build inputs' {
         $result.Output | Should -Match 'Directory\.Packages\.props \(Transitive\.Library\)'
     }
 
+    It 'Leaves a changed project outside the repository to Check 14 (<Name>)' -ForEach @(
+        @{ Name = 'shorter path'; Folder = 'x' }
+        @{ Name = 'longer path'; Folder = 'a-project-folder-with-a-name-that-is-longer-than-the-repository-folder' }
+    ) {
+        $outside = Join-Path ([System.IO.Path]::GetTempPath()) "$Folder-$PID"
+        $null = New-Item -ItemType Directory -Path $outside -Force
+        try {
+            [System.IO.File]::WriteAllText((Join-Path $outside 'Outside.csproj'), '<Project Sdk="Microsoft.NET.Sdk" />')
+            $projectPath = Join-Path $script:repoRoot 'TestApp\TestApp.csproj'
+            [System.IO.File]::WriteAllText($projectPath, [System.IO.File]::ReadAllText($projectPath).Replace(
+                    '..\Library\Library.csproj', (Join-Path $outside 'Outside.csproj')))
+            Complete-BuildInputCommit -RootPath $script:repoRoot -Message 'Reference an outside project'
+            $baseCommit = (& git -C $script:repoRoot rev-parse HEAD).Trim()
+
+            $result = Invoke-ValidatorWithOutput -ValidatorPath $script:repo.ValidatorPath -BaseCommit $baseCommit
+
+            $result.Output | Should -Not -Match 'could not run|referenced-project change check|Exception'
+            $result.ExitCode | Should -Be 0
+        }
+        finally {
+            Remove-Item -LiteralPath $outside -Recurse -Force
+        }
+    }
+
     It 'Accepts a missing reference that is <Name>' -ForEach @(
         @{ Name = 'conditional on its existence'; Reference = '<ProjectReference Include="..\Missing\Missing.csproj" Condition="Exists(''..\Missing\Missing.csproj'')" />' }
         @{ Name = 'outside the repository'; Reference = '<ProjectReference Include="..\..\Elsewhere\Missing.csproj" />' }
