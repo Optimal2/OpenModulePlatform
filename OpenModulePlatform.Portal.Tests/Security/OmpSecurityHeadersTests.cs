@@ -27,6 +27,10 @@ public sealed class OmpSecurityHeadersTests
         ILoggerProvider? loggerProvider = null)
     {
         var builder = WebApplication.CreateBuilder();
+        // Several referenced apps copy their appsettings.json to this output folder, and the
+        // last copy wins. Read only what the test passes in, or a policy in that file decides
+        // the result.
+        builder.Configuration.Sources.Clear();
         builder.WebHost.UseTestServer();
         if (loggerProvider is not null)
         {
