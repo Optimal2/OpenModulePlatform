@@ -168,7 +168,8 @@ Describe 'export-universal-package.ps1 gates' {
 
         $web = New-ExportRepository
         # Another project may publish everything under such a folder.
-        $folder = Join-Path $web 'tools\packages'
+        # Windows accepts the folder name in another case.
+        $folder = Join-Path $web 'TOOLS\packages'
         $null = New-Item -ItemType Directory -Path (Join-Path $web 'tools')
         [System.IO.File]::WriteAllText((Join-Path $web 'tools\readme.txt'), 'published')
         $null = Invoke-ProvenanceGit -Root $web -Arguments @('add', '-A')
@@ -176,6 +177,10 @@ Describe 'export-universal-package.ps1 gates' {
             '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'add a tracked file')
         (Invoke-RepositoryExport -Root $web -OutputFolder $folder).Message | Should -BeNullOrEmpty
         (Invoke-RepositoryExport -Root $web -OutputFolder $folder).Message | Should -Match 'untracked: tools/packages/'
+
+        $atRoot = New-ExportRepository
+        (Invoke-RepositoryExport -Root $atRoot -OutputFolder $atRoot).Message | Should -BeNullOrEmpty
+        (Invoke-RepositoryExport -Root $atRoot -OutputFolder $atRoot).Message | Should -Match 'untracked: [^/]+\.zip'
     }
 
     It 'Refuses to write a package without any objects' {

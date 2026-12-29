@@ -153,8 +153,9 @@ function Find-OmpRepositoryRoot {
     .DESCRIPTION
         Order: -OmpRepositoryRoot, then the repository being built when it is
         the platform itself, then OMP_PLATFORM_ROOT, OpenModulePlatformRoot and
-        the sibling checkout. The platform always packages itself, so a build
-        in a second checkout or worktree does not use another commit's script.
+        the sibling checkout. Without an explicit root the platform packages
+        itself, so a build in a second checkout or worktree does not use
+        another commit's script.
 
         For a consumer the rules are those of resolve-platform-root.ps1: a root
         that is named but is not a platform checkout is an error, and so are two

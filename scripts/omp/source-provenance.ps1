@@ -145,8 +145,8 @@ function Get-ProvenanceChangedPaths {
         $relativeFolder = ConvertTo-OmpRepositoryRelativePath -RepositoryRoot $RepositoryRoot -FullPath $ignoredFolder
         if ($relativeFolder -ne '') {
             $topFolder = @($relativeFolder -split '/')[0]
-            $tracked = Invoke-SourceProvenanceGit -RepositoryRoot $RepositoryRoot -Arguments @('ls-files', '--', ":(top,literal)$topFolder")
-            if ($tracked.ExitCode -ne 0 -or $tracked.Lines.Count -gt 0) {
+            $tracked = Invoke-SourceProvenanceGit -RepositoryRoot $RepositoryRoot -Arguments @('ls-files', '--', ":(top,literal,icase)$topFolder")
+            if ($topFolder -eq '.' -or $tracked.ExitCode -ne 0 -or $tracked.Lines.Count -gt 0) {
                 $ignoredFolder = ''
             }
         }
