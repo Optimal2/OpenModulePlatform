@@ -59,9 +59,63 @@ public sealed class HostAgentSelfUpgradeTakeoverRuntimeDirectoryTests
         Assert.Same(failure, entry.Exception);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData(@"C:\Services\Previous\OtherService.exe")]
+    public async Task TakeoverLeavesPreviousServiceAloneWithoutHostAgentExecutable(string? executablePath)
+    {
+        var actions = new List<string>();
+        var logger = new ListLogger();
+
+        await RetirePreviousService(executablePath, actions, logger);
+
+        Assert.Empty(actions);
+        var entry = Assert.Single(logger.Entries);
+        Assert.Equal(LogLevel.Warning, entry.Level);
+        Assert.Contains(ServiceName, entry.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task TakeoverRetiresPreviousServiceWithHostAgentExecutable()
+    {
+        var actions = new List<string>();
+
+        await RetirePreviousService(
+            Path.Join(@"C:\Services\Previous", HostAgentServiceNames.HostAgentWindowsServiceExecutableName),
+            actions,
+            new ListLogger());
+
+        Assert.Equal(["quiesce-requested", "stopped", "quiesced", "deleted", "directory-removed"], actions);
+    }
+
+    private static async Task RetirePreviousService(
+        string? executablePath,
+        List<string> actions,
+        ILogger logger)
+        => await HostAgentSelfUpgradeService.RetirePreviousServiceForTakeoverAsync(
+            ServiceName,
+            executablePath,
+            logger,
+            _ =>
+            {
+                actions.Add("quiesce-requested");
+                return Task.CompletedTask;
+            },
+            () => actions.Add("stopped"),
+            _ =>
+            {
+                actions.Add("quiesced");
+                return Task.CompletedTask;
+            },
+            () => actions.Add("deleted"),
+            () => actions.Add("directory-removed"),
+            CancellationToken.None);
+
     private sealed class ListLogger : ILogger
     {
-        public List<(LogLevel Level, Exception? Exception)> Entries { get; } = [];
+        public List<(LogLevel Level, Exception? Exception, string Message)> Entries { get; } = [];
 
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
 
@@ -73,6 +127,6 @@ public sealed class HostAgentSelfUpgradeTakeoverRuntimeDirectoryTests
             TState state,
             Exception? exception,
             Func<TState, Exception?, string> formatter)
-            => Entries.Add((logLevel, exception));
+            => Entries.Add((logLevel, exception, formatter(state, exception)));
     }
 }

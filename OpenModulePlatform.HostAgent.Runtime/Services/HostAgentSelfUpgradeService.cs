@@ -233,21 +233,26 @@ public sealed class HostAgentSelfUpgradeService
             : null;
         var previousExecutablePath = WindowsServiceQuery.TryGetServiceExecutablePath(previousServiceName);
 
-        await _repository.RequestHostAgentQuiesceAsync(
-            hostId,
+        await RetirePreviousServiceForTakeoverAsync(
             previousServiceName,
-            $"Takeover by {_process.ServiceName}",
+            previousExecutablePath,
+            _logger,
+            ct => _repository.RequestHostAgentQuiesceAsync(
+                hostId,
+                previousServiceName,
+                $"Takeover by {_process.ServiceName}",
+                ct),
+            () => StopServiceIfRunning(previousServiceName, settings.SelfUpgrade.TakeoverStopTimeoutSeconds),
+            ct => _repository.MarkHostAgentQuiescedAsync(hostId, previousServiceName, ct),
+            () =>
+            {
+                if (settings.SelfUpgrade.DeletePreviousServiceAfterTakeover)
+                {
+                    DeleteServiceIfExists(previousServiceName);
+                }
+            },
+            () => TryDeletePreviousInstallDirectory(previousServiceName, previousExecutablePath, settings, cancellationToken),
             cancellationToken);
-
-        StopServiceIfRunning(previousServiceName, settings.SelfUpgrade.TakeoverStopTimeoutSeconds);
-        await _repository.MarkHostAgentQuiescedAsync(hostId, previousServiceName, cancellationToken);
-
-        if (settings.SelfUpgrade.DeletePreviousServiceAfterTakeover)
-        {
-            DeleteServiceIfExists(previousServiceName);
-        }
-
-        TryDeletePreviousInstallDirectory(previousServiceName, previousExecutablePath, settings, cancellationToken);
 
         var executablePath = FindHostAgentExecutable(AppContext.BaseDirectory);
         RunScChecked(CreateServiceArguments(
@@ -281,6 +286,45 @@ public sealed class HostAgentSelfUpgradeService
             "Completed HostAgent takeover. CurrentService={CurrentService}, PreviousService={PreviousService}",
             _process.ServiceName,
             previousServiceName);
+    }
+
+    internal static async Task RetirePreviousServiceForTakeoverAsync(
+        string previousServiceName,
+        string? previousExecutablePath,
+        ILogger logger,
+        Func<CancellationToken, Task> requestQuiesceAsync,
+        Action stopService,
+        Func<CancellationToken, Task> markQuiescedAsync,
+        Action deleteService,
+        Action deleteInstallDirectory,
+        CancellationToken cancellationToken)
+    {
+        if (!HostAgentServiceNames.IsHostAgentWindowsServiceExecutable(previousExecutablePath))
+        {
+            if (string.IsNullOrWhiteSpace(previousExecutablePath))
+            {
+                logger.LogWarning(
+                    "Leaving previous service alone during takeover because its executable path could not be read. Service={ServiceName}",
+                    previousServiceName);
+            }
+            else
+            {
+                logger.LogWarning(
+                    "Leaving previous service alone during takeover because its executable is not the HostAgent executable. Service={ServiceName}, ExecutablePath={ExecutablePath}",
+                    previousServiceName,
+                    previousExecutablePath);
+            }
+
+            return;
+        }
+
+        // Keep repository state changes inside the same guard as the service and directory
+        // actions: a service left untouched, or one that no longer exists, was not quiesced.
+        await requestQuiesceAsync(cancellationToken);
+        stopService();
+        await markQuiescedAsync(cancellationToken);
+        deleteService();
+        deleteInstallDirectory();
     }
 
     private async Task ValidateTakeoverReadinessAsync(
@@ -1414,7 +1458,8 @@ public sealed class HostAgentSelfUpgradeService
             return;
         }
 
-        var protectedDirectories = EnumerateHostAgentServices(settings, serviceNamePrefix)
+        var services = EnumerateHostAgentServices(settings, serviceNamePrefix);
+        var protectedDirectories = services
             .Select(service => service.ExecutablePath)
             .Where(path => !string.IsNullOrWhiteSpace(path))
             .Select(path => Path.GetDirectoryName(path!))
@@ -1424,15 +1469,15 @@ public sealed class HostAgentSelfUpgradeService
             .Concat(GetCredentialStoreProtectedDirectories(settings))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var fullDirectory in Directory
-                     .EnumerateDirectories(allowedRoot, "HostAgent-*", SearchOption.TopDirectoryOnly)
-                     .Select(Path.GetFullPath))
+        var directories = Directory
+            .EnumerateDirectories(allowedRoot, "HostAgent-*", SearchOption.TopDirectoryOnly)
+            .Select(Path.GetFullPath);
+        foreach (var fullDirectory in SelectOrphanedInstallDirectoriesForCleanup(
+                     services,
+                     directories,
+                     protectedDirectories,
+                     _logger))
         {
-            if (protectedDirectories.Contains(fullDirectory))
-            {
-                continue;
-            }
-
             try
             {
                 DirectoryDeletion.DeleteWithRetry(fullDirectory, cancellationToken);
@@ -1446,6 +1491,26 @@ public sealed class HostAgentSelfUpgradeService
                 _logger.LogDebug(ex, "Could not remove orphaned HostAgent install directory because access was denied. Directory={Directory}", fullDirectory);
             }
         }
+    }
+
+    internal static IReadOnlyList<string> SelectOrphanedInstallDirectoriesForCleanup(
+        IReadOnlyList<HostAgentServiceCandidate> services,
+        IEnumerable<string> directories,
+        IReadOnlySet<string> protectedDirectories,
+        ILogger logger)
+    {
+        var unreadableService = services.FirstOrDefault(service => string.IsNullOrWhiteSpace(service.ExecutablePath));
+        if (unreadableService is not null)
+        {
+            logger.LogWarning(
+                "Skipping orphaned HostAgent install directory cleanup because a service executable path could not be read and its install directory is unknown. Service={ServiceName}",
+                unreadableService.Name);
+            return [];
+        }
+
+        return directories
+            .Where(directory => !protectedDirectories.Contains(directory))
+            .ToArray();
     }
 
     private static string EnsureTrailingDirectorySeparator(string path)
@@ -1633,5 +1698,5 @@ public sealed class HostAgentSelfUpgradeService
         }
     }
 
-    private sealed record HostAgentServiceCandidate(string Name, string? ExecutablePath);
+    internal sealed record HostAgentServiceCandidate(string Name, string? ExecutablePath);
 }

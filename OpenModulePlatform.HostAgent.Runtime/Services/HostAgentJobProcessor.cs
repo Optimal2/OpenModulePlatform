@@ -2242,25 +2242,11 @@ public sealed class HostAgentJobProcessor
         }
 
         var serviceNamePrefix = ResolveServiceNamePrefixForMaintenance(settings, settings.ServiceName);
-        var referencingService = EnumerateHostAgentServices(settings, serviceNamePrefix)
-            .FirstOrDefault(service =>
-            {
-                if (string.IsNullOrWhiteSpace(service.ExecutablePath))
-                {
-                    return false;
-                }
-
-                var serviceDirectory = Path.GetDirectoryName(service.ExecutablePath);
-                return !string.IsNullOrWhiteSpace(serviceDirectory)
-                    && string.Equals(Path.GetFullPath(serviceDirectory), directory, GetPathComparison());
-            });
-
-        if (referencingService is not null)
+        var services = EnumerateHostAgentServices(settings, serviceNamePrefix);
+        var serviceRefusal = GetHostAgentDirectoryRemovalRefusal(directory, services, _logger);
+        if (serviceRefusal is not null)
         {
-            return CreateMaintenanceCleanupEntryResult(
-                entry,
-                "Skipped",
-                $"Refusing to delete the directory while Windows service '{referencingService.Name}' still references it.");
+            return CreateMaintenanceCleanupEntryResult(entry, "Skipped", serviceRefusal);
         }
 
         // Quarantine rather than delete: the scan's ownership model is narrow, so a
@@ -2314,6 +2300,43 @@ public sealed class HostAgentJobProcessor
         {
             return CreateMaintenanceCleanupEntryResult(entry, "Error", ex.Message);
         }
+    }
+
+    internal static string? GetHostAgentDirectoryRemovalRefusal(
+        string directory,
+        IReadOnlyList<HostAgentServiceCandidate> services,
+        ILogger logger)
+    {
+        var isHostAgentInstallDirectory = Path.GetFileName(
+                directory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+            .StartsWith("HostAgent-", StringComparison.OrdinalIgnoreCase);
+        var unreadableService = isHostAgentInstallDirectory
+            ? services.FirstOrDefault(service => string.IsNullOrWhiteSpace(service.ExecutablePath))
+            : null;
+        if (unreadableService is not null)
+        {
+            logger.LogWarning(
+                "Skipping HostAgent install directory removal because a service executable path could not be read and its install directory is unknown. Service={ServiceName}, Directory={Directory}",
+                unreadableService.Name,
+                directory);
+            return $"Refusing to delete or quarantine the directory while Windows service '{unreadableService.Name}' has an unreadable executable path and its install directory is unknown.";
+        }
+
+        var referencingService = services.FirstOrDefault(service =>
+        {
+            if (string.IsNullOrWhiteSpace(service.ExecutablePath))
+            {
+                return false;
+            }
+
+            var serviceDirectory = Path.GetDirectoryName(service.ExecutablePath);
+            return !string.IsNullOrWhiteSpace(serviceDirectory)
+                && string.Equals(Path.GetFullPath(serviceDirectory), directory, GetPathComparison());
+        });
+
+        return referencingService is null
+            ? null
+            : $"Refusing to delete the directory while Windows service '{referencingService.Name}' still references it.";
     }
 
     private async Task<MaintenanceCleanupEntryResult> CleanupDatabaseRowFindingAsync(
@@ -3355,7 +3378,7 @@ public sealed class HostAgentJobProcessor
         }
     }
 
-    private sealed record HostAgentServiceCandidate(
+    internal sealed record HostAgentServiceCandidate(
         string Name,
         string? State,
         string? ExecutablePath);
