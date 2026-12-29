@@ -62,15 +62,14 @@ public sealed class SampleRollUpTests(SampleRollUpTestFixture fixture) : IClassF
     [Fact]
     public async Task QueryCostSnapshotKeepsTheDaysTotalsWhenTheCountersRestart()
     {
-        const string capture = "EXEC omp.CaptureQueryCostSnapshot @TopStatements = 500;";
         await fixture.ScalarAsync<int>("SELECT COUNT(1) FROM omp.Hosts;");
-        await fixture.ExecuteAsync(capture);
+        await CaptureQueryCostAsync();
         Assert.NotEqual(0, await fixture.ScalarAsync<int>("SELECT COUNT(1) FROM omp.QueryCostSnapshots;"));
 
         // Totals from before a restart are higher than anything the new counters hold.
         await fixture.ExecuteAsync(
             "UPDATE omp.QueryCostSnapshots SET ExecutionCount = 900000000, TotalElapsedTimeMs = 900000000;");
-        await fixture.ExecuteAsync(capture);
+        await CaptureQueryCostAsync();
         Assert.Equal(
             0,
             await fixture.ScalarAsync<int>(
@@ -80,7 +79,7 @@ public sealed class SampleRollUpTests(SampleRollUpTestFixture fixture) : IClassF
         // The longest single execution is kept on its own.
         await fixture.ExecuteAsync(
             "UPDATE omp.QueryCostSnapshots SET TotalElapsedTimeMs = 900000000, ExecutionCount = 0, TotalLogicalReads = -1, MaxElapsedTimeMs = -1, StatementText = N'earlier', PlanCreatedUtc = '2020-01-01';");
-        await fixture.ExecuteAsync(capture);
+        await CaptureQueryCostAsync();
         Assert.Equal(
             0,
             await fixture.ScalarAsync<int>(
@@ -92,11 +91,31 @@ public sealed class SampleRollUpTests(SampleRollUpTestFixture fixture) : IClassF
 
         // Growing counters still replace the earlier capture of the day.
         await fixture.ExecuteAsync("UPDATE omp.QueryCostSnapshots SET ExecutionCount = -1, TotalElapsedTimeMs = 0;");
-        await fixture.ExecuteAsync(capture);
+        await CaptureQueryCostAsync();
         Assert.NotEqual(
             0,
             await fixture.ScalarAsync<int>(
                 "SELECT COUNT(1) FROM omp.QueryCostSnapshots WHERE ExecutionCount > 0 AND CapturedUtc > FirstCapturedUtc;"));
+    }
+
+    private async Task CaptureQueryCostAsync()
+    {
+        const int databaseInTransition = 952;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await fixture.ExecuteAsync("EXEC omp.CaptureQueryCostSnapshot @TopStatements = 500;");
+                return;
+            }
+            catch (SqlException ex) when (ex.Number == databaseInTransition && attempt < 50)
+            {
+                // The capture reads the plans of every database on the server, and a
+                // parallel test class is dropping its own. The product tries again
+                // the next hour.
+                await Task.Delay(100);
+            }
+        }
     }
 
     private async Task WaitUntilBlockedAsync(int sessionId, Task run)
