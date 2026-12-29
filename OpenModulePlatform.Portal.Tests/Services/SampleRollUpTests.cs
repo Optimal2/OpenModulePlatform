@@ -76,25 +76,19 @@ public sealed class SampleRollUpTests(SampleRollUpTestFixture fixture) : IClassF
             await fixture.ScalarAsync<int>(
                 "SELECT COUNT(1) FROM omp.QueryCostSnapshots WHERE ExecutionCount < 900000000 AND CapturedUtc > FirstCapturedUtc;"));
 
-        // Each counter keeps its own highest value, also when only the total time was lower.
+        // The totals of one row come from one capture, or the average time would be wrong.
+        // The longest single execution is kept on its own.
         await fixture.ExecuteAsync(
-            "UPDATE omp.QueryCostSnapshots SET TotalElapsedTimeMs = 900000000, ExecutionCount = 0, MaxElapsedTimeMs = -1;");
-        await fixture.ExecuteAsync(capture);
-        Assert.NotEqual(
-            0,
-            await fixture.ScalarAsync<int>(
-                """
-                SELECT COUNT(1)
-                FROM omp.QueryCostSnapshots
-                WHERE TotalElapsedTimeMs = 900000000 AND ExecutionCount > 0 AND MaxElapsedTimeMs >= 0;
-                """));
-        await fixture.ExecuteAsync(
-            "UPDATE omp.QueryCostSnapshots SET TotalElapsedTimeMs = 0, ExecutionCount = 900000000, TotalLogicalReads = 900000000;");
+            "UPDATE omp.QueryCostSnapshots SET TotalElapsedTimeMs = 900000000, ExecutionCount = 0, TotalLogicalReads = -1, MaxElapsedTimeMs = -1;");
         await fixture.ExecuteAsync(capture);
         Assert.Equal(
             0,
             await fixture.ScalarAsync<int>(
-                "SELECT COUNT(1) FROM omp.QueryCostSnapshots WHERE CapturedUtc > FirstCapturedUtc AND (ExecutionCount < 900000000 OR TotalLogicalReads < 900000000);"));
+                "SELECT COUNT(1) FROM omp.QueryCostSnapshots WHERE CapturedUtc > FirstCapturedUtc AND TotalElapsedTimeMs = 900000000 AND (ExecutionCount <> 0 OR TotalLogicalReads <> -1);"));
+        Assert.NotEqual(
+            0,
+            await fixture.ScalarAsync<int>(
+                "SELECT COUNT(1) FROM omp.QueryCostSnapshots WHERE TotalElapsedTimeMs = 900000000 AND MaxElapsedTimeMs >= 0;"));
 
         // Growing counters still replace the earlier capture of the day.
         await fixture.ExecuteAsync("UPDATE omp.QueryCostSnapshots SET ExecutionCount = -1, TotalElapsedTimeMs = 0;");

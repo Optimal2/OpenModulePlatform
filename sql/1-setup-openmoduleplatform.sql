@@ -1616,17 +1616,18 @@ BEGIN
         ON target.SampleDateUtc = @todayUtc
        AND target.QueryHash = source.QueryHash
     -- The counters restart from zero after a server restart or a plan eviction. Keep
-    -- the day's highest value of each counter instead of the smaller new one.
+    -- the totals of the capture with the most elapsed time. They stay together, because
+    -- the average time is elapsed time divided by executions.
     WHEN MATCHED THEN
         UPDATE SET
             StatementText = source.StatementText,
-            ExecutionCount = CASE WHEN source.ExecutionCount > target.ExecutionCount
+            ExecutionCount = CASE WHEN source.TotalElapsedTimeMs >= target.TotalElapsedTimeMs
                 THEN source.ExecutionCount ELSE target.ExecutionCount END,
-            TotalWorkerTimeMs = CASE WHEN source.TotalWorkerTimeMs > target.TotalWorkerTimeMs
+            TotalWorkerTimeMs = CASE WHEN source.TotalElapsedTimeMs >= target.TotalElapsedTimeMs
                 THEN source.TotalWorkerTimeMs ELSE target.TotalWorkerTimeMs END,
-            TotalElapsedTimeMs = CASE WHEN source.TotalElapsedTimeMs > target.TotalElapsedTimeMs
+            TotalElapsedTimeMs = CASE WHEN source.TotalElapsedTimeMs >= target.TotalElapsedTimeMs
                 THEN source.TotalElapsedTimeMs ELSE target.TotalElapsedTimeMs END,
-            TotalLogicalReads = CASE WHEN source.TotalLogicalReads > target.TotalLogicalReads
+            TotalLogicalReads = CASE WHEN source.TotalElapsedTimeMs >= target.TotalElapsedTimeMs
                 THEN source.TotalLogicalReads ELSE target.TotalLogicalReads END,
             MaxElapsedTimeMs = CASE WHEN source.MaxElapsedTimeMs > target.MaxElapsedTimeMs
                                     THEN source.MaxElapsedTimeMs ELSE target.MaxElapsedTimeMs END,
