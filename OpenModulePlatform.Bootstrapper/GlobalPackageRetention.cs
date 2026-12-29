@@ -85,7 +85,9 @@ internal static class GlobalPackageRetention
     internal static T WriteManualPackage<T>(string outputPath, Func<T> write, Action<string> log)
     {
         ArgumentNullException.ThrowIfNull(write);
-        if (!IsAutomaticGlobalPackage(outputPath))
+        // A file that is already there belongs to another build. A marker left by a
+        // failed write would get it deleted as abandoned.
+        if (!IsAutomaticGlobalPackage(outputPath) || File.Exists(outputPath))
         {
             return write();
         }
@@ -100,7 +102,7 @@ internal static class GlobalPackageRetention
         }
         catch (OutputFileExistsException)
         {
-            // The file belongs to another build. A marker would get it deleted as abandoned.
+            // Another build claimed the name after the check above.
             clearMarker = true;
             throw;
         }

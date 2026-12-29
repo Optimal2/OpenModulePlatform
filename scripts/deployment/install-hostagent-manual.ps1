@@ -364,13 +364,22 @@ function Find-HostAgentPayloadDirectory {
     }
 
     # A folder named after a version states what it holds. Only the part from the
-    # selected folder down counts; a parent folder can carry any number.
+    # selected folder down counts; a parent folder can carry any number. A folder
+    # with the requested version goes before folders that state no version.
     $parent = Split-Path -Parent $Root
-    $selected = @($candidates | Where-Object {
-            $names = $_.Substring(([string]$parent).Length).Split([char[]]'\/')
-            $versions = @($names | Where-Object { $_ -match '^v?\d{1,3}(\.\d+){2,3}$' } | ForEach-Object { $_.TrimStart('v') })
-            $versions.Count -eq 0 -or $versions -contains $VersionText
-        })
+    $exact = @()
+    $unversioned = @()
+    foreach ($candidate in $candidates) {
+        $names = $candidate.Substring(([string]$parent).Length).Split([char[]]'\/')
+        $versions = @($names |
+                Where-Object { $_ -match '^v?\d{1,3}(\.\d+){2,3}([-+][0-9a-z-]+(\.[0-9a-z-]+)*)?$' } |
+                ForEach-Object { $_.TrimStart([char[]]'vV') })
+        if ($versions -contains $VersionText) { $exact += $candidate }
+        elseif ($versions.Count -eq 0) { $unversioned += $candidate }
+    }
+
+    $selected = if ($exact.Count -gt 0) { $exact } else { $unversioned }
+    $selected = @($selected)
     if ($selected.Count -eq 0) {
         throw "HostAgent $VersionText was not found below '$Root'. Folders found: $($candidates -join '; ')."
     }

@@ -109,6 +109,7 @@ Describe 'Manual HostAgent installation service and path guards' {
     It 'stops when the payload folders <Folders> below <Root> do not name one HostAgent 1.2.3' -ForEach @(
         @{ Root = '1.2.2'; Folders = @('.'); Message = '*1.2.3 was not found*1.2.2*' }
         @{ Root = 'store'; Folders = @('1.2.2'); Message = '*1.2.3 was not found*1.2.2*' }
+        @{ Root = 'store'; Folders = @('1.2.3-rc.1'); Message = '*1.2.3 was not found*1.2.3-rc.1*' }
         @{ Root = 'store'; Folders = @('new', 'old'); Message = '*Several HostAgent folders*new*old*' }
     ) {
         $inputRoot = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N') + "\$Root")
@@ -117,6 +118,19 @@ Describe 'Manual HostAgent installation service and path guards' {
         }
 
         { Find-HostAgentPayloadDirectory -Root $inputRoot -VersionText '1.2.3' } | Should -Throw $Message
+    }
+
+    It 'prefers <Expected> among <Folders> for HostAgent <Version>' -ForEach @(
+        @{ Folders = @('1.2.3', '1.2.3-rc.1'); Version = '1.2.3'; Expected = '1.2.3' }
+        @{ Folders = @('1.2.3', '1.2.3-rc.1'); Version = '1.2.3-rc.1'; Expected = '1.2.3-rc.1' }
+        @{ Folders = @('V1.2.3', '1.2.2', 'copy'); Version = '1.2.3'; Expected = 'V1.2.3' }
+    ) {
+        $inputRoot = Join-Path $TestDrive ([Guid]::NewGuid().ToString('N') + '\store')
+        foreach ($folder in $Folders) {
+            $null = New-Item -ItemType File -Path (Join-Path $inputRoot "$folder\OpenModulePlatform.HostAgent.WindowsService.exe") -Force
+        }
+
+        Find-HostAgentPayloadDirectory -Root $inputRoot -VersionText $Version | Should -Be (Join-Path $inputRoot $Expected)
     }
 
     It 'rejects Sentinel as an explicit account reference service' {
