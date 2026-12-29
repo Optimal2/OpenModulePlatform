@@ -137,6 +137,10 @@ ORDER BY ai.SortOrder,
     private static bool IsSwitchedOff(PortalAppEntry app)
         => app.RequiredPermissions.Contains(SwitchedOffMarker);
 
+    /// <summary>Removes the apps of switched-off modules and module instances.</summary>
+    public static IReadOnlyList<PortalAppEntry> ExcludeSwitchedOff(IReadOnlyList<PortalAppEntry> apps)
+        => apps.Where(static app => !IsSwitchedOff(app)).ToList();
+
     /// <summary>
     /// Applies RBAC filtering to catalog entries already loaded from the database
     /// and removes the apps of switched-off modules.
@@ -145,13 +149,8 @@ ORDER BY ai.SortOrder,
         IReadOnlyList<PortalAppEntry> apps,
         IReadOnlySet<string> permissions)
     {
-        return apps.Where(app =>
+        return ExcludeSwitchedOff(apps).Where(app =>
         {
-            if (IsSwitchedOff(app))
-            {
-                return false;
-            }
-
             if (app.RequiredPermissions.Count == 0)
             {
                 return true;

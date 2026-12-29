@@ -30,7 +30,8 @@ IF OBJECT_ID(N'omp.HostAgentDesiredStates', N'U') IS NOT NULL
 BEGIN
     INSERT INTO @HostArtifactReferences(ReferenceKind, ReferenceKey, ArtifactId)
     SELECT N'HostAgent desired state', CONVERT(nvarchar(100), desired.HostId), desired.ArtifactId
-    FROM omp.HostAgentDesiredStates desired;
+    FROM omp.HostAgentDesiredStates desired
+    WHERE desired.IsEnabled = 1;
 END;
 
 IF OBJECT_ID(N'omp.HostArtifactRequirements', N'U') IS NOT NULL

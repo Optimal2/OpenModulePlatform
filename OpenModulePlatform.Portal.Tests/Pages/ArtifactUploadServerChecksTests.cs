@@ -57,6 +57,40 @@ public sealed class ArtifactUploadServerChecksTests(ArtifactUploadServerChecksTe
         Assert.NotEqual(OldHash, await ReadHashAsync(upload.ArtifactId));
     }
 
+    [Fact]
+    public async Task BlankFieldsAreFilledFromTheFileName()
+    {
+        using var upload = await CreateUploadAsync("{module}__{app}__web-app__site__1.0.0.zip");
+        ClearField(nameof(ArtifactUploadModel.InputModel.AppId));
+        ClearField(nameof(ArtifactUploadModel.InputModel.TargetName));
+        ClearField(nameof(ArtifactUploadModel.InputModel.Version));
+        upload.Model.Input.AppId = 0;
+        upload.Model.Input.TargetName = null;
+        upload.Model.Input.Version = string.Empty;
+
+        var result = await upload.Model.OnPost(CancellationToken.None);
+
+        Assert.IsType<RedirectToPageResult>(result);
+        Assert.Equal("new payload", await File.ReadAllTextAsync(upload.StoredFile));
+
+        // Model binding leaves this entry for a required field that was posted blank.
+        void ClearField(string name)
+            => upload.Model.ModelState.AddModelError("Input." + name, "The field is required.");
+    }
+
+    [Fact]
+    public async Task AFileNameValueThatIsTooLongIsRefused()
+    {
+        var version = "1.0.0-" + new string('a', 60);
+        using var upload = await CreateUploadAsync("{module}__{app}__web-app__site__" + version + ".zip");
+        upload.Model.Input.Version = string.Empty;
+
+        var result = await upload.Model.OnPost(CancellationToken.None);
+
+        Assert.IsType<PageResult>(result);
+        Assert.Single(upload.Model.ModelState["Input.Version"]!.Errors);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

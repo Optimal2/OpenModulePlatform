@@ -11,9 +11,10 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
 // profile, server or production test exports are used.
 function dashboard(widgetId = -1) {
     const requests = [];
+    const storage = new Map();
     const saveButton = { disabled: false, setAttribute() {} };
     const root = {
-        dataset: { saveUrl: '/dashboard/save', removeUrl: '/dashboard/remove' },
+        dataset: { saveUrl: '/dashboard/save', removeUrl: '/dashboard/remove', dashboardDraftKey: 'test', canEdit: 'true' },
         classList: { toggle() {} },
         querySelector: selector => selector === '[data-dashboard-save]' ? saveButton : null
     };
@@ -23,6 +24,7 @@ function dashboard(widgetId = -1) {
         offsetWidth: 320,
         offsetHeight: 160,
         closest: () => root,
+        querySelector: () => null,
         cloneNode() { return createWidget(this.dataset, this.style); }
     });
     const canvas = {
@@ -37,7 +39,14 @@ function dashboard(widgetId = -1) {
     };
     const context = {
         FormData,
-        window: { CSS: { escape: value => value }, addEventListener() {} },
+        window: {
+            CSS: { escape: value => value }, addEventListener() {}, clearTimeout() {},
+            localStorage: {
+                getItem: key => storage.get(key) ?? null,
+                setItem: (key, value) => storage.set(key, value),
+                removeItem: key => storage.delete(key)
+            }
+        },
         document: { readyState: 'loading', addEventListener() {} },
         fetch: (url, options) => new Promise((resolve, reject) => {
             requests.push({
@@ -60,6 +69,7 @@ function dashboard(widgetId = -1) {
     const api = context.window.testApi;
     return {
         requests, canvas, state, saveButton,
+        draft: () => storage.size === 0 ? null : JSON.parse([...storage.values()][0]),
         save: () => api.saveDashboardChanges(root, canvas, '', state),
         isDirty: () => api.updateDashboardDirtyState(root, canvas, state)
     };
@@ -140,6 +150,32 @@ test('a widget removed while another removal is sent stays pending', async () =>
     await saving;
     assert.deepEqual([...d.state.pendingRemovedWidgetIds], [12]);
     assert.equal(d.isDirty(), true);
+});
+
+test('a failed removal keeps the new widget under its real ID', async () => {
+    const d = dashboard();
+    d.state.pendingRemovedWidgetIds.add(11);
+    const failed = assert.rejects(d.save());
+    await settle();
+    d.requests[0].respond(created);
+    await settle();
+    assert.equal(d.requests[1].url, '/dashboard/remove');
+    d.requests[1].fail();
+    await failed;
+    assert.deepEqual(d.draft().widgets.map(widget => widget.userActiveWidgetId), [57]);
+    assert.deepEqual(d.draft().pendingRemovedWidgetIds, [11]);
+    assert.deepEqual([...d.state.addedWidgetIds], [57]);
+    assert.equal(d.isDirty(), true);
+
+    const retry = d.save();
+    await settle();
+    d.requests[2].respond({ addedWidgets: [] });
+    await settle();
+    d.requests[3].respond({});
+    await retry;
+    assert.equal(d.draft(), null);
+    assert.equal(d.state.addedWidgetIds.size, 0);
+    assert.equal(d.isDirty(), false);
 });
 
 test('a failed save enables Save again, and a save that waited for it is still sent', async () => {

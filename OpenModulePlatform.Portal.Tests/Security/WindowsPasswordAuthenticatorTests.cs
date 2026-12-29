@@ -99,30 +99,39 @@ public sealed class WindowsPasswordAuthenticatorTests
     }
 
     [Fact]
-    public void Authenticate_WhenTrustSnapshotReadFails_RetriesOnTheNextAttempt()
+    public void Authenticate_WhenTrustSnapshotReadFails_RetriesAfterAShortTime()
     {
         if (!OperatingSystem.IsWindows())
         {
             return;
         }
 
+        var timeProvider = new ManualTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
         var readCount = 0;
-        var authenticator = CreateAuthenticator(() =>
-        {
-            readCount++;
-            if (readCount == 1)
+        var authenticator = CreateAuthenticator(
+            () =>
             {
-                throw new Win32Exception(1355);
-            }
+                readCount++;
+                if (readCount == 1)
+                {
+                    // A directory outage ends in a timeout, not at once.
+                    timeProvider.Advance(TimeSpan.FromMinutes(1));
+                    throw new Win32Exception(1355);
+                }
 
-            return ["EXAMPLE"];
-        });
+                return ["EXAMPLE"];
+            },
+            timeProvider: timeProvider);
 
         var first = authenticator.Authenticate(@"UNTRUSTED\operator", "test-password");
-        var second = authenticator.Authenticate(@"UNTRUSTED\operator", "test-password");
-
+        var queued = authenticator.Authenticate(@"UNTRUSTED\operator", "test-password");
         Assert.True(first.IsInfrastructureError);
-        Assert.True(second.IsDomainNotAllowed);
+        Assert.True(queued.IsInfrastructureError);
+        Assert.Equal(1, readCount);
+
+        timeProvider.Advance(WindowsPasswordAuthenticator.TrustFailureLifetime);
+        var later = authenticator.Authenticate(@"UNTRUSTED\operator", "test-password");
+        Assert.True(later.IsDomainNotAllowed);
         Assert.Equal(2, readCount);
     }
 

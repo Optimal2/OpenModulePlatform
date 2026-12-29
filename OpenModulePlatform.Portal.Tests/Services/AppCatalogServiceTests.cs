@@ -60,6 +60,10 @@ public sealed class AppCatalogServiceTests : IClassFixture<AppCatalogTestFixture
         var disabled = await CreateLinkResolverAsync();
         Assert.False(disabled.Resolve(appLink).IsVisible);
         Assert.False(disabled.Resolve(pageLink).IsVisible);
+
+        // Anonymous development mode skips the permissions, not the switch.
+        var anonymous = await CreateLinkResolverAsync(allowAll: true);
+        Assert.False(anonymous.Resolve(appLink).IsVisible);
     }
 
     [WindowsFact]
@@ -80,7 +84,7 @@ public sealed class AppCatalogServiceTests : IClassFixture<AppCatalogTestFixture
             await catalog.GetEnabledWebAppsAsync(CancellationToken.None),
             new HashSet<string>());
 
-    private async Task<PortalEntryService.PortalLinkResolver> CreateLinkResolverAsync()
+    private async Task<PortalEntryService.PortalLinkResolver> CreateLinkResolverAsync(bool allowAll = false)
     {
         var db = _fixture.CreateConnectionFactory();
         var entries = new PortalEntryService(db, new AppCatalogService(db));
@@ -90,7 +94,7 @@ public sealed class AppCatalogServiceTests : IClassFixture<AppCatalogTestFixture
         return await entries.CreateLinkResolverAsync(
             httpContext.Request,
             new HashSet<string>(),
-            allowAll: false,
+            allowAll,
             CancellationToken.None);
     }
 }

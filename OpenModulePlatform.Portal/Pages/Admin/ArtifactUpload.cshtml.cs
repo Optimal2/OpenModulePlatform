@@ -504,9 +504,11 @@ public sealed class ArtifactUploadModel : OmpPortalPageModel
             option => option.ModuleKey.Equals(metadata.ModuleKey, StringComparison.OrdinalIgnoreCase)
                 && option.AppKey.Equals(metadata.AppKey, StringComparison.OrdinalIgnoreCase));
 
+        var before = (Input.PackageType, Input.TargetName, Input.Version, Input.RelativePath);
         if (Input.AppId <= 0 && app is not null)
         {
             Input.AppId = app.AppId;
+            AcceptFilledValue(nameof(Input.AppId), Input.AppId);
         }
 
         Input.PackageType = FillBlank(Input.PackageType, metadata.PackageType);
@@ -515,8 +517,28 @@ public sealed class ArtifactUploadModel : OmpPortalPageModel
         Input.RelativePath = FillBlank(
             Input.RelativePath,
             BuildDefaultRelativePath(metadata.TargetName, metadata.PackageType, metadata.Version));
+        if (Input.PackageType != before.PackageType) AcceptFilledValue(nameof(Input.PackageType), Input.PackageType);
+        if (Input.TargetName != before.TargetName) AcceptFilledValue(nameof(Input.TargetName), Input.TargetName);
+        if (Input.Version != before.Version) AcceptFilledValue(nameof(Input.Version), Input.Version);
+        if (Input.RelativePath != before.RelativePath) AcceptFilledValue(nameof(Input.RelativePath), Input.RelativePath);
 
         return metadata;
+    }
+
+    /// <summary>
+    /// Model binding has already rejected the blank field, and the form shows the posted
+    /// value as long as that entry remains. Replace the entry with a check of the new value.
+    /// </summary>
+    private void AcceptFilledValue(string propertyName, object? value)
+    {
+        var key = $"{nameof(Input)}.{propertyName}";
+        ModelState.Remove(key);
+        var errors = new List<ValidationResult>();
+        Validator.TryValidateProperty(value, new ValidationContext(Input) { MemberName = propertyName }, errors);
+        foreach (var error in errors)
+        {
+            ModelState.AddModelError(key, error.ErrorMessage ?? string.Empty);
+        }
     }
 
     private void ValidateInput(FilenameMetadata? filenameMetadata)

@@ -13,6 +13,7 @@ public sealed class WindowsPasswordAuthenticator
 {
     private const string AuthenticationType = "WindowsPassword";
     internal static readonly TimeSpan TrustSnapshotLifetime = TimeSpan.FromMinutes(2);
+    internal static readonly TimeSpan TrustFailureLifetime = TimeSpan.FromSeconds(15);
 
     private readonly ILogger<WindowsPasswordAuthenticator> _log;
     private readonly Func<IReadOnlyCollection<string>> _readTrustedDomainNames;
@@ -22,6 +23,8 @@ public sealed class WindowsPasswordAuthenticator
     private readonly object _trustSnapshotLock = new();
     private IReadOnlyCollection<string>? _trustedDomainNames;
     private DateTimeOffset _trustedDomainNamesExpireUtc;
+    private int _trustReadErrorCode;
+    private DateTimeOffset _trustReadErrorExpiresUtc;
 
     public WindowsPasswordAuthenticator(
         ILogger<WindowsPasswordAuthenticator> log,
@@ -112,9 +115,9 @@ public sealed class WindowsPasswordAuthenticator
 
     private IReadOnlyCollection<string> GetTrustedDomainNames()
     {
-        // Trust discovery can call several domain controllers. Cache only a
-        // successful snapshot, and serialize refreshes so concurrent rejected
-        // attempts cannot each start the same remote enumeration.
+        // Trust discovery can call several domain controllers. Serialize refreshes so
+        // concurrent attempts cannot each start the same remote enumeration, and keep
+        // a failure for a short time so that waiting attempts do not each time out.
         lock (_trustSnapshotLock)
         {
             var now = _timeProvider.GetUtcNow();
@@ -123,7 +126,24 @@ public sealed class WindowsPasswordAuthenticator
                 return _trustedDomainNames;
             }
 
-            var names = WindowsDomainTrustReader.MergeDomainNames(_readTrustedDomainNames());
+            if (now < _trustReadErrorExpiresUtc)
+            {
+                throw new Win32Exception(_trustReadErrorCode);
+            }
+
+            IReadOnlyCollection<string> names;
+            try
+            {
+                names = WindowsDomainTrustReader.MergeDomainNames(_readTrustedDomainNames());
+            }
+            catch (Win32Exception ex)
+            {
+                // The read itself can take longer than the lifetime, so start it now.
+                _trustReadErrorCode = ex.NativeErrorCode;
+                _trustReadErrorExpiresUtc = _timeProvider.GetUtcNow().Add(TrustFailureLifetime);
+                throw;
+            }
+
             _trustedDomainNames = names;
             _trustedDomainNamesExpireUtc = now.Add(TrustSnapshotLifetime);
             return names;

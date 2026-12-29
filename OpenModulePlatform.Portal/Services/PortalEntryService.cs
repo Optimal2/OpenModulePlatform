@@ -238,7 +238,9 @@ WHERE entry_key = N'portal:admin-dashboard-widgets';";
         CancellationToken ct)
     {
         var allApps = await _catalog.GetEnabledWebAppsAsync(ct);
-        var accessibleApps = (allowAll ? allApps : _catalog.FilterByPermissions(allApps, permissions))
+        var accessibleApps = (allowAll
+                ? AppCatalogService.ExcludeSwitchedOff(allApps)
+                : _catalog.FilterByPermissions(allApps, permissions))
             .ToDictionary(app => app.AppInstanceId);
         return new PortalLinkResolver(request, allApps, accessibleApps, permissions, allowAll);
     }

@@ -239,7 +239,7 @@ public sealed class NavigationModel : OmpPortalPageModel
         SelectedBox = registered.FirstOrDefault(item => string.Equals(item.BoxKey, SelectedBoxKey, StringComparison.OrdinalIgnoreCase));
         Links = await _linkBoxes.GetItemsAsync(SelectedBoxKey, ct);
         PermissionNames = await _linkBoxes.GetPermissionNamesAsync(ct);
-        AppTargets = (await _catalog.GetEnabledWebAppsAsync(ct))
+        AppTargets = AppCatalogService.ExcludeSwitchedOff(await _catalog.GetEnabledWebAppsAsync(ct))
             .Select(app => new AppTarget(PortalEntryService.BuildAppEntryKey(app.AppInstanceId), app.DisplayName))
             .OrderBy(target => target.Label, StringComparer.OrdinalIgnoreCase)
             .ToArray();

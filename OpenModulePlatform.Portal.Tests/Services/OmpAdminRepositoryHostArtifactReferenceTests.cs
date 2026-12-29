@@ -57,8 +57,9 @@ public sealed class HostArtifactReferenceTestFixture() : CoreSchemaTestDatabase(
     public OmpAdminRepository CreatePortalRepository() => new(CreateConnectionFactory());
 
     /// <summary>
-    /// Seeds a module of its own with four HostAgent versions: one desired by a host, one in an
-    /// enabled host requirement, one in a disabled requirement and one that nothing references.
+    /// Seeds a module of its own with five HostAgent versions: one desired by a host, one in an
+    /// enabled host requirement, one in a disabled requirement, one in a disabled desired state
+    /// and one that nothing references.
     /// </summary>
     public async Task<Seed> SeedAsync()
     {
@@ -77,13 +78,17 @@ SELECT CAST(SCOPE_IDENTITY() AS int);",
         var requiredArtifactId = await InsertArtifactAsync(appId, "1.0.1");
         var disabledArtifactId = await InsertArtifactAsync(appId, "1.0.2");
         await InsertArtifactAsync(appId, "1.0.3");
+        var retiredArtifactId = await InsertArtifactAsync(appId, "1.0.4");
 
         await ExecuteAsync(
             @"
 DECLARE @instanceId uniqueidentifier = NEWID();
+DECLARE @retiredHostId uniqueidentifier = NEWID();
 INSERT INTO omp.Instances (InstanceId, InstanceKey, DisplayName) VALUES (@instanceId, @hostKey, @hostKey);
 INSERT INTO omp.Hosts (HostId, InstanceId, HostKey) VALUES (@hostId, @instanceId, @hostKey);
-INSERT INTO omp.HostAgentDesiredStates (HostId, ArtifactId) VALUES (@hostId, @desiredArtifactId);
+INSERT INTO omp.Hosts (HostId, InstanceId, HostKey) VALUES (@retiredHostId, @instanceId, CONCAT(@hostKey, N'-retired'));
+INSERT INTO omp.HostAgentDesiredStates (HostId, ArtifactId, IsEnabled)
+VALUES (@hostId, @desiredArtifactId, 1), (@retiredHostId, @retiredArtifactId, 0);
 INSERT INTO omp.HostArtifactRequirements (HostId, ArtifactId, RequirementKey, IsEnabled)
 VALUES (@hostId, @requiredArtifactId, N'enabled', 1),
        (@hostId, @disabledArtifactId, N'disabled', 0);",
@@ -91,7 +96,8 @@ VALUES (@hostId, @requiredArtifactId, N'enabled', 1),
             ("@hostId", hostId),
             ("@desiredArtifactId", desiredArtifactId),
             ("@requiredArtifactId", requiredArtifactId),
-            ("@disabledArtifactId", disabledArtifactId));
+            ("@disabledArtifactId", disabledArtifactId),
+            ("@retiredArtifactId", retiredArtifactId));
 
         return new Seed(moduleKey, hostId, desiredArtifactId, requiredArtifactId);
     }

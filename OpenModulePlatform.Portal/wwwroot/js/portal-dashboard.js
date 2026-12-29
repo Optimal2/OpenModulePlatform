@@ -5439,6 +5439,12 @@
         applySavedWidgetIds(canvas, result);
         applySavedWidgetIdsToSavedLayout(canvas, state, saved, result);
 
+        // A removal below can fail. The draft must then hold the IDs that the server
+        // has given the new widgets, or a restored draft creates them a second time.
+        if (saved.removedWidgetIds.length > 0) {
+            writeDashboardDraft(root, canvas, state);
+        }
+
         for (const userActiveWidgetId of saved.removedWidgetIds) {
             if (userActiveWidgetId <= 0) {
                 continue;
@@ -5462,6 +5468,18 @@
         if (createdWidgetIds.size === 0) {
             return;
         }
+
+        // Reset deletes the added widgets, so it needs their real IDs.
+        saved.addedWidgetIds = saved.addedWidgetIds.map((id) => {
+            const userActiveWidgetId = createdWidgetIds.get(id);
+            if (!userActiveWidgetId) {
+                return id;
+            }
+
+            state.addedWidgetIds.delete(id);
+            state.addedWidgetIds.add(userActiveWidgetId);
+            return userActiveWidgetId;
+        });
 
         const layout = JSON.parse(saved.signature);
         layout.widgets.forEach((widget) => {
