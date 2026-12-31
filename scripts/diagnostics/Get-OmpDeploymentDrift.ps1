@@ -45,9 +45,9 @@
 #     Only some OMP web apps map that anonymous endpoint: the auth app maps
 #     it through MapOmpHealthEndpoints in OpenModulePlatform.Web.Shared and
 #     the Portal maps it directly, while the module web apps map no health
-#     endpoint (docs/ARCHITECTURE.md). 200 there is Started: an app with no page
-#     at its root (the auth app answers only /login and mapped endpoints) is
-#     healthy but answers 404 at '/'. 500-599 there is NotHealthy (the status
+#     endpoint (docs/ARCHITECTURE.md). 200 there is Started: the auth app has
+#     no page at its root, so a healthy app can answer 404 at '/'. 500-599
+#     there is NotHealthy (the status
 #     code that decided the class is recorded). Anything else there -- another
 #     status, a redirect, or no response at all -- keeps NotReached with the
 #     404 code: an app with neither a root page nor that endpoint stays
@@ -65,9 +65,10 @@
 #     resolvable URL -> Unmeasured. Unknown is not healthy: like every other
 #     UNVERIFIABLE row in this script it counts against convergence, and the
 #     run exits non-zero. A gate that cannot reach an app must not certify it.
-# Both requests follow NO redirects and send no credentials and keep no cookies,
-# so a 302 to a URL that would return 500 stays Started and the target is never
-# requested -- whether the 302 came from the base path or the health path. The
+# Both requests follow NO redirects and send no credentials and keep no
+# cookies, so neither redirect target is ever requested: a 302 from the base
+# path is Started, while a 302 from the health path keeps NotReached with the
+# 404 code -- a site-root app redirects unknown paths to its login page. The
 # URL is derived from the OMP data model the HostAgent itself
 # deploys from: omp.AppInstances.PublicUrl wins when set, otherwise
 # omp.Hosts.BaseUrl plus the instance route (RoutePath, falling back to

@@ -13,9 +13,9 @@ base path with a GET and classifies the HTTP status:
   apps map that anonymous endpoint: the auth app maps it through
   `MapOmpHealthEndpoints` in `OpenModulePlatform.Web.Shared` and the Portal
   maps it directly, while the module web apps map no health endpoint
-  (`docs/ARCHITECTURE.md`). `200` there is `Started`: an app with no
-  page at its root (the auth app answers only `/login` and mapped endpoints)
-  is healthy but answers `404` at `/`. `500`-`599` there is `NotHealthy` (the
+  (`docs/ARCHITECTURE.md`). `200` there is `Started`: the auth app has no
+  page at its root, so a healthy app can answer `404` at `/`. `500`-`599`
+  there is `NotHealthy` (the
   status code that decided the class is recorded). Anything else there --
   another status, a redirect, or no response at all -- keeps `NotReached`
   with the `404` code: an app with neither a root page nor that endpoint
