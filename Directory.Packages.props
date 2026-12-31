@@ -21,7 +21,7 @@
     <PackageVersion Include="Microsoft.Extensions.Http" Version="10.0.16" />
     <PackageVersion Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.16" />
     <PackageVersion Include="Microsoft.Extensions.Options" Version="10.0.16" />
-    <PackageVersion Include="HtmlSanitizer" Version="11.0.103" />
+    <PackageVersion Include="HtmlSanitizer" Version="11.0.113" />
     <PackageVersion Include="Markdig" Version="1.8.0" />
     <!--
       Roslyn/SDK coupling (verified 2026-08-31):
