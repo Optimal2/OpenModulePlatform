@@ -751,11 +751,22 @@ Runbooks: `FRESH_INSTALL.md`, `HOST_AGENT_FIRST_INSTALL.md`,
 
 ### Backup
 
-The repository contains no backup tooling. What must be backed up, by
+The repository contains no backup tooling, and backup procedures are
+**unverified** and outside this repository. What must be backed up, by
 inference from section 4: the SQL Server database, the central artifact store,
 the Data Protection key ring, and the HostAgent credential store. Losing the
-key ring signs out every user. Backup procedures are **unverified** and outside
-this repository.
+key ring signs out every user.
+
+What the repository does have since the import receipt work is a backup
+*notice*: before the first write of a folder import, HostAgent reads the finish
+time of the latest FULL backup of the current database from `msdb`, warns when
+it is older than 24 hours or missing, and records `not measured` when the
+history cannot be read. The notice never blocks and never takes a backup
+automatically. Back up before every import — see "Back up before an import" in
+[`HOST_AGENT.md`](HOST_AGENT.md) for the checklist, a `BACKUP DATABASE ...
+WITH COPY_ONLY, CHECKSUM` example, the `msdb` read grant, the import receipt
+(`<archived package name>.receipt.json`), and the
+`scripts/deployment/Restore-OmpArtifactPointers.ps1` pointer restore.
 
 ### Known failure modes
 

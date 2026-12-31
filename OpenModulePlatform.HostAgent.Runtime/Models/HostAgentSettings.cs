@@ -746,6 +746,13 @@ public sealed class HostAgentArtifactZipImportSettings
 
     public int NotReadyTimeoutMinutes { get; set; } = 60;
 
+    /// <summary>
+    /// Read-only pre-import check over every item of a universal package: Off skips
+    /// it, Warn logs what would fail and imports exactly as without it, Block moves
+    /// the package to failed\ with every reason and writes nothing. Default Warn.
+    /// </summary>
+    public string PreflightMode { get; set; } = HostAgentImportPreflightModes.Warn;
+
     // Archived processed/failed import files (universal packages are multi-GB) were
     // kept forever, so the store volume slowly filled with dead zips (R5-D15). Prune
     // archives older than this many days; 0 disables pruning (keep forever).
@@ -811,6 +818,15 @@ public sealed class HostAgentArtifactZipImportSettings
             throw new InvalidOperationException("HostAgent:ArtifactZipImport:MinFileAgeSeconds and StableSizeSeconds must be nonnegative; NotReadyTimeoutMinutes must be at least 1.");
         }
 
+        // A plain string on purpose: an enum (or int-backed) value would die in the
+        // configuration binder with a generic conversion error, while a string always
+        // reaches this check, which names the setting and the allowed values.
+        if (!HostAgentImportPreflightModes.TryParse(PreflightMode, out _))
+        {
+            throw new InvalidOperationException(
+                "HostAgent:ArtifactZipImport:PreflightMode must be one of Off, Warn, Block.");
+        }
+
         const long OneMegabyte = 1024L * 1024;
         if (ProcessedRetentionMaxBytes < 0 || (ProcessedRetentionMaxBytes > 0 && ProcessedRetentionMaxBytes < OneMegabyte))
         {
@@ -847,6 +863,49 @@ public sealed class HostAgentArtifactZipImportSettings
         => string.IsNullOrWhiteSpace(FailedPath)
             ? Path.Join(ImportPath, "failed")
             : FailedPath.Trim();
+}
+
+/// <summary>
+/// The read-only pre-import check over a universal package. Kept as strings (not an
+/// enum) so an unknown configured value reaches
+/// <see cref="HostAgentArtifactZipImportSettings.Validate"/> instead of dying in the
+/// configuration binder with a generic conversion error.
+/// </summary>
+public static class HostAgentImportPreflightModes
+{
+    public const string Off = "Off";
+    public const string Warn = "Warn";
+    public const string Block = "Block";
+
+    public static bool TryParse(string? value, out string normalized)
+    {
+        normalized = Block;
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        var trimmed = value.Trim();
+        if (trimmed.Equals(Off, StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = Off;
+            return true;
+        }
+
+        if (trimmed.Equals(Warn, StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = Warn;
+            return true;
+        }
+
+        if (trimmed.Equals(Block, StringComparison.OrdinalIgnoreCase))
+        {
+            normalized = Block;
+            return true;
+        }
+
+        return false;
+    }
 }
 
 public sealed class HostAgentFileMirrorSettings

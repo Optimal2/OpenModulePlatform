@@ -98,6 +98,10 @@ public sealed class OmpHostArtifactRepositoryTestDatabase : IDisposable
 
     public string ConnectionString => _connectionString;
 
+    public string DatabaseName => _databaseName;
+
+    public string ServerName => new SqlConnectionStringBuilder(_connectionString).DataSource;
+
     public ISqlConnectionFactory CreateFactory()
     {
         var configuration = new ConfigurationBuilder()
@@ -510,6 +514,72 @@ WHERE ArtifactId = @artifactId
             "SELECT ArtifactId FROM omp.AppInstances WHERE AppInstanceId = @appInstanceId;",
             conn);
         cmd.Parameters.AddWithValue("@appInstanceId", appInstanceId);
+        var result = cmd.ExecuteScalar();
+        return result is null or DBNull ? null : Convert.ToInt32(result);
+    }
+
+    public void SetAppInstanceArtifactId(Guid appInstanceId, int? artifactId)
+    {
+        Execute(
+            "UPDATE omp.AppInstances SET ArtifactId = @artifactId WHERE AppInstanceId = @appInstanceId;",
+            new SqlParameter("@appInstanceId", appInstanceId),
+            new SqlParameter("@artifactId", artifactId ?? (object)DBNull.Value));
+    }
+
+    public int InsertTemplateAppInstance(int? appId, int? artifactId)
+    {
+        using var conn = new SqlConnection(_connectionString);
+        conn.Open();
+        using var cmd = new SqlCommand(
+            "INSERT INTO omp.InstanceTemplateAppInstances(AppId, DesiredArtifactId, IsEnabled) OUTPUT INSERTED.InstanceTemplateAppInstanceId VALUES(@appId, @artifactId, 1);",
+            conn);
+        cmd.Parameters.AddWithValue("@appId", appId ?? (object)DBNull.Value);
+        cmd.Parameters.AddWithValue("@artifactId", artifactId ?? (object)DBNull.Value);
+        return Convert.ToInt32(cmd.ExecuteScalar());
+    }
+
+    public int? GetTemplateAppDesiredArtifactId(int instanceTemplateAppInstanceId)
+    {
+        using var conn = new SqlConnection(_connectionString);
+        conn.Open();
+        using var cmd = new SqlCommand(
+            "SELECT DesiredArtifactId FROM omp.InstanceTemplateAppInstances WHERE InstanceTemplateAppInstanceId = @rowId;",
+            conn);
+        cmd.Parameters.AddWithValue("@rowId", instanceTemplateAppInstanceId);
+        var result = cmd.ExecuteScalar();
+        return result is null or DBNull ? null : Convert.ToInt32(result);
+    }
+
+    public Guid InsertWorkerInstance(Guid appInstanceId, int? artifactId)
+    {
+        var workerInstanceId = Guid.NewGuid();
+        Execute(
+            "INSERT INTO omp.WorkerInstances(WorkerInstanceId, AppInstanceId, ArtifactId, IsEnabled) VALUES(@workerInstanceId, @appInstanceId, @artifactId, 1);",
+            new SqlParameter("@workerInstanceId", workerInstanceId),
+            new SqlParameter("@appInstanceId", appInstanceId),
+            new SqlParameter("@artifactId", artifactId ?? (object)DBNull.Value));
+        return workerInstanceId;
+    }
+
+    public void UpsertHostAgentDesiredState(Guid hostId, int artifactId)
+    {
+        Execute(
+            @"IF EXISTS (SELECT 1 FROM omp.HostAgentDesiredStates WHERE HostId = @hostId)
+    UPDATE omp.HostAgentDesiredStates SET ArtifactId = @artifactId WHERE HostId = @hostId;
+ELSE
+    INSERT INTO omp.HostAgentDesiredStates(HostId, ArtifactId, IsEnabled) VALUES(@hostId, @artifactId, 1);",
+            new SqlParameter("@hostId", hostId),
+            new SqlParameter("@artifactId", artifactId));
+    }
+
+    public int? GetHostAgentDesiredArtifactId(Guid hostId)
+    {
+        using var conn = new SqlConnection(_connectionString);
+        conn.Open();
+        using var cmd = new SqlCommand(
+            "SELECT ArtifactId FROM omp.HostAgentDesiredStates WHERE HostId = @hostId;",
+            conn);
+        cmd.Parameters.AddWithValue("@hostId", hostId);
         var result = cmd.ExecuteScalar();
         return result is null or DBNull ? null : Convert.ToInt32(result);
     }

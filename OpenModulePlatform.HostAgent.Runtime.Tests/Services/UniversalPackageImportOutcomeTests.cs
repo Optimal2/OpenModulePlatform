@@ -162,7 +162,11 @@ public sealed class UniversalPackageImportOutcomeTests : IDisposable
 
     private Task<bool> Scan() => _service.ImportFilesAsync(_settings, CancellationToken.None);
 
-    private string[] ProcessedFiles() => Directory.GetFiles(_settings.ArtifactZipImport.ResolveProcessedPath());
+    // Archived packages only: the import receipt (.receipt.json) lands beside the
+    // archive but is not the archived package.
+    private string[] ProcessedFiles() => Directory.GetFiles(_settings.ArtifactZipImport.ResolveProcessedPath())
+        .Where(static file => file.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+        .ToArray();
 
     private string[] FailedFiles() => Directory.GetFiles(_settings.ArtifactZipImport.ResolveFailedPath());
 
@@ -255,11 +259,35 @@ public sealed class UniversalPackageImportOutcomeTests : IDisposable
         public Task<int> InsertMissingPortalAppEntriesAsync(CancellationToken ct, Action<int>? onAttempt = null)
             => Task.FromResult(0);
 
-        public Task<(int TemplateAppRowsUpdated, int AppInstanceRowsUpdated, int WorkerInstanceRowsUpdated, int ConfigurationRowsCarried, string? ConfigurationCarryMessage)> ApplyLatestModuleArtifactsAsync(string moduleKey, CancellationToken ct)
+        public async Task<(int TemplateAppRowsUpdated, int AppInstanceRowsUpdated, int WorkerInstanceRowsUpdated, int ConfigurationRowsCarried, string? ConfigurationCarryMessage)> ApplyLatestModuleArtifactsAsync(string moduleKey, CancellationToken ct)
+        {
+            var batch = await ApplyLatestModuleArtifactsWithMovesAsync(moduleKey, ct);
+            return (batch.TemplateAppRowsUpdated, batch.AppInstanceRowsUpdated, batch.WorkerInstanceRowsUpdated, batch.ConfigurationRowsCarried, batch.ConfigurationCarryMessage);
+        }
+
+        public Task<ArtifactPointerMoveBatch> ApplyLatestModuleArtifactsWithMovesAsync(string moduleKey, CancellationToken ct)
         {
             PointersApplied = true;
-            return Task.FromResult((0, 0, 0, 0, (string?)null));
+            return Task.FromResult(new ArtifactPointerMoveBatch(0, 0, 0, 0, null, []));
         }
+
+        public Task<ArtifactPointerMoveBatch> ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(int artifactId, CancellationToken ct)
+            => throw Unused();
+
+        public Task<ArtifactPointerMoveBatch> ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync(int artifactId, string hostKey, string? serviceNamePrefix, string? installRoot, CancellationToken ct)
+            => throw Unused();
+
+        public Task<string?> FindModuleDefinitionDocumentShaAsync(string moduleKey, string definitionVersion, CancellationToken ct)
+            => Task.FromResult<string?>(null);
+
+        public Task<string?> FindHostConfigurationDocumentShaAsync(string hostKey, string configurationVersion, CancellationToken ct)
+            => Task.FromResult<string?>(null);
+
+        public Task<string?> FindConfigOverlayDocumentShaAsync(string overlayKey, string hostKey, string overlayVersion, CancellationToken ct)
+            => Task.FromResult<string?>(null);
+
+        public Task<DatabaseBackupStatus> GetLatestFullDatabaseBackupStatusAsync(CancellationToken ct)
+            => Task.FromResult(new DatabaseBackupStatus(WasReadable: true, LatestFinish: DateTime.UtcNow.AddHours(-1), AgeHours: 1));
 
         public Task<int> ExecuteImportedModuleDefinitionSqlRepairsAsync(int moduleDefinitionDocumentId, CancellationToken ct) => throw Unused();
 

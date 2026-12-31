@@ -949,6 +949,7 @@ module package zip only.
       "MinFileAgeSeconds": 10,
       "StableSizeSeconds": 10,
       "NotReadyTimeoutMinutes": 60,
+      "PreflightMode": "Warn",
       "CopyConfigurationFilesFromPreviousVersion": true
     }
   }
@@ -1042,6 +1043,93 @@ rejects on version is a failure (see above). Successful files move to
 not universal packages are treated as unsupported and moved to `failed` after
 the readiness checks. Incomplete or corrupt ZIP files follow the timeout above;
 other file extensions are ignored.
+
+Before the first write, HostAgent runs a read-only preflight over every item of
+the package, controlled by `HostAgent:ArtifactZipImport:PreflightMode`
+(`Off`, `Warn`, `Block`; default `Warn`). The preflight predicts what the
+import would report as `Failed` — unreadable or misnamed items, an artifact
+identity that already exists with other content (row or store), a module
+definition or host configuration with the same key and version but other JSON,
+and a `minModuleDefinitionVersion` the newer of the packaged or installed
+definition does not meet — reusing the import's own comparison code. What the
+import would report as `Skipped` (compatibility skips, identical content,
+missing registered hash) is not a failure, and neither is a module or app that
+does not exist yet but is created by a definition in the same package. `Warn`
+logs what would fail and imports exactly as without the pass; if the preflight
+itself throws, `Warn` logs that and still imports (cancellation still
+propagates). `Block` moves the package to `failed\` with every reason in the
+`.error.txt` and writes nothing — no database rows, no artifact store content.
+An unknown value (including a numeric string or an empty value) refuses startup
+in settings validation, which names the setting and the allowed values.
+
+Back up before importing. The import writes the database and the artifact store
+and moves desired-state pointers; the preflight cannot undo a missing backup.
+At minimum back up the SQL Server database and the central artifact store (see
+"Back up before an import" below), then drop the package in the import folder.
+Before the first write HostAgent reads the finish time of the latest FULL
+backup of the current database from `msdb` and warns when it is older than 24
+hours or missing; when the history itself cannot be read it records `not
+measured` instead. The notice never blocks and never takes a backup
+automatically.
+
+Every import that wrote something leaves
+`<archived package name>.receipt.json` beside the archived package, for both
+`processed\` and `failed\` ("archived package name" is the full
+timestamp-prefixed file name including `.zip`, the same way `.error.txt` is
+appended). The receipt holds the format version, UTC time, package file, key
+and version, each item with kind, path and status, the backup notice, and each
+moved pointer with table, row id, old and new artifact id and version (old
+values are null when the pointer was empty). It holds identifiers, versions and
+statuses only: no database access details and no configuration content. A
+package that wrote nothing gets no receipt. A receipt that cannot be written is
+logged and never changes the import outcome. Receipts prune with their package
+and are never left behind alone.
+
+To move pointers back after a bad import, read the receipt and run
+`scripts/deployment/Restore-OmpArtifactPointers.ps1 -ReceiptPath <receipt>`,
+which prints the plan and changes nothing without `-Apply`. The script only
+restores pointers that still hold the receipt's new value (a pointer that has
+moved again is left alone and listed), refuses unknown tables and unknown
+receipt format versions, restores null where the column allows it, and does
+everything in one transaction. Disable the newer artifact first, or the next
+import moves the pointer forward again; schema and data are not restored. The
+script prints the server and database name only, never full database access
+details. To let the HostAgent login read the backup history for the notice,
+grant it, for example:
+
+```sql
+USE msdb;
+CREATE USER [OMP_HostAgent] FOR LOGIN [OMP_HostAgent];
+ALTER ROLE [db_datareader] ADD MEMBER [OMP_HostAgent];
+```
+
+Take the backup itself with, for example:
+
+```sql
+BACKUP DATABASE [OpenModulePlatform]
+TO DISK = N'<backup-path>.bak'
+WITH COPY_ONLY, CHECKSUM;
+```
+
+## Back up before an import
+
+Back up before every folder import, because the import moves desired-state
+pointers that a re-import will not move back on its own:
+
+1. The SQL Server database (`BACKUP DATABASE ... WITH COPY_ONLY, CHECKSUM`,
+   see the example in "Import folder").
+2. The central artifact store (`HostAgent:CentralArtifactRoot`).
+3. The Data Protection key ring (losing it signs out every user).
+4. The HostAgent credential store.
+
+The repository contains no backup tooling; the HostAgent only warns when the
+latest FULL backup is older than 24 hours or missing (and records `not
+measured` when `msdb` cannot be read). Restore of a bad import is a two-step
+manual operation: restore the database and artifact store from backup, or
+restore just the pointers with
+`scripts/deployment/Restore-OmpArtifactPointers.ps1` from the import receipt
+(which restores no schema and no data). See also the Backup section in
+[`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ## Runtime file mirrors
 
@@ -1574,16 +1662,26 @@ Sentinel prefix configuration, a read-only process check, and manual recovery.
   unclear what was applied and whether re-importing is safe.
 - **Cause:** A package lands in `failed/` when at least one of its items
   failed or the package itself could not be read — for example a non-universal
-  zip, an unreadable manifest, or a version conflict. The reason is written to
-  the `.error.txt` file beside the timestamp-prefixed archive copy.
+  zip, an unreadable manifest, or a version conflict. A package stopped by the
+  preflight (`HostAgent:ArtifactZipImport:PreflightMode=Block`, see "Import
+  folder") also lands in `failed/`, but it wrote nothing: every predicted
+  failure is in the `.error.txt` and there is no receipt. The reason is written
+  to the `.error.txt` file beside the timestamp-prefixed archive copy.
 - **What already happened:** Items that succeeded were already imported, with
-  their desired-state pointers moved, before the package was archived.
+  their desired-state pointers moved, before the package was archived. The
+  `.receipt.json` beside the archive lists every moved pointer with table, row
+  id, and old and new artifact id and version — use it with
+  `scripts/deployment/Restore-OmpArtifactPointers.ps1` to move pointers back
+  (schema and data are not restored; disable the newer artifact first).
   Re-importing the same package processes every item again: identical
   artifacts are skipped as content, but the pointer auto-apply runs for them
   again and module definition SQL can run. That is still safe — nothing is
   stored twice. A pointer moves only when it is empty or points at an older
   version, and only the newest compatible artifact per app slot in the package
-  is applied; the rest are kept as historical packages.
+  is applied; the rest are kept as historical packages. When the import is
+  cancelled mid-way the package stays in the import folder and is imported
+  again; moves already made are named in the HostAgent log (there is no receipt
+  until the package archives), and the retry sees them as already applied.
 - **Deferred definition SQL:** When an artifact package of a module in the
   package fails, that module's definition is stored but its SQL is normally
   deferred until an import where every artifact of the module imports cleanly

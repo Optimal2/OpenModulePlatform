@@ -26,7 +26,7 @@ internal static class ImportFileArchiveDestination
                 ? $"{timestamp}-{fileName}"
                 : $"{timestamp}-{attempt:00}-{fileName}";
             var candidate = Path.Join(destinationRoot, candidateName);
-            if (!File.Exists(candidate) && !File.Exists(candidate + ".error.txt"))
+            if (!File.Exists(candidate) && !File.Exists(candidate + ".error.txt") && !File.Exists(candidate + ".receipt.json"))
             {
                 return candidate;
             }

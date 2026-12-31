@@ -17,6 +17,29 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Added
 
+- **Read-only preflight for the HostAgent folder import.**
+  `HostAgent:ArtifactZipImport:PreflightMode` (`Off`, `Warn`, `Block`;
+  default `Warn`) checks every item of a universal package before the first
+  write, reusing the import's own comparison code: unreadable or misnamed
+  items, artifact identities or store paths with other content, same-key
+  same-version module definitions and host configurations with other JSON, and
+  unmet `minModuleDefinitionVersion`. `Warn` logs what would fail and imports
+  as before; `Block` archives the package to `failed\` with every reason and
+  writes nothing. Unknown values refuse startup in settings validation.
+- **Import receipt and pointer restore.** Every import that wrote something
+  leaves `<archived package name>.receipt.json` beside the archived package
+  (processed and failed alike), listing items and every moved pointer with
+  table, row id, and old and new artifact id and version; the receipt holds
+  identifiers, versions and statuses only and prunes with its package.
+  `scripts/deployment/Restore-OmpArtifactPointers.ps1` restores pointers from
+  a receipt (plan without `-Apply`, one transaction with it), leaving pointers
+  that have moved again alone. Cancelled imports keep the package in place and
+  name the moves already made in the log.
+- **Backup notice before folder imports.** Before the first write HostAgent
+  reads the latest FULL backup finish time from `msdb`, warns when it is older
+  than 24 hours or missing, and records `not measured` when the history cannot
+  be read. It never blocks and never backs up automatically. See "Back up
+  before an import" in `docs/HOST_AGENT.md`.
 - **Automatic global universal package retention.** After a refresh-and-stage build
   has been staged successfully, the Bootstrapper keeps the three newest automatic
   global package zips by default. The host profile's top-level

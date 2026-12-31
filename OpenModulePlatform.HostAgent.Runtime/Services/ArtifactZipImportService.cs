@@ -316,26 +316,22 @@ public sealed class ArtifactZipImportService
         var overSizeCapDeleted = 0;
         long freedBytes = 0;
 
-        foreach (var entry in plan.AgedOut)
+        foreach (var entry in plan.AgedOut.Concat(plan.OverSizeCap).Concat(ExtendSweepWithOrphanedReceipts(plan, entries)))
         {
             if (!TryDeleteArchiveEntry(entry.Path))
             {
                 continue;
             }
 
-            agedOutDeleted++;
-            freedBytes += entry.LengthBytes;
-            deletedNames.Add(Path.GetFileName(entry.Path));
-        }
-
-        foreach (var entry in plan.OverSizeCap)
-        {
-            if (!TryDeleteArchiveEntry(entry.Path))
+            if (!plan.OverSizeCap.Contains(entry))
             {
-                continue;
+                agedOutDeleted++;
+            }
+            else
+            {
+                overSizeCapDeleted++;
             }
 
-            overSizeCapDeleted++;
             freedBytes += entry.LengthBytes;
             deletedNames.Add(Path.GetFileName(entry.Path));
         }
@@ -390,16 +386,55 @@ public sealed class ArtifactZipImportService
 
     /// <summary>
     /// Decides which archived import files a sweep removes: the shared retention rule
-    /// (<see cref="RetentionSweepPlanner"/>) with the import archive's error sidecars.
+    /// (<see cref="RetentionSweepPlanner"/>) with the import archive's sidecars. Both
+    /// the error file and the import receipt are sidecars: neither ever becomes the
+    /// protected newest entry, and both are protected with the entry they belong to.
     /// </summary>
     internal static RetentionSweepPlan PlanImportArchiveSweep(
         IReadOnlyList<RetentionSweepEntry> entries,
         DateTime? ageCutoffUtc,
         long maxTotalBytes)
-        => RetentionSweepPlanner.Plan(entries, ageCutoffUtc, maxTotalBytes, IsArchiveErrorSidecar);
+        => RetentionSweepPlanner.Plan(entries, ageCutoffUtc, maxTotalBytes, IsArchiveSidecar);
+
+    private static bool IsArchiveSidecar(string path)
+        => IsArchiveErrorSidecar(path) || IsArchiveReceiptSidecar(path);
 
     private static bool IsArchiveErrorSidecar(string path)
         => path.EndsWith(".error.txt", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool IsArchiveReceiptSidecar(string path)
+        => path.EndsWith(".receipt.json", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The archive file a receipt belongs to: the receipt path without the suffix.
+    /// </summary>
+    internal static string ReceiptBasePath(string receiptPath)
+        => receiptPath.Substring(0, receiptPath.Length - ".receipt.json".Length);
+
+    /// <summary>
+    /// Receipts the age/size plan would leave behind alone: a receipt prunes with
+    /// its package, never survives it. The planner treats every entry on its own
+    /// timestamp, so a receipt newer than its package's cutoff would otherwise stay
+    /// while the package it explains is gone.
+    /// </summary>
+    internal static IReadOnlyList<RetentionSweepEntry> ExtendSweepWithOrphanedReceipts(
+        RetentionSweepPlan plan,
+        IReadOnlyList<RetentionSweepEntry> entries)
+    {
+        var doomed = new HashSet<string>(
+            plan.AgedOut.Concat(plan.OverSizeCap).Select(static entry => entry.Path),
+            StringComparer.OrdinalIgnoreCase);
+        if (doomed.Count == 0)
+        {
+            return [];
+        }
+
+        return entries
+            .Where(entry => IsArchiveReceiptSidecar(entry.Path)
+                && !doomed.Contains(entry.Path)
+                && doomed.Contains(ReceiptBasePath(entry.Path)))
+            .ToList();
+    }
 
     /// <summary>
     /// Delegates to the shared guard so this service and every other writer enforce one rule.
@@ -546,12 +581,53 @@ public sealed class ArtifactZipImportService
             if (extension.Equals(".zip", StringComparison.OrdinalIgnoreCase)
                 && UniversalModulePackageReader.IsUniversalPackage(tempImportPath))
             {
-                var result = await ImportUniversalModulePackageZipAsync(
-                    settings,
-                    importSettings,
-                    tempImportPath,
-                    Path.Join(stagingPath, "universal-module-package"),
-                    cancellationToken);
+                var universalRoot = Path.Join(stagingPath, "universal-module-package");
+                var package = new UniversalModulePackageReader(BuildUniversalExtractionLimits(importSettings))
+                    .ExtractToDirectory(tempImportPath, universalRoot);
+
+                // The backup notice and the preflight both run before the first write:
+                // neither may block, fail, or change the import on its own.
+                var backup = await ReadBackupNoticeAsync(cancellationToken);
+                ReportBackupNotice(importPath, backup);
+
+                if (await BlockOnPreflightAsync(settings, importSettings, package, stagingPath, importPath, tempImportPath, failedPath, cancellationToken))
+                {
+                    return;
+                }
+
+                // Every committed artifact-pointer move lands here, in commit order, with
+                // the old value read atomically by the UPDATE itself. A throw below --
+                // including cancellation -- still leaves the earlier moves on record.
+                var pointerMoves = new List<ArtifactPointerMove>();
+                UniversalHostAgentImportResult result;
+                try
+                {
+                    result = await ImportUniversalModulePackageZipAsync(
+                        settings,
+                        importSettings,
+                        package,
+                        universalRoot,
+                        pointerMoves,
+                        cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    // The package stays in the import folder and is imported again, so
+                    // the moves already made must not go silent: name them in the log.
+                    // The receipt cannot carry them -- it is only written beside an
+                    // archived package -- so this log line is the record.
+                    if (pointerMoves.Count > 0)
+                    {
+                        _logger.LogWarning(
+                            "HostAgent import cancelled after {MoveCount} committed artifact-pointer move(s), which the retry will see as already applied. File={ImportPath}, Moves={Moves}",
+                            pointerMoves.Count,
+                            importPath,
+                            string.Join("; ", pointerMoves.Select(static move => DescribePointerMove(move))));
+                    }
+
+                    throw;
+                }
+
                 _logger.LogInformation(
                     "Imported universal module package from HostAgent import folder. File={ImportPath}, Package={PackageKey}, Version={PackageVersion}, Imported={Imported}, Skipped={Skipped}, SkippedIdentical={SkippedIdentical}, Conflicts={Conflicts}, Failed={Failed}, SkippedInvalidWidgets={SkippedInvalidWidgets}",
                     importPath,
@@ -579,22 +655,24 @@ public sealed class ArtifactZipImportService
                         result.Items
                             .Where(static item => item.Status == "Failed")
                             .Select(static item => $"{item.Kind} {item.Path}: {item.Message}"));
-                    MoveImportFile(
+                    var archived = MoveImportFile(
                         importPath,
                         tempImportPath,
                         failedPath,
                         $"{result.FailedCount} of {result.Items.Count} package item(s) failed to import. " +
                         $"{BuildPackageImportSummary(result)}{Environment.NewLine}{failureDetail}");
+                    WriteImportReceiptIfNeeded(archived, package, result, pointerMoves, backup);
                     return;
                 }
+
+                var processed = MoveImportFile(importPath, tempImportPath, processedPath, null);
+                WriteImportReceiptIfNeeded(processed, package, result, pointerMoves, backup);
             }
             else
             {
                 throw new InvalidOperationException(
                     "Unsupported HostAgent import file. HostAgent import now accepts only universal module package .zip files containing omp-universal-package.json.");
             }
-
-            MoveImportFile(importPath, tempImportPath, processedPath, null);
         }
         catch (Exception ex) when (IsExpectedImportFailure(ex))
         {
@@ -626,6 +704,696 @@ public sealed class ArtifactZipImportService
             {
                 _importObservations.Remove(importPath);
             }
+        }
+    }
+
+    /// <summary>
+    /// One predicted import failure from the read-only preflight. The import would
+    /// report the same item as Failed; what it would report as Skipped (compatibility
+    /// skips, identical content, missing registered hash) is never a finding.
+    /// </summary>
+    internal sealed record PreflightFinding(string Kind, string Path, string Message);
+
+    private static string ResolvePreflightMode(string? configured)
+        => HostAgentImportPreflightModes.TryParse(configured, out var mode)
+            ? mode
+            : HostAgentImportPreflightModes.Block;
+
+    /// <summary>
+    /// Runs the read-only pre-import check. Returns true when the caller must stop
+    /// without importing (Block with at least one finding). Warn only logs.
+    /// </summary>
+    private async Task<bool> BlockOnPreflightAsync(
+        HostAgentSettings settings,
+        HostAgentArtifactZipImportSettings importSettings,
+        PortableUniversalModulePackage package,
+        string stagingPath,
+        string importPath,
+        string tempImportPath,
+        string failedPath,
+        CancellationToken cancellationToken)
+    {
+        var mode = ResolvePreflightMode(importSettings.PreflightMode);
+        if (string.Equals(mode, HostAgentImportPreflightModes.Off, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var isBlock = string.Equals(mode, HostAgentImportPreflightModes.Block, StringComparison.Ordinal);
+        IReadOnlyList<PreflightFinding> findings;
+        try
+        {
+            findings = await RunPreflightAsync(settings, package, stagingPath, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // A preflight that cannot complete must never silently pass in Block, and
+            // must never stop a good package in Warn: Block fails closed, Warn logs
+            // and imports exactly as without the pass.
+            if (!isBlock)
+            {
+                _logger.LogWarning(ex, "HostAgent pre-import check failed; importing as usual. File={ImportPath}", importPath);
+                return false;
+            }
+
+            findings = [new PreflightFinding("package", package.SourceName, $"The pre-import check could not complete: {ex.Message}")];
+        }
+
+        if (findings.Count == 0)
+        {
+            return false;
+        }
+
+        var detail = string.Join(Environment.NewLine, findings.Select(static finding => $"{finding.Kind} {finding.Path}: {finding.Message}"));
+        if (isBlock)
+        {
+            MoveImportFile(
+                importPath,
+                tempImportPath,
+                failedPath,
+                $"The pre-import check (HostAgent:ArtifactZipImport:PreflightMode=Block) stops this package before any write. " +
+                $"{findings.Count} predicted failure(s):{Environment.NewLine}{detail}");
+            _logger.LogWarning(
+                "HostAgent pre-import check blocked a package with {FindingCount} predicted failure(s); nothing was written. File={ImportPath}, Findings={Findings}",
+                findings.Count,
+                importPath,
+                detail);
+            return true;
+        }
+
+        _logger.LogWarning(
+            "HostAgent pre-import check predicts {FindingCount} failure(s); importing as usual (HostAgent:ArtifactZipImport:PreflightMode=Warn). File={ImportPath}, Findings={Findings}",
+            findings.Count,
+            importPath,
+            detail);
+        return false;
+    }
+
+    /// <summary>
+    /// Read-only pass over every item of an extracted universal package. It predicts
+    /// what the import would report as Failed, reusing the import's own comparison
+    /// code (hash match, version conflict message, requirement checks, filename
+    /// parsing, compatibility plans), so the two cannot drift. Nothing is saved,
+    /// registered, or copied to the artifact store; per-artifact scratch lives under
+    /// the import staging directory and is cleaned with it.
+    /// </summary>
+    internal async Task<IReadOnlyList<PreflightFinding>> RunPreflightAsync(
+        HostAgentSettings settings,
+        PortableUniversalModulePackage package,
+        string stagingPath,
+        CancellationToken cancellationToken)
+    {
+        var findings = new List<PreflightFinding>();
+        var storeRoot = Path.GetFullPath(settings.CentralArtifactRoot.Trim());
+        var preflightRoot = Path.Join(stagingPath, $".preflight-{Guid.NewGuid():N}");
+        var samePackageWorkerHostVersions = CollectSamePackageWorkerHostVersions(package);
+        var packageDefinitions = new Dictionary<string, ModuleDefinitionImportDocument>(StringComparer.OrdinalIgnoreCase);
+
+        var moduleDefinitionItems = package.Items
+            .Where(static item => item.Kind == UniversalModulePackageItemKind.ModuleDefinition)
+            .OrderBy(static item => ModuleDefinitionApplyOrder.GetApplyRankForPath(item.Path))
+            .ThenBy(static item => item.Path, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        foreach (var item in moduleDefinitionItems)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ModuleDefinitionImportDocument definition;
+            try
+            {
+                definition = await ReadModuleDefinitionAsync(
+                    item.ExtractedPath,
+                    item.SourceName,
+                    cancellationToken,
+                    package.ExtractionRoot);
+            }
+            catch (Exception ex) when (IsExpectedImportFailure(ex))
+            {
+                findings.Add(new PreflightFinding("module-definition", item.Path, ex.Message));
+                continue;
+            }
+
+            if (!packageDefinitions.ContainsKey(definition.ModuleKey))
+            {
+                packageDefinitions[definition.ModuleKey] = definition;
+            }
+
+            var storedSha = await _repository.FindModuleDefinitionDocumentShaAsync(
+                definition.ModuleKey,
+                definition.DefinitionVersion,
+                cancellationToken);
+            if (OmpHostArtifactRepository.IsSameVersionContentConflict(storedSha, definition.DefinitionSha256))
+            {
+                findings.Add(new PreflightFinding(
+                    "module-definition",
+                    item.Path,
+                    OmpHostArtifactRepository.BuildModuleDefinitionVersionConflictMessage()));
+            }
+        }
+
+        var artifactItems = package.Items
+            .Where(static item => item.Kind == UniversalModulePackageItemKind.ArtifactPackage)
+            .ToArray();
+        var processedArtifactPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var item in SelectWorkerHostArtifactsWithoutPackageDefinition(
+                     artifactItems,
+                     static item => item.ExtractedPath,
+                     moduleDefinitionItems.Select(static item => item.Path)))
+        {
+            findings.AddRange(await PredictStandaloneArtifactItemAsync(
+                settings,
+                item,
+                preflightRoot,
+                storeRoot,
+                samePackageWorkerHostVersions,
+                packageDefinitions,
+                cancellationToken));
+            processedArtifactPaths.Add(item.ExtractedPath);
+        }
+
+        foreach (var item in moduleDefinitionItems)
+        {
+            if (!packageDefinitions.TryGetValue(ModuleDefinitionKeyForPath(item.Path), out var definition))
+            {
+                continue;
+            }
+
+            var matchingArtifactItems = artifactItems
+                .Where(artifactItem => !processedArtifactPaths.Contains(artifactItem.ExtractedPath)
+                    && TryParseFilenameMetadata(Path.GetFileName(artifactItem.ExtractedPath)) is { } metadata
+                    && metadata.ModuleKey.Equals(definition.ModuleKey, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            var plans = CreateModulePackageArtifactPlans(
+                definition,
+                OrderWorkerHostArtifactsFirst(matchingArtifactItems, static artifactItem => artifactItem.ExtractedPath)
+                    .Select(static artifactItem => artifactItem.ExtractedPath)
+                    .ToArray());
+            foreach (var plan in plans)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!string.IsNullOrWhiteSpace(plan.FailureMessage))
+                {
+                    // The import reports this verbatim as Failed (plan failures are never
+                    // the compatibility message, which only RequireCompatibleArtifactSlotAsync raises).
+                    findings.Add(new PreflightFinding("artifact-package", Path.GetFileName(plan.Path), plan.FailureMessage));
+                    continue;
+                }
+
+                if (plan.Metadata is null || !string.IsNullOrWhiteSpace(plan.SkipMessage))
+                {
+                    continue;
+                }
+
+                var finding = await PredictArtifactImportAsync(
+                    settings,
+                    plan.Metadata,
+                    plan.Path,
+                    preflightRoot,
+                    storeRoot,
+                    samePackageWorkerHostVersions,
+                    packageDefinitions,
+                    cancellationToken);
+                if (finding is not null)
+                {
+                    findings.Add(finding);
+                }
+            }
+
+            foreach (var artifactItem in matchingArtifactItems)
+            {
+                processedArtifactPaths.Add(artifactItem.ExtractedPath);
+            }
+        }
+
+        foreach (var item in OrderWorkerHostArtifactsFirst(
+                     artifactItems.Where(item => !processedArtifactPaths.Contains(item.ExtractedPath)),
+                     static item => item.ExtractedPath))
+        {
+            findings.AddRange(await PredictStandaloneArtifactItemAsync(
+                settings,
+                item,
+                preflightRoot,
+                storeRoot,
+                samePackageWorkerHostVersions,
+                packageDefinitions,
+                cancellationToken));
+        }
+
+        foreach (var item in package.Items.Where(static item => item.Kind == UniversalModulePackageItemKind.HostConfiguration))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var reader = new ConfigOverlayPackageReader();
+                var hostConfiguration = await reader.ReadHostConfigurationAsync(
+                    item.ExtractedPath,
+                    item.SourceName,
+                    cancellationToken);
+                var storedSha = await _repository.FindHostConfigurationDocumentShaAsync(
+                    hostConfiguration.HostKey,
+                    hostConfiguration.ConfigurationVersion,
+                    cancellationToken);
+                if (OmpHostArtifactRepository.IsSameVersionContentConflict(storedSha, hostConfiguration.ConfigurationSha256))
+                {
+                    findings.Add(new PreflightFinding(
+                        "host-configuration",
+                        item.Path,
+                        OmpHostArtifactRepository.BuildHostConfigurationVersionConflictMessage()));
+                }
+            }
+            catch (Exception ex) when (IsExpectedImportFailure(ex))
+            {
+                findings.Add(new PreflightFinding("host-configuration", item.Path, ex.Message));
+            }
+        }
+
+        foreach (var item in package.Items.Where(static item => item.Kind == UniversalModulePackageItemKind.ConfigOverlay))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                var reader = new ConfigOverlayPackageReader();
+                var overlay = await reader.ReadConfigOverlayAsync(
+                    item.ExtractedPath,
+                    item.SourceName,
+                    cancellationToken);
+                var storedSha = await _repository.FindConfigOverlayDocumentShaAsync(
+                    overlay.OverlayKey,
+                    overlay.HostKey,
+                    overlay.OverlayVersion,
+                    cancellationToken);
+                if (OmpHostArtifactRepository.IsSameVersionContentConflict(storedSha, overlay.OverlaySha256))
+                {
+                    findings.Add(new PreflightFinding(
+                        "config-overlay",
+                        item.Path,
+                        OmpHostArtifactRepository.BuildConfigOverlayVersionConflictMessage()));
+                }
+            }
+            catch (Exception ex) when (IsExpectedImportFailure(ex))
+            {
+                findings.Add(new PreflightFinding("config-overlay", item.Path, ex.Message));
+            }
+        }
+
+        foreach (var item in package.Items.Where(static item => item.Kind == UniversalModulePackageItemKind.DashboardWidget))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                await using var stream = File.OpenRead(item.ExtractedPath);
+                var reader = new DashboardWidgetPackageReader(_logger);
+                await reader.ReadAsync(stream, item.SourceName, cancellationToken);
+            }
+            catch (Exception ex) when (IsExpectedImportFailure(ex))
+            {
+                findings.Add(new PreflightFinding("dashboard-widget", item.Path, ex.Message));
+            }
+        }
+
+        foreach (var item in package.Items.Where(static item => item.Kind == UniversalModulePackageItemKind.WidgetRuntimeData))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                new WidgetRuntimeDataPackageReader().Read(item.ExtractedPath);
+            }
+            catch (Exception ex) when (IsExpectedImportFailure(ex))
+            {
+                findings.Add(new PreflightFinding("widget-data", item.Path, ex.Message));
+            }
+        }
+
+        return findings;
+    }
+
+    private async Task<IReadOnlyList<PreflightFinding>> PredictStandaloneArtifactItemAsync(
+        HostAgentSettings settings,
+        PortableUniversalModulePackageItem item,
+        string preflightRoot,
+        string storeRoot,
+        ISet<string> samePackageWorkerHostVersions,
+        Dictionary<string, ModuleDefinitionImportDocument> packageDefinitions,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var metadata = TryParseFilenameMetadata(Path.GetFileName(item.ExtractedPath));
+        if (metadata is null)
+        {
+            return [new PreflightFinding(
+                "artifact-package",
+                item.Path,
+                "The artifact package filename does not follow the standard module__app__packageType__target__version.zip format.")];
+        }
+
+        var finding = await PredictArtifactImportAsync(
+            settings,
+            metadata,
+            item.ExtractedPath,
+            preflightRoot,
+            storeRoot,
+            samePackageWorkerHostVersions,
+            packageDefinitions,
+            cancellationToken);
+        return finding is null ? [] : [finding];
+    }
+
+    /// <summary>
+    /// Predicts one artifact item: null when the import would import or skip it, a
+    /// finding when the import would report it as Failed. Every check reuses the
+    /// import's own code, and every check the import would merely skip on (slot
+    /// absence, identical content, legacy hash ordering, missing registered hash,
+    /// an app the package definition still creates) is skipped here too.
+    /// </summary>
+    private async Task<PreflightFinding?> PredictArtifactImportAsync(
+        HostAgentSettings settings,
+        FilenameMetadata metadata,
+        string extractedPath,
+        string preflightRoot,
+        string storeRoot,
+        ISet<string> samePackageWorkerHostVersions,
+        Dictionary<string, ModuleDefinitionImportDocument> packageDefinitions,
+        CancellationToken cancellationToken)
+    {
+        var displayPath = Path.GetFileName(extractedPath);
+        try
+        {
+            var app = await _repository.ResolveArtifactZipImportAppAsync(
+                metadata.ModuleKey,
+                metadata.AppKey,
+                cancellationToken);
+            if (app is null)
+            {
+                // An app the package's own definition still creates is not a failure.
+                if (packageDefinitions.ContainsKey(metadata.ModuleKey))
+                {
+                    return null;
+                }
+
+                return new PreflightFinding("artifact-package", displayPath, BuildMissingAppMessage(metadata.ModuleKey, metadata.AppKey));
+            }
+
+            var slot = await _repository.RequireCompatibleArtifactSlotAsync(
+                app.AppId,
+                metadata.Version,
+                metadata.PackageType,
+                metadata.TargetName,
+                cancellationToken);
+
+            Directory.CreateDirectory(preflightRoot);
+            var package = new ArtifactPackageExtractor(
+                    ValidateArtifactEntryIsNotRuntimeConfiguration,
+                    BuildArtifactExtractionLimits(settings.ArtifactZipImport))
+                .Extract(extractedPath, Path.Join(preflightRoot, Guid.NewGuid().ToString("N")));
+
+            // The import measures the requirement against the applied definition, which
+            // already includes the package definition when it is newer (the definition is
+            // saved and applied before its artifacts). Measure against whichever is newer.
+            var effectiveSlot = slot;
+            if (packageDefinitions.TryGetValue(metadata.ModuleKey, out var packageDefinition)
+                && ArtifactVersionComparer.Compare(packageDefinition.DefinitionVersion, slot.DefinitionVersion) > 0)
+            {
+                effectiveSlot = slot with { DefinitionVersion = packageDefinition.DefinitionVersion };
+            }
+
+            ValidateModuleDefinitionRequirement(package, effectiveSlot);
+            await ValidateWorkerHostRequirementAsync(
+                package,
+                metadata.PackageType,
+                settings.ResolveHostKey(),
+                samePackageWorkerHostVersions.ToArray(),
+                cancellationToken);
+
+            var contentHash = await ComputeDirectorySha256Async(package.ArtifactContentPath, cancellationToken);
+
+            var existingIdentity = await _repository.FindImportedArtifactByIdentityAsync(
+                app.AppId,
+                metadata.Version,
+                metadata.PackageType,
+                metadata.TargetName,
+                cancellationToken);
+            if (existingIdentity is not null)
+            {
+                var matches = await MatchesRegisteredContentHashAsync(
+                    package.ArtifactContentPath,
+                    contentHash,
+                    existingIdentity,
+                    cancellationToken);
+                var missingHash = string.IsNullOrWhiteSpace(existingIdentity.Sha256);
+                if (!matches && !missingHash)
+                {
+                    return new PreflightFinding(
+                        "artifact-package",
+                        displayPath,
+                        BuildVersionConflictMessage(
+                            existingIdentity.AppKey,
+                            existingIdentity.Version,
+                            existingIdentity.PackageType,
+                            existingIdentity.TargetName,
+                            existingIdentity.Sha256,
+                            contentHash));
+                }
+
+                // Identical content (or a missing registered hash the import would
+                // complete) is a skip, never a failure.
+                return null;
+            }
+
+            var relativePath = BuildRelativePath(
+                slot,
+                metadata.TargetName,
+                metadata.PackageType,
+                metadata.Version);
+            var finalPath = ResolveUnderRoot(storeRoot, relativePath);
+            if (File.Exists(finalPath))
+            {
+                return new PreflightFinding("artifact-package", displayPath, BuildArtifactStoreFileConflictMessage(relativePath));
+            }
+
+            if (Directory.Exists(finalPath))
+            {
+                var existingContentHash = await ComputeDirectorySha256Async(finalPath, cancellationToken);
+                if (!string.Equals(existingContentHash, contentHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new PreflightFinding(
+                        "artifact-package",
+                        displayPath,
+                        BuildArtifactStoreContentMismatchMessage(
+                            app.AppKey,
+                            metadata.Version,
+                            metadata.PackageType,
+                            metadata.TargetName,
+                            relativePath,
+                            existingContentHash,
+                            contentHash));
+                }
+            }
+
+            var duplicate = await _repository.FindImportedArtifactBySha256Async(
+                contentHash,
+                app.AppId,
+                metadata.PackageType,
+                cancellationToken);
+            if (duplicate is not null)
+            {
+                var sameComponent = duplicate.AppId == app.AppId
+                    && string.Equals(duplicate.PackageType, metadata.PackageType, StringComparison.OrdinalIgnoreCase);
+                if (!sameComponent)
+                {
+                    return new PreflightFinding(
+                        "artifact-package",
+                        displayPath,
+                        BuildIdenticalContentDuplicateMessage(duplicate.AppKey, duplicate.Version, duplicate.PackageType));
+                }
+            }
+
+            return null;
+        }
+        catch (Exception ex) when (IsExpectedImportFailure(ex))
+        {
+            // The import reports slot absence ("does not allow artifacts") as Skipped;
+            // everything else it reports as Failed, and so does the preflight.
+            if (IsArtifactCompatibilityFailure(ex))
+            {
+                return null;
+            }
+
+            return new PreflightFinding("artifact-package", displayPath, ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// A definition's module key is its file name by construction (see
+    /// <see cref="ModuleDefinitionApplyOrder.GetApplyRankForPath"/>).
+    /// </summary>
+    private static string ModuleDefinitionKeyForPath(string path)
+    {
+        const string definitionSuffix = ".module-definition.json";
+        var fileName = Path.GetFileName(path.Replace('\\', '/'));
+        return fileName.EndsWith(definitionSuffix, StringComparison.OrdinalIgnoreCase)
+            ? fileName[..^definitionSuffix.Length]
+            : fileName;
+    }
+
+    private static HashSet<string> CollectSamePackageWorkerHostVersions(PortableUniversalModulePackage package)
+    {
+        var versions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in package.Items.Where(static item => item.Kind == UniversalModulePackageItemKind.ArtifactPackage))
+        {
+            if (TryParseFilenameMetadata(Path.GetFileName(item.ExtractedPath)) is { } metadata
+                && IsWorkerProcessHostArtifact(metadata))
+            {
+                versions.Add(metadata.Version);
+            }
+        }
+
+        return versions;
+    }
+
+    /// <summary>
+    /// Reads the backup notice before the first write: the finish time of the latest
+    /// FULL backup of the current database. Never throws and never blocks: an
+    /// unreadable history is reported as not readable.
+    /// </summary>
+    private async Task<DatabaseBackupStatus> ReadBackupNoticeAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await _repository.GetLatestFullDatabaseBackupStatusAsync(cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new DatabaseBackupStatus(WasReadable: false, LatestFinish: null, AgeHours: null);
+        }
+    }
+
+    /// <summary>
+    /// Warns when the latest FULL backup is older than 24 hours or missing, so the
+    /// import never runs silently on an unrestorable installation. An unreadable
+    /// history is recorded as "not measured" in the receipt instead.
+    /// </summary>
+    private void ReportBackupNotice(string importPath, DatabaseBackupStatus backup)
+    {
+        if (!backup.WasReadable)
+        {
+            return;
+        }
+
+        if (backup.LatestFinish is null || (backup.AgeHours ?? double.MaxValue) > 24)
+        {
+            _logger.LogWarning(
+                "HostAgent import starting with a FULL database backup older than 24 hours (or missing). LatestFullBackup={LatestFullBackup}, AgeHours={AgeHours}. Back up the database and the central artifact store before importing. File={ImportPath}",
+                backup.LatestFinish?.ToString("o", System.Globalization.CultureInfo.InvariantCulture) ?? "<none>",
+                backup.AgeHours,
+                importPath);
+        }
+    }
+
+    private static string BackupStatusText(DatabaseBackupStatus backup)
+    {
+        if (!backup.WasReadable)
+        {
+            return "not measured";
+        }
+
+        if (backup.LatestFinish is null)
+        {
+            return "missing";
+        }
+
+        return (backup.AgeHours ?? 0) > 24 ? "stale" : "ok";
+    }
+
+    internal static string DescribePointerMove(ArtifactPointerMove move)
+        => $"{move.Table} {move.RowId}: {(move.OldArtifactId?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "null")} -> {move.NewArtifactId}";
+
+    /// <summary>
+    /// Writes the import receipt beside the archived package, for processed and
+    /// failed archives alike. A package that wrote nothing gets no receipt. A
+    /// receipt that cannot be written is logged and never changes the outcome.
+    /// The receipt holds identifiers, versions and statuses only: no database
+    /// access details and no configuration content.
+    /// </summary>
+    private void WriteImportReceiptIfNeeded(
+        string? archivedPath,
+        PortableUniversalModulePackage package,
+        UniversalHostAgentImportResult result,
+        List<ArtifactPointerMove> pointerMoves,
+        DatabaseBackupStatus backup)
+    {
+        if (string.IsNullOrWhiteSpace(archivedPath))
+        {
+            return;
+        }
+
+        var wroteSomething = pointerMoves.Count > 0
+            || result.Items.Any(static item => item.Status is "Imported" or "Replaced" or "Updated" or "Applied" or "Stored");
+        if (!wroteSomething)
+        {
+            return;
+        }
+
+        TryWriteImportReceipt(archivedPath + ".receipt.json", BuildImportReceiptJson(archivedPath, package, result, pointerMoves, backup), _logger);
+    }
+
+    private static string BuildImportReceiptJson(
+        string archivedPath,
+        PortableUniversalModulePackage package,
+        UniversalHostAgentImportResult result,
+        List<ArtifactPointerMove> pointerMoves,
+        DatabaseBackupStatus backup)
+    {
+        var receipt = new
+        {
+            formatVersion = 1,
+            importedUtc = DateTimeOffset.UtcNow,
+            packageFile = Path.GetFileName(archivedPath),
+            packageKey = package.PackageKey,
+            packageVersion = package.PackageVersion,
+            backup = new
+            {
+                status = BackupStatusText(backup),
+                latestFinish = backup.LatestFinish,
+                ageHours = backup.AgeHours
+            },
+            items = result.Items
+                .Select(static item => new { kind = item.Kind, path = item.Path, status = item.Status })
+                .ToArray(),
+            pointerMoves = pointerMoves
+                .Select(static move => new
+                {
+                    table = move.Table,
+                    rowId = move.RowId,
+                    oldArtifactId = move.OldArtifactId,
+                    oldVersion = move.OldVersion,
+                    newArtifactId = move.NewArtifactId,
+                    newVersion = move.NewVersion
+                })
+                .ToArray()
+        };
+        return JsonSerializer.Serialize(receipt, JsonOptions);
+    }
+
+    /// <summary>
+    /// Best-effort receipt write: false (and a log line) instead of an exception, so
+    /// an unwritable receipt can never change the import outcome.
+    /// </summary>
+    internal static bool TryWriteImportReceipt(string receiptPath, string receiptJson, ILogger<ArtifactZipImportService> logger)
+    {
+        try
+        {
+            File.WriteAllText(receiptPath, receiptJson, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            return true;
+        }
+        catch (Exception ex) when (ex is not (OutOfMemoryException or StackOverflowException))
+        {
+            logger.LogWarning(ex, "HostAgent could not write the import receipt; the import outcome is unchanged. Receipt={ReceiptPath}", receiptPath);
+            return false;
         }
     }
 
@@ -749,12 +1517,11 @@ public sealed class ArtifactZipImportService
     private async Task<UniversalHostAgentImportResult> ImportUniversalModulePackageZipAsync(
         HostAgentSettings settings,
         HostAgentArtifactZipImportSettings importSettings,
-        string packageZipPath,
+        PortableUniversalModulePackage package,
         string extractionRoot,
+        List<ArtifactPointerMove> pointerMoves,
         CancellationToken cancellationToken)
     {
-        var package = new UniversalModulePackageReader(BuildUniversalExtractionLimits(importSettings))
-            .ExtractToDirectory(packageZipPath, extractionRoot);
         var itemResults = new List<UniversalHostAgentImportItemResult>();
         var processedArtifactPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         // WorkerProcessHost versions this package registered; their worker plugins may be
@@ -789,6 +1556,7 @@ public sealed class ArtifactZipImportService
                 item,
                 extractionRoot,
                 samePackageWorkerHostVersions,
+                pointerMoves,
                 cancellationToken));
             processedArtifactPaths.Add(item.ExtractedPath);
         }
@@ -827,6 +1595,7 @@ public sealed class ArtifactZipImportService
                 matchingArtifactItems,
                 extractionRoot,
                 samePackageWorkerHostVersions,
+                pointerMoves,
                 cancellationToken);
 
             foreach (var artifactItem in matchingArtifactItems)
@@ -885,9 +1654,10 @@ public sealed class ArtifactZipImportService
                     var reappliedNote = string.Empty;
                     try
                     {
-                        var reapplied = await _repository.ApplyLatestModuleArtifactsAsync(
+                        var reapplied = await _repository.ApplyLatestModuleArtifactsWithMovesAsync(
                             definitionResult.ModuleKey,
                             cancellationToken);
+                        pointerMoves.AddRange(reapplied.Moves);
                         if (reapplied.TemplateAppRowsUpdated + reapplied.AppInstanceRowsUpdated + reapplied.WorkerInstanceRowsUpdated > 0)
                         {
                             reappliedNote = $" Artifact pointers filled after SQL: {reapplied.TemplateAppRowsUpdated} template, "
@@ -968,6 +1738,7 @@ public sealed class ArtifactZipImportService
                 item,
                 extractionRoot,
                 samePackageWorkerHostVersions,
+                pointerMoves,
                 cancellationToken));
         }
 
@@ -1023,6 +1794,7 @@ public sealed class ArtifactZipImportService
         IReadOnlyList<PortableUniversalModulePackageItem> artifactItems,
         string extractionRoot,
         ISet<string> samePackageWorkerHostVersions,
+        List<ArtifactPointerMove> pointerMoves,
         CancellationToken cancellationToken)
     {
         var plans = CreateModulePackageArtifactPlans(
@@ -1064,6 +1836,7 @@ public sealed class ArtifactZipImportService
                     plan.Metadata,
                     plan.Path,
                     Path.Join(extractionRoot, ".artifact-staging", Guid.NewGuid().ToString("N")),
+                    pointerMoves,
                     cancellationToken,
                     allowExistingIdentical: true,
                     applyToMatchingApplications: activateArtifact,
@@ -1112,6 +1885,7 @@ public sealed class ArtifactZipImportService
         PortableUniversalModulePackageItem item,
         string extractionRoot,
         ISet<string> samePackageWorkerHostVersions,
+        List<ArtifactPointerMove> pointerMoves,
         CancellationToken cancellationToken)
     {
         try
@@ -1132,6 +1906,7 @@ public sealed class ArtifactZipImportService
                 metadata,
                 item.ExtractedPath,
                 Path.Join(extractionRoot, ".artifact-staging", Guid.NewGuid().ToString("N")),
+                pointerMoves,
                 cancellationToken,
                 allowExistingIdentical: true,
                 applyToMatchingApplications: true,
@@ -1585,6 +2360,7 @@ public sealed class ArtifactZipImportService
         FilenameMetadata metadata,
         string packagePath,
         string stagingPath,
+        List<ArtifactPointerMove> pointerMoves,
         CancellationToken cancellationToken,
         bool allowExistingIdentical = false,
         bool applyToMatchingApplications = true,
@@ -1601,7 +2377,7 @@ public sealed class ArtifactZipImportService
                 metadata.AppKey,
                 cancellationToken)
                 ?? throw new InvalidOperationException(
-                    $"No enabled app was found for module '{metadata.ModuleKey}' and app '{metadata.AppKey}'.");
+                    BuildMissingAppMessage(metadata.ModuleKey, metadata.AppKey));
 
             var compatibility = await _repository.RequireCompatibleArtifactSlotAsync(
                 app.AppId,
@@ -1715,10 +2491,11 @@ public sealed class ArtifactZipImportService
                     }
 
                     var existingApplication = applyToMatchingApplications
-                        ? await _repository.ApplyImportedArtifactToMatchingApplicationsAsync(
+                        ? await _repository.ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(
                             existingIdentity.ArtifactId,
                             cancellationToken)
-                        : (TemplateAppRowsUpdated: 0, AppInstanceRowsUpdated: 0, WorkerInstanceRowsUpdated: 0, ConfigurationRowsCarried: 0, ConfigurationCarryMessage: (string?)null);
+                        : new ArtifactPointerMoveBatch(0, 0, 0, 0, null, []);
+                    pointerMoves.AddRange(existingApplication.Moves);
                     if (!string.IsNullOrWhiteSpace(existingApplication.ConfigurationCarryMessage))
                     {
                         _logger.LogInformation(
@@ -1731,12 +2508,14 @@ public sealed class ArtifactZipImportService
                     if (applyToMatchingApplications
                         && string.Equals(metadata.PackageType, "host-agent", StringComparison.OrdinalIgnoreCase))
                     {
-                        existingHostAgentDesiredRows = await _repository.ApplyImportedHostAgentArtifactToCurrentHostAsync(
+                        var existingHostAgent = await _repository.ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync(
                             existingIdentity.ArtifactId,
                             settings.ResolveHostKey(),
                             settings.SelfUpgrade.ServiceNamePrefix,
                             settings.SelfUpgrade.InstallRoot,
                             cancellationToken);
+                        pointerMoves.AddRange(existingHostAgent.Moves);
+                        existingHostAgentDesiredRows = existingHostAgent.TemplateAppRowsUpdated;
                     }
 
                     var status = updatedConfigurationFiles > 0 || restoredMissingContent || completedMissingMetadata
@@ -1793,18 +2572,21 @@ public sealed class ArtifactZipImportService
                 if (File.Exists(finalPath))
                 {
                     throw new InvalidOperationException(
-                        $"The target artifact path already exists as a file below the artifact store: {relativePath}.");
+                        BuildArtifactStoreFileConflictMessage(relativePath));
                 }
 
                 var existingContentHash = await ComputeDirectorySha256Async(finalPath, cancellationToken);
                 if (!string.Equals(existingContentHash, contentHash, StringComparison.OrdinalIgnoreCase))
                 {
                     throw new InvalidOperationException(
-                        $"The target artifact path already exists with different content. " +
-                        $"Artifact: {app.AppKey} {metadata.Version} ({metadata.PackageType}, {metadata.TargetName}). " +
-                        $"Path: {relativePath}. " +
-                        $"Existing SHA-256: {existingContentHash}. Incoming SHA-256: {contentHash}. " +
-                        $"Bump the component version, rebuild the universal package, and re-import.");
+                        BuildArtifactStoreContentMismatchMessage(
+                            app.AppKey,
+                            metadata.Version,
+                            metadata.PackageType,
+                            metadata.TargetName,
+                            relativePath,
+                            existingContentHash,
+                            contentHash));
                 }
 
                 adoptedExistingContent = true;
@@ -1835,7 +2617,7 @@ public sealed class ArtifactZipImportService
                     if (!sameComponent)
                     {
                         throw new InvalidOperationException(
-                            $"An artifact with identical extracted content already exists: {duplicate.AppKey} {duplicate.Version} ({duplicate.PackageType}).");
+                            BuildIdenticalContentDuplicateMessage(duplicate.AppKey, duplicate.Version, duplicate.PackageType));
                     }
 
                     emptyDiffDuplicateNote =
@@ -1979,10 +2761,11 @@ public sealed class ArtifactZipImportService
             }
 
             var application = applyToMatchingApplications
-                ? await _repository.ApplyImportedArtifactToMatchingApplicationsAsync(
+                ? await _repository.ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(
                     artifactId,
                     cancellationToken)
-                : (TemplateAppRowsUpdated: 0, AppInstanceRowsUpdated: 0, WorkerInstanceRowsUpdated: 0, ConfigurationRowsCarried: 0, ConfigurationCarryMessage: (string?)null);
+                : new ArtifactPointerMoveBatch(0, 0, 0, 0, null, []);
+            pointerMoves.AddRange(application.Moves);
             if (!string.IsNullOrWhiteSpace(application.ConfigurationCarryMessage))
             {
                 _logger.LogInformation(
@@ -1996,12 +2779,14 @@ public sealed class ArtifactZipImportService
             if (applyToMatchingApplications
                 && string.Equals(metadata.PackageType, "host-agent", StringComparison.OrdinalIgnoreCase))
             {
-                hostAgentDesiredRows = await _repository.ApplyImportedHostAgentArtifactToCurrentHostAsync(
+                var hostAgentApplied = await _repository.ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync(
                     artifactId,
                     settings.ResolveHostKey(),
                     settings.SelfUpgrade.ServiceNamePrefix,
                     settings.SelfUpgrade.InstallRoot,
                     cancellationToken);
+                pointerMoves.AddRange(hostAgentApplied.Moves);
+                hostAgentDesiredRows = hostAgentApplied.TemplateAppRowsUpdated;
             }
 
             var combinedMessage = configurationCarryForwardMessage is null
@@ -2049,7 +2834,7 @@ public sealed class ArtifactZipImportService
     // One hash definition for the artifact tree: ArtifactHash refuses a linked root and
     // never descends into a reparse point, so the import side measures the same bytes as
     // provisioning and packaging do.
-    private static Task<string> ComputeDirectorySha256Async(string path, CancellationToken cancellationToken)
+    internal static Task<string> ComputeDirectorySha256Async(string path, CancellationToken cancellationToken)
         => ArtifactHash.ComputeSha256Async(path, cancellationToken);
 
     /// <summary>
@@ -2058,7 +2843,7 @@ public sealed class ArtifactZipImportService
     /// <paramref name="registered"/> -- under the canonical directory hash or the legacy
     /// path ordering that older omp.Artifacts.Sha256 values were computed with.
     /// </summary>
-    private async Task<bool> MatchesRegisteredContentHashAsync(
+    internal async Task<bool> MatchesRegisteredContentHashAsync(
         string contentPath,
         string contentHash,
         ArtifactZipImportDuplicateInfo registered,
@@ -2334,7 +3119,7 @@ public sealed class ArtifactZipImportService
         return plans;
     }
 
-    private static HashSet<string> SelectLatestActivationKeys(IReadOnlyList<ModulePackageArtifactPlan> plans)
+    internal static HashSet<string> SelectLatestActivationKeys(IReadOnlyList<ModulePackageArtifactPlan> plans)
     {
         return plans
             .Where(static plan => plan.Metadata is not null && string.IsNullOrWhiteSpace(plan.SkipMessage))
@@ -2346,7 +3131,7 @@ public sealed class ArtifactZipImportService
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
 
-    private static bool IsCompatibleWithDefinition(
+    internal static bool IsCompatibleWithDefinition(
         FilenameMetadata artifact,
         IReadOnlyList<ModuleDefinitionArtifactCompatibilityEntry> compatibility)
         => compatibility.Any(slot =>
@@ -2355,7 +3140,7 @@ public sealed class ArtifactZipImportService
             && string.Equals(slot.TargetName ?? string.Empty, artifact.TargetName, StringComparison.OrdinalIgnoreCase)
             && IsVersionInRange(artifact.Version, slot.MinArtifactVersion, slot.MaxArtifactVersion));
 
-    private static void ValidateModuleDefinitionRequirement(
+    internal static void ValidateModuleDefinitionRequirement(
         ArtifactPackageExtractionResult package,
         ArtifactCompatibilitySlot compatibility)
     {
@@ -2498,7 +3283,7 @@ public sealed class ArtifactZipImportService
             .ToList();
     }
 
-    private static bool IsWorkerProcessHostArtifact(FilenameMetadata metadata)
+    internal static bool IsWorkerProcessHostArtifact(FilenameMetadata metadata)
         => metadata.PackageType.Equals("worker-host", StringComparison.OrdinalIgnoreCase)
             && metadata.TargetName.Equals(
                 OpenModulePlatform.Worker.Abstractions.Models.WorkerPluginCompatibilityManifest.DefaultWorkerHostComponentKey,
@@ -2529,7 +3314,7 @@ public sealed class ArtifactZipImportService
         return true;
     }
 
-    private static FilenameMetadata? TryParseFilenameMetadata(string fileName)
+    internal static FilenameMetadata? TryParseFilenameMetadata(string fileName)
     {
         var name = Path.GetFileNameWithoutExtension(fileName);
         if (!Path.GetExtension(fileName).Equals(".zip", StringComparison.OrdinalIgnoreCase))
@@ -2675,8 +3460,10 @@ public sealed class ArtifactZipImportService
     /// <summary>
     /// Archives the imported package. When the file in the import folder was replaced in the
     /// meantime, the staged copy is archived and the new file stays for the next cycle.
+    /// Returns the archive destination when the package was archived, or null when the
+    /// file could not be moved (it stays in place for the next cycle).
     /// </summary>
-    private void MoveImportFile(string importPath, string stagedPath, string destinationRoot, string? errorMessage)
+    private string? MoveImportFile(string importPath, string stagedPath, string destinationRoot, string? errorMessage)
     {
         try
         {
@@ -2720,14 +3507,18 @@ public sealed class ArtifactZipImportService
                     errorMessage.Trim(),
                     new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             }
+
+            return destination;
         }
         catch (IOException ex)
         {
             _logger.LogWarning(ex, "HostAgent could not move import file to archive (file in use). It will remain in place and be retried on the next import cycle. File={ImportPath}, DestinationRoot={DestinationRoot}", importPath, destinationRoot);
+            return null;
         }
         catch (UnauthorizedAccessException ex)
         {
             _logger.LogWarning(ex, "HostAgent could not move import file to archive (access denied). It will remain in place and be retried on the next import cycle; if this persists, verify NTFS permissions on the archive directory. File={ImportPath}, DestinationRoot={DestinationRoot}", importPath, destinationRoot);
+            return null;
         }
     }
 
@@ -2940,6 +3731,32 @@ public sealed class ArtifactZipImportService
     /// the claim verifiable: when this text appears, the content really did change
     /// under an already-imported version, and the only correct fix is a version bump.
     /// </summary>
+    internal static string BuildMissingAppMessage(string moduleKey, string appKey)
+        => $"No enabled app was found for module '{moduleKey}' and app '{appKey}'.";
+
+    internal static string BuildArtifactStoreFileConflictMessage(string relativePath)
+        => $"The target artifact path already exists as a file below the artifact store: {relativePath}.";
+
+    internal static string BuildArtifactStoreContentMismatchMessage(
+        string appKey,
+        string version,
+        string packageType,
+        string targetName,
+        string relativePath,
+        string existingSha256,
+        string incomingSha256)
+        => $"The target artifact path already exists with different content. " +
+           $"Artifact: {appKey} {version} ({packageType}, {targetName}). " +
+           $"Path: {relativePath}. " +
+           $"Existing SHA-256: {existingSha256}. Incoming SHA-256: {incomingSha256}. " +
+           $"Bump the component version, rebuild the universal package, and re-import.";
+
+    internal static string BuildIdenticalContentDuplicateMessage(
+        string appKey,
+        string version,
+        string packageType)
+        => $"An artifact with identical extracted content already exists: {appKey} {version} ({packageType}).";
+
     internal static string BuildVersionConflictMessage(
         string appKey,
         string version,
@@ -3017,7 +3834,7 @@ public sealed class ArtifactZipImportService
         public int SkippedInvalidWidgetCount { get; init; }
     }
 
-    private sealed record ModulePackageArtifactPlan(
+    internal sealed record ModulePackageArtifactPlan(
         string Path,
         FilenameMetadata? Metadata,
         string? SkipMessage,

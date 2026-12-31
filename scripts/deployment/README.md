@@ -15,6 +15,15 @@ The supported deployment flow is the HostAgent-first installer:
 - `package-hostagent-first-public.cmd` builds a neutral public sample package.
 - `new-omp-artifact-package.ps1` wraps a deployable payload and optional
   runtime configuration files as a standard OMP artifact package object.
+- `Restore-OmpArtifactPointers.ps1` restores artifact pointers from a HostAgent
+  import receipt (`<archived package name>.receipt.json`). It reads the receipt
+  and prints the plan; it changes nothing without `-Apply`. With `-Apply` every
+  restore runs in one transaction that rolls back on any error. Only pointers
+  that still hold the receipt's new value are restored; a pointer that has moved
+  again is left alone and listed. Table and column names come from a fixed list
+  in the script, values travel as SQL parameters, and unknown tables or receipt
+  format versions are refused. Disable the newer artifact first, or the next
+  import moves the pointer forward again; schema and data are not restored.
 - `install-hostagent-manual.ps1` is a recovery tool for manually installing a
   versioned HostAgent service from a published folder, payload zip, artifact
   package, or universal package when automatic HostAgent self-upgrade cannot be

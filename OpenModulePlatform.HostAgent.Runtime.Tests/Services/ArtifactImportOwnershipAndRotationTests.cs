@@ -583,6 +583,7 @@ public sealed class ArtifactImportServiceGateTests : IDisposable
             new ArtifactZipImportService.FilenameMetadata("test-module", "test-app", "web-app", "", version),
             packagePath,
             Path.Join(_root, "staging", Guid.NewGuid().ToString("N")),
+            new List<ArtifactPointerMove>(),
             CancellationToken.None);
 
     private string CreateArtifactPackage(string version, string payload)
@@ -752,8 +753,32 @@ public sealed class ArtifactImportServiceGateTests : IDisposable
             CancellationToken ct)
             => Task.FromResult<ArtifactConfigurationContinuityCopyResult?>(null);
 
-        public Task<(int TemplateAppRowsUpdated, int AppInstanceRowsUpdated, int WorkerInstanceRowsUpdated, int ConfigurationRowsCarried, string? ConfigurationCarryMessage)> ApplyImportedArtifactToMatchingApplicationsAsync(int artifactId, CancellationToken ct)
-            => Task.FromResult((0, 0, 0, 0, (string?)null));
+        public async Task<(int TemplateAppRowsUpdated, int AppInstanceRowsUpdated, int WorkerInstanceRowsUpdated, int ConfigurationRowsCarried, string? ConfigurationCarryMessage)> ApplyImportedArtifactToMatchingApplicationsAsync(int artifactId, CancellationToken ct)
+        {
+            var batch = await ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(artifactId, ct);
+            return (batch.TemplateAppRowsUpdated, batch.AppInstanceRowsUpdated, batch.WorkerInstanceRowsUpdated, batch.ConfigurationRowsCarried, batch.ConfigurationCarryMessage);
+        }
+
+        public Task<ArtifactPointerMoveBatch> ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(int artifactId, CancellationToken ct)
+            => Task.FromResult(new ArtifactPointerMoveBatch(0, 0, 0, 0, null, []));
+
+        public Task<ArtifactPointerMoveBatch> ApplyLatestModuleArtifactsWithMovesAsync(string moduleKey, CancellationToken ct)
+            => throw Unused();
+
+        public Task<ArtifactPointerMoveBatch> ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync(int artifactId, string hostKey, string? serviceNamePrefix, string? installRoot, CancellationToken ct)
+            => throw Unused();
+
+        public Task<string?> FindModuleDefinitionDocumentShaAsync(string moduleKey, string definitionVersion, CancellationToken ct)
+            => Task.FromResult<string?>(null);
+
+        public Task<string?> FindHostConfigurationDocumentShaAsync(string hostKey, string configurationVersion, CancellationToken ct)
+            => Task.FromResult<string?>(null);
+
+        public Task<string?> FindConfigOverlayDocumentShaAsync(string overlayKey, string hostKey, string overlayVersion, CancellationToken ct)
+            => Task.FromResult<string?>(null);
+
+        public Task<DatabaseBackupStatus> GetLatestFullDatabaseBackupStatusAsync(CancellationToken ct)
+            => Task.FromResult(new DatabaseBackupStatus(WasReadable: true, LatestFinish: DateTime.UtcNow.AddHours(-1), AgeHours: 1));
 
         public Task UpdateImportedArtifactMetadataAsync(int artifactId, string relativePath, string sha256, CancellationToken ct)
             => Task.CompletedTask;

@@ -355,6 +355,15 @@ internal interface IArtifactZipImportRepository
         int artifactId,
         CancellationToken ct);
 
+    /// <summary>
+    /// Same pointer moves, but every committed move is reported with the old value
+    /// read atomically by the UPDATE itself, in commit order. The plain method above
+    /// delegates to this one and discards the moves.
+    /// </summary>
+    Task<ArtifactPointerMoveBatch> ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(
+        int artifactId,
+        CancellationToken ct);
+
     Task<int> ApplyImportedHostAgentArtifactToCurrentHostAsync(
         int artifactId,
         string hostKey,
@@ -362,11 +371,95 @@ internal interface IArtifactZipImportRepository
         string? installRoot,
         CancellationToken ct);
 
+    /// <summary>
+    /// Same desired-state move, reporting the committed move with the old value read
+    /// atomically by the statement itself. The plain method above delegates to this
+    /// one and discards the move.
+    /// </summary>
+    Task<ArtifactPointerMoveBatch> ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync(
+        int artifactId,
+        string hostKey,
+        string? serviceNamePrefix,
+        string? installRoot,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Same re-apply, reporting every committed move with the old value read
+    /// atomically by the UPDATE itself, in commit order. The plain method below
+    /// delegates to this one and discards the moves.
+    /// </summary>
+    Task<ArtifactPointerMoveBatch> ApplyLatestModuleArtifactsWithMovesAsync(
+        string moduleKey,
+        CancellationToken ct);
+
+    /// <summary>Stored content hash of one module definition document, if it exists.</summary>
+    Task<string?> FindModuleDefinitionDocumentShaAsync(
+        string moduleKey,
+        string definitionVersion,
+        CancellationToken ct);
+
+    /// <summary>Stored content hash of one host configuration document, if it exists.</summary>
+    Task<string?> FindHostConfigurationDocumentShaAsync(
+        string hostKey,
+        string configurationVersion,
+        CancellationToken ct);
+
+    /// <summary>Stored content hash of one config overlay document, if it exists.</summary>
+    Task<string?> FindConfigOverlayDocumentShaAsync(
+        string overlayKey,
+        string hostKey,
+        string overlayVersion,
+        CancellationToken ct);
+
+    /// <summary>
+    /// Finish time of the latest FULL backup of the current database, from msdb. The
+    /// age is computed on the SQL Server side. Never throws for a missing or
+    /// unreadable history: that is reported as <c>WasReadable: false</c>.
+    /// </summary>
+    Task<DatabaseBackupStatus> GetLatestFullDatabaseBackupStatusAsync(
+        CancellationToken ct);
+
     Task<WorkerHostVersionState> GetSelectedAndProvisionedWorkerHostVersionsAsync(
         string hostKey,
         string componentKey,
         CancellationToken cancellationToken);
 }
+
+/// <summary>
+/// One committed artifact-pointer move: the row, the table holding it, and the old
+/// and new artifact (id plus the version carried by that identity row). A null old
+/// id means the pointer was empty; a null old version means the row is gone or
+/// never carried a version.
+/// </summary>
+public sealed record ArtifactPointerMove(
+    string Table,
+    string RowId,
+    int? OldArtifactId,
+    string? OldVersion,
+    int NewArtifactId,
+    string? NewVersion);
+
+/// <summary>
+/// The counts the plain apply methods return, plus every committed pointer move in
+/// commit order.
+/// </summary>
+public sealed record ArtifactPointerMoveBatch(
+    int TemplateAppRowsUpdated,
+    int AppInstanceRowsUpdated,
+    int WorkerInstanceRowsUpdated,
+    int ConfigurationRowsCarried,
+    string? ConfigurationCarryMessage,
+    IReadOnlyList<ArtifactPointerMove> Moves);
+
+/// <summary>
+/// Latest FULL backup of the current database as seen in msdb. The age is computed
+/// on the SQL Server side from <c>backup_finish_date</c>, which is server local
+/// time. <c>WasReadable</c> is false when the history is missing or unreadable.
+/// </summary>
+public sealed record DatabaseBackupStatus(
+    bool WasReadable,
+    DateTime? LatestFinish,
+    double? AgeHours);
 
 /// <summary>
 /// Outcome of <see cref="IArtifactZipImportRepository.RegisterImportedArtifactWithConfigurationAsync" />.
