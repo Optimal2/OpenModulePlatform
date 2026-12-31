@@ -2093,9 +2093,22 @@ SELECT CASE WHEN EXISTS
     /// Same re-apply, reporting every committed pointer move with the old artifact id
     /// read atomically by the UPDATE itself (OUTPUT DELETED...), in commit order.
     /// </summary>
-    public async Task<ArtifactPointerMoveBatch> ApplyLatestModuleArtifactsWithMovesAsync(
+    public Task<ArtifactPointerMoveBatch> ApplyLatestModuleArtifactsWithMovesAsync(
         string moduleKey,
         CancellationToken ct)
+        => ApplyLatestModuleArtifactsWithMovesAsync(moduleKey, ct, committedMoves: null);
+
+    /// <summary>
+    /// Same re-apply, but every committed move is appended to
+    /// <paramref name="committedMoves" /> as soon as its UPDATE has committed, so
+    /// a later artifact throwing cannot lose the earlier moves. When
+    /// <paramref name="committedMoves" /> is not null the returned batch carries
+    /// the row counts and an empty move list (the moves live in the sink).
+    /// </summary>
+    public async Task<ArtifactPointerMoveBatch> ApplyLatestModuleArtifactsWithMovesAsync(
+        string moduleKey,
+        CancellationToken ct,
+        ICollection<ArtifactPointerMove>? committedMoves)
     {
         if (string.IsNullOrWhiteSpace(moduleKey))
         {
@@ -2149,7 +2162,9 @@ WHERE m.ModuleKey = @moduleKey
         var moves = new List<ArtifactPointerMove>();
         foreach (var artifactId in newestPerApp)
         {
-            var applied = await ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(artifactId, ct);
+            // The sink carries the moves when the caller gave one (per-commit,
+            // lossless); the local list only collects them otherwise.
+            var applied = await ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(artifactId, ct, committedMoves ?? moves);
             templates += applied.TemplateAppRowsUpdated;
             appInstances += applied.AppInstanceRowsUpdated;
             workerInstances += applied.WorkerInstanceRowsUpdated;
@@ -2160,11 +2175,11 @@ WHERE m.ModuleKey = @moduleKey
                     ? applied.ConfigurationCarryMessage
                     : configurationCarryMessage + " " + applied.ConfigurationCarryMessage;
             }
-
-            moves.AddRange(applied.Moves);
         }
 
-        return new ArtifactPointerMoveBatch(templates, appInstances, workerInstances, configurationRowsCarried, configurationCarryMessage, moves);
+        return committedMoves is null
+            ? new ArtifactPointerMoveBatch(templates, appInstances, workerInstances, configurationRowsCarried, configurationCarryMessage, moves)
+            : new ArtifactPointerMoveBatch(templates, appInstances, workerInstances, configurationRowsCarried, configurationCarryMessage, []);
     }
 
     /// <summary>
@@ -2197,9 +2212,25 @@ WHERE m.ModuleKey = @moduleKey
     /// so a later throw still leaves the earlier moves on record, and the old value
     /// can never be stale.
     /// </summary>
-    public async Task<ArtifactPointerMoveBatch> ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(
+    public Task<ArtifactPointerMoveBatch> ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(
         int artifactId,
         CancellationToken ct)
+        => ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(artifactId, ct, committedMoves: null);
+
+    /// <summary>
+    /// Same pointer moves, but each move is appended to
+    /// <paramref name="committedMoves" /> as soon as its UPDATE has committed, in
+    /// commit order, so a later row or a later step throwing cannot lose the moves
+    /// already made. The old version is read in the preceding SELECT (artifact
+    /// rows are immutable per identity) and matched by old id with a null
+    /// fallback, so no second query can lose a move either. When
+    /// <paramref name="committedMoves" /> is not null the returned batch carries
+    /// the row counts and an empty move list (the moves live in the sink).
+    /// </summary>
+    public async Task<ArtifactPointerMoveBatch> ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(
+        int artifactId,
+        CancellationToken ct,
+        ICollection<ArtifactPointerMove>? committedMoves)
     {
         await using var conn = _db.Create();
         await conn.OpenAsync(ct);
@@ -2221,13 +2252,18 @@ WHERE m.ModuleKey = @moduleKey
             ? (0, null)
             : await CarryConfigurationRowsOnPointerMoveAsync(conn, artifactId, pointerMoveSources, ct);
 
+        // The sink is the caller's collection: every committed move lands in it
+        // as soon as its UPDATE commits, so a later row throwing cannot lose
+        // the earlier moves. Without a sink the moves are returned in the batch.
         var moves = new List<ArtifactPointerMove>();
+        ICollection<ArtifactPointerMove> sink = committedMoves ?? moves;
         var templateRowsUpdated = await ApplyArtifactToIntRowsAsync(
             conn,
             artifactId,
             target.Version,
             @"
 SELECT tai.InstanceTemplateAppInstanceId,
+       currentArtifact.ArtifactId,
        currentArtifact.Version
 FROM omp.InstanceTemplateAppInstances tai
 LEFT JOIN omp.Artifacts currentArtifact
@@ -2245,7 +2281,7 @@ WHERE InstanceTemplateAppInstanceId = @rowId
             target.AppId,
             ct,
             "omp.InstanceTemplateAppInstances",
-            moves);
+            sink);
 
         var appRowsUpdated = await ApplyArtifactToGuidRowsAsync(
             conn,
@@ -2253,6 +2289,7 @@ WHERE InstanceTemplateAppInstanceId = @rowId
             target.Version,
             @"
 SELECT ai.AppInstanceId,
+       currentArtifact.ArtifactId,
        currentArtifact.Version
 FROM omp.AppInstances ai
 LEFT JOIN omp.Artifacts currentArtifact
@@ -2270,7 +2307,7 @@ WHERE AppInstanceId = @rowId
             target.AppId,
             ct,
             "omp.AppInstances",
-            moves);
+            sink);
 
         // A NULL worker pointer means "inherit the app instance artifact": desired-state
         // queries use COALESCE(wi.ArtifactId, ai.ArtifactId). Moving the app pointer above
@@ -2282,6 +2319,7 @@ WHERE AppInstanceId = @rowId
             target.Version,
             @"
 SELECT wi.WorkerInstanceId,
+       currentArtifact.ArtifactId,
        currentArtifact.Version
 FROM omp.WorkerInstances wi
 INNER JOIN omp.AppInstances ai
@@ -2302,62 +2340,14 @@ WHERE WorkerInstanceId = @rowId
             target.AppId,
             ct,
             "omp.WorkerInstances",
-            moves);
+            sink);
 
-        // Artifact versions never change for an identity row, so resolving them after
-        // the moves is exact: only the pointer value itself needed the atomic read.
-        await FillArtifactVersionsAsync(conn, moves, target.Version, ct);
-
-        return new ArtifactPointerMoveBatch(templateRowsUpdated, appRowsUpdated, workerRowsUpdated, configurationRowsCarried, configurationCarryMessage, moves);
-    }
-
-    /// <summary>
-    /// Resolves the versions for recorded moves. The new version is the imported
-    /// artifact's; old versions come from the artifact rows, which are immutable per
-    /// identity and therefore exact even when read after the move committed.
-    /// </summary>
-    private static async Task FillArtifactVersionsAsync(
-        SqlConnection conn,
-        List<ArtifactPointerMove> moves,
-        string newVersion,
-        CancellationToken ct)
-    {
-        var oldIds = moves
-            .Select(static move => move.OldArtifactId)
-            .Where(static id => id.HasValue)
-            .Select(static id => id!.Value)
-            .Distinct()
-            .ToArray();
-        if (oldIds.Length == 0)
-        {
-            for (var i = 0; i < moves.Count; i++)
-            {
-                moves[i] = moves[i] with { NewVersion = newVersion };
-            }
-
-            return;
-        }
-
-        var versions = new Dictionary<int, string>();
-        await using var cmd = new SqlCommand(
-            $"SELECT ArtifactId, Version FROM omp.Artifacts WHERE ArtifactId IN ({string.Join(",", oldIds)})",
-            conn);
-        await using var reader = await cmd.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct))
-        {
-            versions[reader.GetInt32(0)] = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
-        }
-
-        for (var i = 0; i < moves.Count; i++)
-        {
-            var move = moves[i];
-            versions.TryGetValue(move.OldArtifactId ?? -1, out var oldVersion);
-            moves[i] = move with
-            {
-                OldVersion = move.OldArtifactId.HasValue ? oldVersion : null,
-                NewVersion = newVersion
-            };
-        }
+        // The new version is the imported artifact's; each move already carries
+        // its old version from the preceding SELECT, so no second query can lose
+        // a recorded move.
+        return committedMoves is null
+            ? new ArtifactPointerMoveBatch(templateRowsUpdated, appRowsUpdated, workerRowsUpdated, configurationRowsCarried, configurationCarryMessage, moves)
+            : new ArtifactPointerMoveBatch(templateRowsUpdated, appRowsUpdated, workerRowsUpdated, configurationRowsCarried, configurationCarryMessage, []);
     }
 
     /// <summary>
@@ -2514,12 +2504,32 @@ WHERE ai.AppId = @appId
     /// read atomically by the MERGE itself (OUTPUT DELETED...). An INSERT (the host
     /// had no desired row) reports a null old id; a no-op reports no move.
     /// </summary>
-    public async Task<ArtifactPointerMoveBatch> ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync(
+    public Task<ArtifactPointerMoveBatch> ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync(
         int artifactId,
         string hostKey,
         string? serviceNamePrefix,
         string? installRoot,
         CancellationToken ct)
+        => ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync(
+            artifactId, hostKey, serviceNamePrefix, installRoot, ct, committedMoves: null);
+
+    /// <summary>
+    /// Same desired-state move, but the committed move is appended to
+    /// <paramref name="committedMoves" /> as soon as its MERGE has committed. The
+    /// MERGE runs on a connection without MARS, so the OUTPUT reader is closed
+    /// before anything else runs on the connection. A MERGE that only changes the
+    /// prefix, install root or IsEnabled counts its row but records no pointer
+    /// move (old id equals new id). The old version comes from the context read
+    /// above (artifact rows are immutable per identity); when the MERGE saw a
+    /// different old id, the version falls back to null.
+    /// </summary>
+    public async Task<ArtifactPointerMoveBatch> ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync(
+        int artifactId,
+        string hostKey,
+        string? serviceNamePrefix,
+        string? installRoot,
+        CancellationToken ct,
+        ICollection<ArtifactPointerMove>? committedMoves)
     {
         const string contextSql = @"
 SELECT h.HostId,
@@ -2546,9 +2556,11 @@ FROM omp.Hosts
 WHERE HostKey = @hostKey
   AND IsEnabled = 1;
 
+-- No row to report: the caller already returned for the same cases from its
+-- context read, so these guards only produce an empty result set. They must not
+-- SELECT a one-column row: the reader expects the four MERGE OUTPUT columns.
 IF @hostId IS NULL
 BEGIN
-    SELECT 0;
     RETURN;
 END;
 
@@ -2561,7 +2573,6 @@ IF NOT EXISTS
       AND IsEnabled = 1
 )
 BEGIN
-    SELECT 0;
     RETURN;
 END;
 
@@ -2628,48 +2639,41 @@ OUTPUT $action, INSERTED.HostId, DELETED.ArtifactId, INSERTED.ArtifactId;";
         cmd.Parameters.AddWithValue("@installRoot", string.IsNullOrWhiteSpace(installRoot) ? string.Empty : installRoot.Trim());
 
         var moves = new List<ArtifactPointerMove>();
-        await using var changed = await cmd.ExecuteReaderAsync(ct);
-        while (await changed.ReadAsync(ct))
+        var updated = 0;
+        // The OUTPUT reader is closed (end of this block) before anything else
+        // runs on the connection: without MARS a second command on the same
+        // connection while the reader is open throws "There is already an open
+        // DataReader". The old version needs no second query at all: it comes
+        // from the context read above, matched by old id with a null fallback.
+        await using (var changed = await cmd.ExecuteReaderAsync(ct))
         {
-            moves.Add(new ArtifactPointerMove(
-                "omp.HostAgentDesiredStates",
-                changed.GetGuid(1).ToString("D", System.Globalization.CultureInfo.InvariantCulture),
-                changed.IsDBNull(2) ? null : changed.GetInt32(2),
-                null,
-                changed.GetInt32(3),
-                targetVersion));
-        }
-
-        if (moves.Count > 0)
-        {
-            var oldIds = moves
-                .Select(static move => move.OldArtifactId)
-                .Where(static id => id.HasValue)
-                .Select(static id => id!.Value)
-                .Distinct()
-                .ToArray();
-            if (oldIds.Length > 0)
+            while (await changed.ReadAsync(ct))
             {
-                var versions = new Dictionary<int, string>();
-                await using var versionCmd = new SqlCommand(
-                    $"SELECT ArtifactId, Version FROM omp.Artifacts WHERE ArtifactId IN ({string.Join(",", oldIds)})",
-                    conn);
-                await using var versionReader = await versionCmd.ExecuteReaderAsync(ct);
-                while (await versionReader.ReadAsync(ct))
+                updated++;
+                var oldId = changed.IsDBNull(2) ? (int?)null : changed.GetInt32(2);
+                var newId = changed.GetInt32(3);
+                if (oldId == newId)
                 {
-                    versions[versionReader.GetInt32(0)] = versionReader.IsDBNull(1) ? string.Empty : versionReader.GetString(1);
+                    // Prefix, install root or IsEnabled changed, but the pointer
+                    // did not move: count the row, record no move.
+                    continue;
                 }
 
-                for (var i = 0; i < moves.Count; i++)
-                {
-                    var move = moves[i];
-                    versions.TryGetValue(move.OldArtifactId ?? -1, out var oldVersion);
-                    moves[i] = move with { OldVersion = move.OldArtifactId.HasValue ? oldVersion : null };
-                }
+                var move = new ArtifactPointerMove(
+                    "omp.HostAgentDesiredStates",
+                    changed.GetGuid(1).ToString("D", System.Globalization.CultureInfo.InvariantCulture),
+                    oldId,
+                    oldId == currentArtifactId ? currentVersion : null,
+                    newId,
+                    targetVersion);
+                moves.Add(move);
+                committedMoves?.Add(move);
             }
         }
 
-        return new ArtifactPointerMoveBatch(moves.Count, 0, 0, 0, null, moves);
+        return committedMoves is null
+            ? new ArtifactPointerMoveBatch(updated, 0, 0, 0, null, moves)
+            : new ArtifactPointerMoveBatch(updated, 0, 0, 0, null, []);
     }
 
     public async Task TouchHostHeartbeatAsync(string hostKey, CancellationToken ct)
@@ -7941,9 +7945,9 @@ WHERE artifact.ArtifactId = @artifactId
         int appId,
         CancellationToken ct,
         string table,
-        List<ArtifactPointerMove> moves)
+        ICollection<ArtifactPointerMove> moves)
     {
-        var rowIds = new List<int>();
+        var pending = new List<(int RowId, int? OldArtifactId, string? OldVersion)>();
         await using (var select = new SqlCommand(selectSql, conn))
         {
             select.Parameters.AddWithValue("@artifactId", artifactId);
@@ -7951,36 +7955,42 @@ WHERE artifact.ArtifactId = @artifactId
             await using var rdr = await select.ExecuteReaderAsync(ct);
             while (await rdr.ReadAsync(ct))
             {
-                var currentVersion = rdr.IsDBNull(1) ? null : rdr.GetString(1);
-                if (ShouldAutoApplyImportedArtifact(targetVersion, currentVersion))
+                var oldVersion = rdr.IsDBNull(2) ? null : rdr.GetString(2);
+                if (ShouldAutoApplyImportedArtifact(targetVersion, oldVersion))
                 {
-                    rowIds.Add(rdr.GetInt32(0));
+                    pending.Add((rdr.GetInt32(0), rdr.IsDBNull(1) ? null : rdr.GetInt32(1), oldVersion));
                 }
             }
         }
 
         var updated = 0;
-        foreach (var rowId in rowIds)
+        foreach (var (rowId, oldArtifactId, oldVersion) in pending)
         {
             // The UPDATE commits the move and reports it back in the same statement:
             // OUTPUT DELETED.* carries the old pointer atomically, so the recorded old
-            // value can never be stale. A row that no longer differs (moved by a
-            // concurrent import after the SELECT) yields no OUTPUT row and is not
-            // counted, instead of being overwritten blindly.
-            await using var update = new SqlCommand(updateSql, conn);
-            update.Parameters.AddWithValue("@artifactId", artifactId);
-            update.Parameters.AddWithValue("@rowId", rowId);
-            await using var changed = await update.ExecuteReaderAsync(ct);
-            while (await changed.ReadAsync(ct))
+            // id can never be stale. The reader is closed (end of this block) before
+            // the next row runs on the connection, which has no MARS. A row that no
+            // longer differs (moved by a concurrent import after the SELECT) yields
+            // no OUTPUT row and is not counted, instead of being overwritten blindly.
+            // The old version comes from the SELECT above, matched by old id with a
+            // null fallback, and the new version is the imported artifact's.
+            await using (var update = new SqlCommand(updateSql, conn))
             {
-                updated++;
-                moves.Add(new ArtifactPointerMove(
-                    table,
-                    changed.GetInt32(0).ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    changed.IsDBNull(1) ? null : changed.GetInt32(1),
-                    null,
-                    changed.GetInt32(2),
-                    null));
+                update.Parameters.AddWithValue("@artifactId", artifactId);
+                update.Parameters.AddWithValue("@rowId", rowId);
+                await using var changed = await update.ExecuteReaderAsync(ct);
+                while (await changed.ReadAsync(ct))
+                {
+                    updated++;
+                    var committedOldId = changed.IsDBNull(1) ? (int?)null : changed.GetInt32(1);
+                    moves.Add(new ArtifactPointerMove(
+                        table,
+                        changed.GetInt32(0).ToString(System.Globalization.CultureInfo.InvariantCulture),
+                        committedOldId,
+                        committedOldId == oldArtifactId ? oldVersion : null,
+                        changed.GetInt32(2),
+                        targetVersion));
+                }
             }
         }
 
@@ -7996,9 +8006,9 @@ WHERE artifact.ArtifactId = @artifactId
         int appId,
         CancellationToken ct,
         string table,
-        List<ArtifactPointerMove> moves)
+        ICollection<ArtifactPointerMove> moves)
     {
-        var rowIds = new List<Guid>();
+        var pending = new List<(Guid RowId, int? OldArtifactId, string? OldVersion)>();
         await using (var select = new SqlCommand(selectSql, conn))
         {
             select.Parameters.AddWithValue("@artifactId", artifactId);
@@ -8006,32 +8016,35 @@ WHERE artifact.ArtifactId = @artifactId
             await using var rdr = await select.ExecuteReaderAsync(ct);
             while (await rdr.ReadAsync(ct))
             {
-                var currentVersion = rdr.IsDBNull(1) ? null : rdr.GetString(1);
-                if (ShouldAutoApplyImportedArtifact(targetVersion, currentVersion))
+                var oldVersion = rdr.IsDBNull(2) ? null : rdr.GetString(2);
+                if (ShouldAutoApplyImportedArtifact(targetVersion, oldVersion))
                 {
-                    rowIds.Add(rdr.GetGuid(0));
+                    pending.Add((rdr.GetGuid(0), rdr.IsDBNull(1) ? null : rdr.GetInt32(1), oldVersion));
                 }
             }
         }
 
         var updated = 0;
-        foreach (var rowId in rowIds)
+        foreach (var (rowId, oldArtifactId, oldVersion) in pending)
         {
             // Same atomic OUTPUT contract as the int-keyed twin above.
-            await using var update = new SqlCommand(updateSql, conn);
-            update.Parameters.AddWithValue("@artifactId", artifactId);
-            update.Parameters.AddWithValue("@rowId", rowId);
-            await using var changed = await update.ExecuteReaderAsync(ct);
-            while (await changed.ReadAsync(ct))
+            await using (var update = new SqlCommand(updateSql, conn))
             {
-                updated++;
-                moves.Add(new ArtifactPointerMove(
-                    table,
-                    changed.GetGuid(0).ToString("D", System.Globalization.CultureInfo.InvariantCulture),
-                    changed.IsDBNull(1) ? null : changed.GetInt32(1),
-                    null,
-                    changed.GetInt32(2),
-                    null));
+                update.Parameters.AddWithValue("@artifactId", artifactId);
+                update.Parameters.AddWithValue("@rowId", rowId);
+                await using var changed = await update.ExecuteReaderAsync(ct);
+                while (await changed.ReadAsync(ct))
+                {
+                    updated++;
+                    var committedOldId = changed.IsDBNull(1) ? (int?)null : changed.GetInt32(1);
+                    moves.Add(new ArtifactPointerMove(
+                        table,
+                        changed.GetGuid(0).ToString("D", System.Globalization.CultureInfo.InvariantCulture),
+                        committedOldId,
+                        committedOldId == oldArtifactId ? oldVersion : null,
+                        changed.GetInt32(2),
+                        targetVersion));
+                }
             }
         }
 

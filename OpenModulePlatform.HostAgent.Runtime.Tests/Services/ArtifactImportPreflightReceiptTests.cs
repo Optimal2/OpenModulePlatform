@@ -215,6 +215,70 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
     }
 
     [Fact]
+    public async Task UnexpectedThrow_AfterWrites_StillWritesReceipt_ToFailedArchive()
+    {
+        _settings.ArtifactZipImport.PreflightMode = "Off";
+        SeedResolvingAppAndSlot();
+        _repository.QueuePointerMove("omp.AppInstances", Guid.NewGuid().ToString(), null, null, 90, "1.0.0");
+        // The second module's definition save throws an unexpected exception
+        // after the first module imported fully (definition item recorded,
+        // artifact registered, pointer moved).
+        _repository.ThrowUnexpectedOnModuleDefinition("zzz_second");
+
+        WriteTwoModulePackage();
+
+        await Scan();
+
+        var archived = Assert.Single(FailedFiles(), file => file.EndsWith(".zip", StringComparison.Ordinal));
+        var receipt = JsonDocument.Parse(File.ReadAllText(archived + ".receipt.json"));
+        var moves = receipt.RootElement.GetProperty("pointerMoves").EnumerateArray().ToArray();
+        var move = Assert.Single(moves);
+        Assert.Equal("omp.AppInstances", move.GetProperty("table").GetString());
+        var items = receipt.RootElement.GetProperty("items").EnumerateArray().ToArray();
+        Assert.True(items.Length >= 2, $"Expected the items known so far, got {items.Length}.");
+        Assert.Equal("module-definition", items[0].GetProperty("kind").GetString());
+        Assert.Equal("Applied", items[0].GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task DefinitionSaved_ThenSqlFails_StillWritesReceipt()
+    {
+        _settings.ArtifactZipImport.PreflightMode = "Off";
+        SeedResolvingAppAndSlot();
+        _repository.PendingDefinitionScripts.Add("repair-a");
+        _repository.ThrowOnSqlRepair = true;
+
+        WritePackage(definitionVersion: "1.0.0", artifacts: []);
+
+        await Scan();
+
+        var archived = Assert.Single(FailedFiles(), file => file.EndsWith(".zip", StringComparison.Ordinal));
+        var receipt = JsonDocument.Parse(File.ReadAllText(archived + ".receipt.json"));
+        var items = receipt.RootElement.GetProperty("items").EnumerateArray().ToArray();
+        var definition = Assert.Single(items);
+        Assert.Equal("module-definition", definition.GetProperty("kind").GetString());
+        Assert.Equal("Failed", definition.GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task FailedWithoutAnyWrite_WritesNoReceipt()
+    {
+        _settings.ArtifactZipImport.PreflightMode = "Off";
+        SeedResolvingAppAndSlot();
+        // Same version, other JSON: the definition save throws before any write.
+        _repository.DefinitionShas[("sample", "1.0.0")] = "completely-other-sha";
+
+        WritePackage(
+            definitionVersion: "1.0.0",
+            artifacts: [("not-a-valid-name.zip", "unparseable")]);
+
+        await Scan();
+
+        Assert.Single(FailedFiles(), file => file.EndsWith(".zip", StringComparison.Ordinal));
+        Assert.Empty(Directory.GetFiles(_settings.ArtifactZipImport.ResolveFailedPath(), "*.receipt.json"));
+    }
+
+    [Fact]
     public async Task BlockedPackage_WritesNoReceipt()
     {
         _settings.ArtifactZipImport.PreflightMode = "Block";
@@ -368,6 +432,24 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
     }
 
     private Task<bool> Scan() => _service.ImportFilesAsync(_settings, CancellationToken.None);
+
+    private void WriteTwoModulePackage()
+    {
+        var path = Path.Join(_settings.ArtifactZipImport.ImportPath, "package.zip");
+        using (var stream = File.Create(path))
+        using (var archive = new ZipArchive(stream, ZipArchiveMode.Create))
+        {
+            WriteEntry(archive, "omp-universal-package.json",
+                """{ "formatVersion": 1, "packageKey": "test-package", "packageVersion": "9.9.9" }""");
+            WriteEntry(archive, "module-definitions/aaa_first.module-definition.json",
+                """{ "formatVersion": 1, "moduleKey": "aaa_first", "definitionVersion": "1.0.0", "compatibleArtifacts": [ { "appKey": "aaa_app", "packageType": "web-app", "targetName": "site" } ] }""");
+            WriteEntry(archive, "module-definitions/zzz_second.module-definition.json",
+                """{ "formatVersion": 1, "moduleKey": "zzz_second", "definitionVersion": "1.0.0", "compatibleArtifacts": [ { "appKey": "zzz_app", "packageType": "web-app", "targetName": "site" } ] }""");
+            WriteEntry(archive, "artifacts/aaa_first__aaa_app__web-app__site__1.0.0.zip", BuildArtifactZip("first-content"));
+        }
+
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(-100));
+    }
 
     private string[] ProcessedFiles() => Directory.GetFiles(_settings.ArtifactZipImport.ResolveProcessedPath());
 
@@ -549,6 +631,7 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
 
         private string? _failRegistrationTarget;
         private string? _cancelRegistrationTarget;
+        private string? _unexpectedModuleDefinitionKey;
 
         public void QueuePointerMove(string table, string rowId, int? oldId, string? oldVersion, int newId, string newVersion)
             => _queuedMoves.Enqueue(new ArtifactPointerMove(table, rowId, oldId, oldVersion, newId, newVersion));
@@ -556,6 +639,12 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
         public void FailRegistrationWhenTargetIs(string target) => _failRegistrationTarget = target;
 
         public void CancelOnRegistrationTarget(string target) => _cancelRegistrationTarget = target;
+
+        public void ThrowUnexpectedOnModuleDefinition(string moduleKey) => _unexpectedModuleDefinitionKey = moduleKey;
+
+        public List<string> PendingDefinitionScripts { get; } = [];
+
+        public bool ThrowOnSqlRepair { get; set; }
 
         public Task<ArtifactZipImportAppDescriptor?> ResolveArtifactZipImportAppAsync(string moduleKey, string appKey, CancellationToken ct)
             => Task.FromResult(ResolveApp(moduleKey, appKey));
@@ -590,6 +679,7 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
                 throw new InvalidOperationException("Simulated registration failure after earlier writes.");
             }
 
+
             Registrations.Add($"{appId}/{version}/{packageType}/{targetName}");
             var artifactId = 90 + Registrations.Count;
             RegisteredArtifactIds.Add(artifactId);
@@ -600,24 +690,31 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
 
         public async Task<(int TemplateAppRowsUpdated, int AppInstanceRowsUpdated, int WorkerInstanceRowsUpdated, int ConfigurationRowsCarried, string? ConfigurationCarryMessage)> ApplyImportedArtifactToMatchingApplicationsAsync(int artifactId, CancellationToken ct)
         {
-            var batch = await ApplyWithMovesAsync(artifactId, ct);
+            var batch = await ApplyWithMovesAsync(artifactId, ct, committedMoves: null);
             return (batch.TemplateAppRowsUpdated, batch.AppInstanceRowsUpdated, batch.WorkerInstanceRowsUpdated, batch.ConfigurationRowsCarried, batch.ConfigurationCarryMessage);
         }
 
         public Task<ArtifactPointerMoveBatch> ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(int artifactId, CancellationToken ct)
-            => ApplyWithMovesAsync(artifactId, ct);
+            => ApplyWithMovesAsync(artifactId, ct, committedMoves: null);
 
-        private Task<ArtifactPointerMoveBatch> ApplyWithMovesAsync(int artifactId, CancellationToken ct)
+        public Task<ArtifactPointerMoveBatch> ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(int artifactId, CancellationToken ct, ICollection<ArtifactPointerMove>? committedMoves)
+            => ApplyWithMovesAsync(artifactId, ct, committedMoves);
+
+        private Task<ArtifactPointerMoveBatch> ApplyWithMovesAsync(int artifactId, CancellationToken ct, ICollection<ArtifactPointerMove>? committedMoves)
         {
             var moves = new List<ArtifactPointerMove>();
+            var drained = 0;
             while (_queuedMoves.Count > 0)
             {
-                var move = _queuedMoves.Dequeue();
-                moves.Add(move with { NewArtifactId = artifactId });
-                PointerMoves.Add(move with { NewArtifactId = artifactId });
+                var move = _queuedMoves.Dequeue() with { NewArtifactId = artifactId };
+                drained++;
+                (committedMoves ?? moves).Add(move);
+                PointerMoves.Add(move);
             }
 
-            return Task.FromResult(new ArtifactPointerMoveBatch(0, moves.Count, 0, 0, null, moves));
+            return Task.FromResult(committedMoves is null
+                ? new ArtifactPointerMoveBatch(0, drained, 0, 0, null, moves)
+                : new ArtifactPointerMoveBatch(0, drained, 0, 0, null, []));
         }
 
         public Task<int> ApplyImportedHostAgentArtifactToCurrentHostAsync(int artifactId, string hostKey, string? serviceNamePrefix, string? installRoot, CancellationToken ct)
@@ -626,14 +723,54 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
         public Task<ArtifactPointerMoveBatch> ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync(int artifactId, string hostKey, string? serviceNamePrefix, string? installRoot, CancellationToken ct)
             => Task.FromResult(new ArtifactPointerMoveBatch(0, 0, 0, 0, null, []));
 
+        public async Task<ArtifactPointerMoveBatch> ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync(int artifactId, string hostKey, string? serviceNamePrefix, string? installRoot, CancellationToken ct, ICollection<ArtifactPointerMove>? committedMoves)
+        {
+            var batch = await ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync(artifactId, hostKey, serviceNamePrefix, installRoot, ct);
+            if (committedMoves is not null)
+            {
+                foreach (var move in batch.Moves)
+                {
+                    committedMoves.Add(move);
+                }
+
+                return batch with { Moves = [] };
+            }
+
+            return batch;
+        }
+
         public Task<(int TemplateAppRowsUpdated, int AppInstanceRowsUpdated, int WorkerInstanceRowsUpdated, int ConfigurationRowsCarried, string? ConfigurationCarryMessage)> ApplyLatestModuleArtifactsAsync(string moduleKey, CancellationToken ct)
             => Task.FromResult((0, 0, 0, 0, (string?)null));
 
         public Task<ArtifactPointerMoveBatch> ApplyLatestModuleArtifactsWithMovesAsync(string moduleKey, CancellationToken ct)
             => Task.FromResult(new ArtifactPointerMoveBatch(0, 0, 0, 0, null, []));
 
+        public async Task<ArtifactPointerMoveBatch> ApplyLatestModuleArtifactsWithMovesAsync(string moduleKey, CancellationToken ct, ICollection<ArtifactPointerMove>? committedMoves)
+        {
+            var batch = await ApplyLatestModuleArtifactsWithMovesAsync(moduleKey, ct);
+            if (committedMoves is not null)
+            {
+                foreach (var move in batch.Moves)
+                {
+                    committedMoves.Add(move);
+                }
+
+                return batch with { Moves = [] };
+            }
+
+            return batch;
+        }
+
         public Task<ModuleDefinitionSaveResult> SaveImportedModuleDefinitionAsync(ModuleDefinitionImportDocument input, bool replaceExisting, CancellationToken ct)
         {
+            if (_unexpectedModuleDefinitionKey is not null
+                && string.Equals(input.ModuleKey, _unexpectedModuleDefinitionKey, StringComparison.OrdinalIgnoreCase))
+            {
+                // Not an expected import failure: escapes ImportUniversalModulePackageZipAsync
+                // to the outer catch blocks in ImportOneAsync, like a real bug would.
+                throw new ArgumentException("Simulated unexpected failure after earlier writes.");
+            }
+
             if (DefinitionShas.TryGetValue((input.ModuleKey, input.DefinitionVersion), out var existing)
                 && !string.Equals(existing, input.DefinitionSha256, StringComparison.OrdinalIgnoreCase))
             {
@@ -675,7 +812,14 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
             => Task.FromResult(0);
 
         public Task<int> ExecuteImportedModuleDefinitionSqlRepairsAsync(int moduleDefinitionDocumentId, IReadOnlySet<string>? scriptKeysToRepair, CancellationToken ct, SqlConnection conn)
-            => Task.FromResult(0);
+        {
+            if (ThrowOnSqlRepair)
+            {
+                throw new InvalidOperationException("Simulated definition SQL failure after the definition was saved.");
+            }
+
+            return Task.FromResult(0);
+        }
 
         public Task<bool> ApplyImportedModuleDefinitionAsync(int moduleDefinitionDocumentId, CancellationToken ct)
             => Task.FromResult(true);
@@ -687,7 +831,7 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
             => Task.FromResult<IReadOnlyDictionary<string, IReadOnlyList<string>>>(new Dictionary<string, IReadOnlyList<string>>());
 
         public Task<IReadOnlyList<string>> GetPendingDefinitionScriptsAsync(int documentId, SqlConnection conn, CancellationToken ct)
-            => Task.FromResult<IReadOnlyList<string>>([]);
+            => Task.FromResult<IReadOnlyList<string>>(PendingDefinitionScripts.ToArray());
 
         public Task<int> InsertMissingPortalAppEntriesAsync(CancellationToken ct, Action<int>? onAttempt = null)
             => Task.FromResult(0);

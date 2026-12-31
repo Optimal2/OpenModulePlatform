@@ -271,10 +271,32 @@ public sealed class UniversalPackageImportOutcomeTests : IDisposable
             return Task.FromResult(new ArtifactPointerMoveBatch(0, 0, 0, 0, null, []));
         }
 
+        public async Task<ArtifactPointerMoveBatch> ApplyLatestModuleArtifactsWithMovesAsync(string moduleKey, CancellationToken ct, ICollection<ArtifactPointerMove>? committedMoves)
+        {
+            var batch = await ApplyLatestModuleArtifactsWithMovesAsync(moduleKey, ct);
+            if (committedMoves is not null)
+            {
+                foreach (var move in batch.Moves)
+                {
+                    committedMoves.Add(move);
+                }
+
+                return batch with { Moves = [] };
+            }
+
+            return batch;
+        }
+
         public Task<ArtifactPointerMoveBatch> ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(int artifactId, CancellationToken ct)
             => throw Unused();
 
+        public Task<ArtifactPointerMoveBatch> ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(int artifactId, CancellationToken ct, ICollection<ArtifactPointerMove>? committedMoves)
+            => throw Unused();
+
         public Task<ArtifactPointerMoveBatch> ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync(int artifactId, string hostKey, string? serviceNamePrefix, string? installRoot, CancellationToken ct)
+            => throw Unused();
+
+        public Task<ArtifactPointerMoveBatch> ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync(int artifactId, string hostKey, string? serviceNamePrefix, string? installRoot, CancellationToken ct, ICollection<ArtifactPointerMove>? committedMoves)
             => throw Unused();
 
         public Task<string?> FindModuleDefinitionDocumentShaAsync(string moduleKey, string definitionVersion, CancellationToken ct)

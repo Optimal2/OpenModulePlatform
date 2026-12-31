@@ -474,6 +474,160 @@ CREATE TABLE omp.ArtifactConfigurationFiles
         return artifactId;
     }
 
+    /// <summary>
+    /// Adds the content-hash column the newest-artifact pick reads
+    /// (ApplyLatestModuleArtifactsWithMovesAsync filters on omp.Artifacts.Sha256).
+    /// </summary>
+    public void EnsureArtifactSha256Column()
+    {
+        Execute(@"IF COL_LENGTH(N'omp.Artifacts', N'Sha256') IS NULL ALTER TABLE omp.Artifacts ADD Sha256 nvarchar(128) NULL;");
+    }
+
+    public void SetArtifactSha256(int artifactId, string? sha256)
+    {
+        Execute(
+            "UPDATE omp.Artifacts SET Sha256 = @sha256 WHERE ArtifactId = @artifactId;",
+            new SqlParameter("@artifactId", artifactId),
+            new SqlParameter("@sha256", sha256 ?? (object)DBNull.Value));
+    }
+
+    public void InsertModule(int moduleId, string moduleKey)
+    {
+        Execute(
+            "INSERT INTO omp.Modules(ModuleId, ModuleKey) VALUES(@moduleId, @moduleKey);",
+            new SqlParameter("@moduleId", moduleId),
+            new SqlParameter("@moduleKey", moduleKey));
+    }
+
+    /// <summary>
+    /// F2: the app-resolution and compatibility queries filter on
+    /// Modules.IsEnabled, which the minimal test Modules table lacks.
+    /// </summary>
+    public void EnsureModulesIsEnabledColumn()
+    {
+        Execute(@"IF COL_LENGTH(N'omp.Modules', N'IsEnabled') IS NULL ALTER TABLE omp.Modules ADD IsEnabled bit NOT NULL DEFAULT(1);");
+    }
+
+    /// <summary>
+    /// F2: minimal module-definition document and compatibility-slot tables,
+    /// mirroring the production columns the preflight reads.
+    /// </summary>
+    public void CreateModuleDefinitionTables()
+    {
+        Execute(@"
+CREATE TABLE omp.ModuleDefinitionDocuments
+(
+    ModuleDefinitionDocumentId int IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    ModuleKey nvarchar(100) NOT NULL,
+    DefinitionVersion nvarchar(50) NOT NULL,
+    FormatVersion int NOT NULL DEFAULT(1),
+    DefinitionJson nvarchar(max) NOT NULL,
+    DefinitionSha256 nvarchar(128) NOT NULL,
+    SourceName nvarchar(400) NULL,
+    IsApplied bit NOT NULL DEFAULT(0),
+    AppliedUtc datetime2(3) NULL,
+    CreatedUtc datetime2(3) NOT NULL DEFAULT SYSUTCDATETIME(),
+    UpdatedUtc datetime2(3) NOT NULL DEFAULT SYSUTCDATETIME()
+);");
+        Execute(@"
+CREATE TABLE omp.ModuleDefinitionArtifactCompatibility
+(
+    ModuleDefinitionArtifactCompatibilityId int IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    ModuleDefinitionDocumentId int NOT NULL,
+    AppKey nvarchar(100) NOT NULL,
+    PackageType nvarchar(50) NOT NULL,
+    TargetName nvarchar(100) NULL,
+    RelativePathTemplate nvarchar(400) NULL,
+    MinArtifactVersion nvarchar(50) NULL,
+    MaxArtifactVersion nvarchar(50) NULL,
+    CreatedUtc datetime2(3) NOT NULL DEFAULT SYSUTCDATETIME()
+);");
+    }
+
+    /// <summary>
+    /// F2: one applied module-definition document with a single compatibility
+    /// slot, returning the document id.
+    /// </summary>
+    public int InsertAppliedModuleDefinition(
+        string moduleKey,
+        string definitionVersion,
+        string appKey,
+        string packageType,
+        string? targetName,
+        string? minVersion,
+        string? maxVersion)
+    {
+        using var conn = new SqlConnection(_connectionString);
+        conn.Open();
+        int documentId;
+        using (var cmd = new SqlCommand(
+            @"INSERT INTO omp.ModuleDefinitionDocuments(ModuleKey, DefinitionVersion, FormatVersion, DefinitionJson, DefinitionSha256, IsApplied, AppliedUtc)
+VALUES(@moduleKey, @definitionVersion, 1, N'{}', @sha256, 1, SYSUTCDATETIME());
+SELECT CAST(SCOPE_IDENTITY() AS int);",
+            conn))
+        {
+            cmd.Parameters.AddWithValue("@moduleKey", moduleKey);
+            cmd.Parameters.AddWithValue("@definitionVersion", definitionVersion);
+            cmd.Parameters.AddWithValue("@sha256", $"test-sha-{moduleKey}-{definitionVersion}");
+            documentId = Convert.ToInt32(cmd.ExecuteScalar());
+        }
+
+        using (var cmd = new SqlCommand(
+            @"INSERT INTO omp.ModuleDefinitionArtifactCompatibility(ModuleDefinitionDocumentId, AppKey, PackageType, TargetName, MinArtifactVersion, MaxArtifactVersion)
+VALUES(@documentId, @appKey, @packageType, @targetName, @minVersion, @maxVersion);",
+            conn))
+        {
+            cmd.Parameters.AddWithValue("@documentId", documentId);
+            cmd.Parameters.AddWithValue("@appKey", appKey);
+            cmd.Parameters.AddWithValue("@packageType", packageType);
+            cmd.Parameters.AddWithValue("@targetName", targetName ?? (object)DBNull.Value);
+            cmd.Parameters.AddWithValue("@minVersion", minVersion ?? (object)DBNull.Value);
+            cmd.Parameters.AddWithValue("@maxVersion", maxVersion ?? (object)DBNull.Value);
+            cmd.ExecuteNonQuery();
+        }
+
+        return documentId;
+    }
+
+    public void InsertApp(int appId, int moduleId, string appKey, string appType = "WebApp")
+    {
+        Execute(
+            "INSERT INTO omp.Apps(AppId, ModuleId, AppKey, AppType, IsEnabled) VALUES(@appId, @moduleId, @appKey, @appType, 1);",
+            new SqlParameter("@appId", appId),
+            new SqlParameter("@moduleId", moduleId),
+            new SqlParameter("@appKey", appKey),
+            new SqlParameter("@appType", appType));
+    }
+
+    public int InsertArtifactForApp(int artifactId, int appId, string packageType, string version, string? targetName = null)
+    {
+        Execute(
+            "INSERT INTO omp.Artifacts(ArtifactId, PackageType, IsEnabled, AppId, Version, TargetName, CreatedUtc) VALUES(@artifactId, @packageType, 1, @appId, @version, @targetName, SYSUTCDATETIME());",
+            new SqlParameter("@artifactId", artifactId),
+            new SqlParameter("@appId", appId),
+            new SqlParameter("@packageType", packageType),
+            new SqlParameter("@version", version),
+            new SqlParameter("@targetName", targetName ?? (object)DBNull.Value));
+        return artifactId;
+    }
+
+    /// <summary>
+    /// F4: a CHECK constraint on omp.AppInstances that fails any UPDATE moving a
+    /// row to <paramref name="blockedArtifactId" />, so a later row's (or later
+    /// artifact's) UPDATE fails after earlier rows already committed their moves.
+    /// A trigger cannot do this: SQL Server rejects UPDATE with an OUTPUT clause
+    /// (without INTO) on a table that has any enabled trigger, so no row would
+    /// commit at all.
+    /// </summary>
+    public void BlockAppInstanceMovesToArtifact(int blockedArtifactId)
+    {
+        // Test-only integer inlined into DDL. Callers pass constants.
+        Execute($@"
+ALTER TABLE omp.AppInstances
+ADD CONSTRAINT CHK_Test_AppInstances_BlockArtifact_{blockedArtifactId}
+CHECK (ArtifactId IS NULL OR ArtifactId <> {blockedArtifactId});");
+    }
+
     public void SetArtifactConfigurationFileContent(
         int artifactId,
         string relativePath,
@@ -570,6 +724,48 @@ ELSE
     INSERT INTO omp.HostAgentDesiredStates(HostId, ArtifactId, IsEnabled) VALUES(@hostId, @artifactId, 1);",
             new SqlParameter("@hostId", hostId),
             new SqlParameter("@artifactId", artifactId));
+    }
+
+    /// <summary>
+    /// Adds the columns the HostAgent desired-state import (MERGE in
+    /// ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync) writes:
+    /// ServiceNamePrefix, InstallRoot, CreatedUtc and UpdatedUtc. The base
+    /// test schema keeps the table minimal; F1 needs the import shape.
+    /// </summary>
+    public void EnsureHostAgentDesiredStateImportColumns()
+    {
+        Execute(@"IF COL_LENGTH(N'omp.HostAgentDesiredStates', N'ServiceNamePrefix') IS NULL ALTER TABLE omp.HostAgentDesiredStates ADD ServiceNamePrefix nvarchar(160) NULL;");
+        Execute(@"IF COL_LENGTH(N'omp.HostAgentDesiredStates', N'InstallRoot') IS NULL ALTER TABLE omp.HostAgentDesiredStates ADD InstallRoot nvarchar(500) NULL;");
+        Execute(@"IF COL_LENGTH(N'omp.HostAgentDesiredStates', N'CreatedUtc') IS NULL ALTER TABLE omp.HostAgentDesiredStates ADD CreatedUtc datetime2(3) NULL;");
+        Execute(@"IF COL_LENGTH(N'omp.HostAgentDesiredStates', N'UpdatedUtc') IS NULL ALTER TABLE omp.HostAgentDesiredStates ADD UpdatedUtc datetime2(3) NULL;");
+    }
+
+    public void SetHostAgentDesiredStateServiceNamePrefix(Guid hostId, string? prefix)
+    {
+        Execute(
+            "UPDATE omp.HostAgentDesiredStates SET ServiceNamePrefix = @prefix WHERE HostId = @hostId;",
+            new SqlParameter("@hostId", hostId),
+            new SqlParameter("@prefix", prefix ?? (object)DBNull.Value));
+    }
+
+    public string? GetHostAgentDesiredStateServiceNamePrefix(Guid hostId)
+    {
+        using var conn = new SqlConnection(_connectionString);
+        conn.Open();
+        using var cmd = new SqlCommand(
+            "SELECT ServiceNamePrefix FROM omp.HostAgentDesiredStates WHERE HostId = @hostId;",
+            conn);
+        cmd.Parameters.AddWithValue("@hostId", hostId);
+        var result = cmd.ExecuteScalar();
+        return result is null or DBNull ? null : (string)result;
+    }
+
+    public void SetHostAgentDesiredStateEnabled(Guid hostId, bool isEnabled)
+    {
+        Execute(
+            "UPDATE omp.HostAgentDesiredStates SET IsEnabled = @isEnabled WHERE HostId = @hostId;",
+            new SqlParameter("@hostId", hostId),
+            new SqlParameter("@isEnabled", isEnabled));
     }
 
     public int? GetHostAgentDesiredArtifactId(Guid hostId)

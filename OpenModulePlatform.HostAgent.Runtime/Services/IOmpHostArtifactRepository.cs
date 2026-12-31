@@ -364,6 +364,19 @@ internal interface IArtifactZipImportRepository
         int artifactId,
         CancellationToken ct);
 
+    /// <summary>
+    /// Same pointer moves, but each move is also appended to
+    /// <paramref name="committedMoves" /> as soon as its UPDATE has committed, so a
+    /// later failure cannot lose the moves already made. When
+    /// <paramref name="committedMoves" /> is not null the returned batch carries
+    /// the row counts and an empty move list (the moves live in the sink); when
+    /// it is null the moves are returned in the batch as before.
+    /// </summary>
+    Task<ArtifactPointerMoveBatch> ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(
+        int artifactId,
+        CancellationToken ct,
+        ICollection<ArtifactPointerMove>? committedMoves);
+
     Task<int> ApplyImportedHostAgentArtifactToCurrentHostAsync(
         int artifactId,
         string hostKey,
@@ -384,6 +397,22 @@ internal interface IArtifactZipImportRepository
         CancellationToken ct);
 
     /// <summary>
+    /// Same desired-state move, but the committed move is also appended to
+    /// <paramref name="committedMoves" /> as soon as its MERGE has committed, so a
+    /// later failure cannot lose it. When <paramref name="committedMoves" /> is not
+    /// null the returned batch carries the row count and an empty move list (the
+    /// move lives in the sink); when it is null the move is returned in the batch
+    /// as before.
+    /// </summary>
+    Task<ArtifactPointerMoveBatch> ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync(
+        int artifactId,
+        string hostKey,
+        string? serviceNamePrefix,
+        string? installRoot,
+        CancellationToken ct,
+        ICollection<ArtifactPointerMove>? committedMoves);
+
+    /// <summary>
     /// Same re-apply, reporting every committed move with the old value read
     /// atomically by the UPDATE itself, in commit order. The plain method below
     /// delegates to this one and discards the moves.
@@ -391,6 +420,19 @@ internal interface IArtifactZipImportRepository
     Task<ArtifactPointerMoveBatch> ApplyLatestModuleArtifactsWithMovesAsync(
         string moduleKey,
         CancellationToken ct);
+
+    /// <summary>
+    /// Same re-apply, but every committed move is also appended to
+    /// <paramref name="committedMoves" /> as soon as its UPDATE has committed, so
+    /// a later artifact failure cannot lose the earlier moves. When
+    /// <paramref name="committedMoves" /> is not null the returned batch carries
+    /// the row counts and an empty move list (the moves live in the sink); when
+    /// it is null the moves are returned in the batch as before.
+    /// </summary>
+    Task<ArtifactPointerMoveBatch> ApplyLatestModuleArtifactsWithMovesAsync(
+        string moduleKey,
+        CancellationToken ct,
+        ICollection<ArtifactPointerMove>? committedMoves);
 
     /// <summary>Stored content hash of one module definition document, if it exists.</summary>
     Task<string?> FindModuleDefinitionDocumentShaAsync(
