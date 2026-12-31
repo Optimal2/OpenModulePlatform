@@ -6,12 +6,23 @@
 Portal's Host deployments page (HostDrift summary/details) plus artifact
 provisioning and worker runtime state, directly from the database. After the
 version picture has been read, it requests each desired web app instance's
-base path once with a single GET and classifies the HTTP status:
+base path with a GET and classifies the HTTP status:
 
 - `200`, `301`, `302`, `401`, `403` -> `Started`
-- `404` -> `NotReached` (the status code is recorded). The server answered at
-  the derived base path, but the response does not prove that the request
-  reached the app; for example, the app may actually live at another path.
+- `404` -> one more GET goes to `<base path>/health/ready`. Only some OMP web
+  apps map that anonymous endpoint: the auth app maps it through
+  `MapOmpHealthEndpoints` in `OpenModulePlatform.Web.Shared` and the Portal
+  maps it directly, while the module web apps map no health endpoint
+  (`docs/ARCHITECTURE.md`). `200` there is `Started`: an app with no
+  page at its root (the auth app answers only `/login` and mapped endpoints)
+  is healthy but answers `404` at `/`. `500`-`599` there is `NotHealthy` (the
+  status code that decided the class is recorded). Anything else there --
+  another status, a redirect, or no response at all -- keeps `NotReached`
+  with the `404` code: an app with neither a root page nor that endpoint
+  stays `NotReached`. The health request is only sent when the base path
+  answered `404`, so an app that answers at its base path is still probed
+  exactly once. The row records that the health path decided the class with
+  a fixed sentence in `Reason`; no URL is ever echoed.
 - `500`-`599` -> `NotHealthy` (the status code is recorded)
 - no response (connection refused, DNS failure, timeout, TLS failure) or no
   resolvable URL -> `Unmeasured`
@@ -24,8 +35,8 @@ base path once with a single GET and classifies the HTTP status:
 `NotReached`, `NotHealthy` and `Unmeasured` count against convergence: the run
 exits non-zero, following the script's UNVERIFIABLE philosophy (a gate that
 cannot reach an app must not certify it). `Started` and `Responded` do not block
-convergence. The probe follows no redirects, sends no credentials, keeps no
-cookies, and never prints setting values or URLs -- the snapshot carries only
+convergence. Neither request follows redirects, sends credentials, keeps
+cookies, or prints setting values or URLs -- the snapshot carries only
 host key, app instance key, status class, HTTP code, and a fixed-sentence
 reason.
 

@@ -35,15 +35,25 @@
 # older ordering heuristic (a process that started before its desired artifact
 # existed cannot be running it) is kept as the fallback for exactly those rows.
 # Web health probe. After the version picture above has been read, the script
-# requests each desired WEB app instance's base path once with a single GET and
-# classifies the HTTP status:
+# requests each desired WEB app instance's base path with a GET (plus one more
+# to '<base path>/health/ready' when the base path answers 404) and classifies
+# the HTTP status:
 #   200, 301, 302, 401, 403 -> Started. A 3xx here is the login redirect or a
 #     canonical-path redirect, and 401/403 means the pipeline is alive and
 #     demanding authentication: the app started.
-#   404                     -> NotReached (the status code is recorded). The
-#     server answered at the derived base path, but a 404 there does not prove
-#     that the request reached the app. NotReached blocks convergence and the
-#     run exits non-zero.
+#   404                     -> one more GET goes to '<base path>/health/ready'.
+#     Only some OMP web apps map that anonymous endpoint: the auth app maps
+#     it through MapOmpHealthEndpoints in OpenModulePlatform.Web.Shared and
+#     the Portal maps it directly, while the module web apps map no health
+#     endpoint (docs/ARCHITECTURE.md). 200 there is Started: an app with no page
+#     at its root (the auth app answers only /login and mapped endpoints) is
+#     healthy but answers 404 at '/'. 500-599 there is NotHealthy (the status
+#     code that decided the class is recorded). Anything else there -- another
+#     status, a redirect, or no response at all -- keeps NotReached with the
+#     404 code: an app with neither a root page nor that endpoint stays
+#     NotReached. The row records that the health path decided the class with a
+#     fixed sentence in Reason; no URL is ever echoed. NotReached blocks
+#     convergence and the run exits non-zero.
 #   500-599                 -> NotHealthy (the status code is recorded).
 #   any other HTTP status (other 1xx/3xx/4xx, for example 303, 307, 308, 400,
 #     405) -> Responded (the status code is recorded). The app answered, so it
@@ -55,9 +65,10 @@
 #     resolvable URL -> Unmeasured. Unknown is not healthy: like every other
 #     UNVERIFIABLE row in this script it counts against convergence, and the
 #     run exits non-zero. A gate that cannot reach an app must not certify it.
-# The probe follows NO redirects and sends no credentials and keeps no cookies,
+# Both requests follow NO redirects and send no credentials and keep no cookies,
 # so a 302 to a URL that would return 500 stays Started and the target is never
-# requested. The URL is derived from the OMP data model the HostAgent itself
+# requested -- whether the 302 came from the base path or the health path. The
+# URL is derived from the OMP data model the HostAgent itself
 # deploys from: omp.AppInstances.PublicUrl wins when set, otherwise
 # omp.Hosts.BaseUrl plus the instance route (RoutePath, falling back to
 # InstallationName unless it is the site-root 'portal', mirroring
@@ -356,9 +367,29 @@ function Invoke-WebAppProbe {
     }
 }
 
-# Probes every desired web app row once and returns one flat record per app:
+# Derives the anonymous health URL for one already-resolved probe URL: the path
+# of the resolved URL plus '/health/ready'. The path is used -- not the raw URL
+# text -- so a trailing slash, query or fragment in a PublicUrl cannot corrupt
+# the health path (no double slashes, no '?...' or '#...' leaking into it).
+# Returns '' when the URL is not absolute http(s).
+function Get-WebAppHealthUrl {
+    param([string]$Url = '')
+    $uri = $null
+    if (-not ([System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$uri) -and
+        ($uri.Scheme -eq 'http' -or $uri.Scheme -eq 'https'))) {
+        return ''
+    }
+    $path = $uri.AbsolutePath.TrimEnd('/')
+    return $uri.Scheme + '://' + $uri.Authority + $path + '/health/ready'
+}
+
+# Probes every desired web app row and returns one flat record per app:
 # @{ HostKey; AppInstanceKey; HealthClass; HttpStatusCode; Reason }. Only the
-# key and the code are recorded -- never the URL or a setting value.
+# key and the code are recorded -- never the URL or a setting value. A base
+# path that answers 404 gets exactly one more GET at '<base path>/health/ready'
+# with the same client rules; the health status then decides the class (200 is
+# Started, 500-599 is NotHealthy, anything else keeps NotReached with the 404
+# code), and Reason records that the health path decided with a fixed sentence.
 function Get-WebAppHealth {
     param(
         $ProbeRows,
@@ -386,6 +417,34 @@ function Get-WebAppHealth {
             continue
         }
         $probe = Invoke-WebAppProbe -Url $resolution.Url -TimeoutSeconds $TimeoutSeconds
+        if ($probe.HttpStatusCode -eq 404 -and $probe.HealthClass -eq 'NotReached') {
+            $healthUrl = Get-WebAppHealthUrl -Url $resolution.Url
+            if (-not [string]::IsNullOrWhiteSpace($healthUrl)) {
+                $healthProbe = Invoke-WebAppProbe -Url $healthUrl -TimeoutSeconds $TimeoutSeconds
+                $healthCode = $healthProbe.HttpStatusCode
+                if ($healthCode -eq 200) {
+                    $probe = [pscustomobject]@{
+                        HttpStatusCode = $healthProbe.HttpStatusCode
+                        HealthClass    = 'Started'
+                        Reason         = 'The base path returned 404, so the health endpoint was checked and the app is started.'
+                    }
+                }
+                elseif ($healthCode -ge 500 -and $healthCode -le 599) {
+                    $probe = [pscustomobject]@{
+                        HttpStatusCode = $healthProbe.HttpStatusCode
+                        HealthClass    = 'NotHealthy'
+                        Reason         = 'The base path returned 404; the health endpoint reports a server error.'
+                    }
+                }
+                else {
+                    $probe = [pscustomobject]@{
+                        HttpStatusCode = 404
+                        HealthClass    = 'NotReached'
+                        Reason         = 'The base path returned 404 and the health endpoint did not report a healthy app; the app was not reached.'
+                    }
+                }
+            }
+        }
         $results += [pscustomobject]@{
             HostKey        = $hostKey
             AppInstanceKey = $appInstanceKey
@@ -429,8 +488,18 @@ function Merge-WebAppHealth {
         }
         $merged = $false
         if ($entry.HealthClass -eq 'NotReached') {
-            $mergedNotes += ("{0}: web app '{1}' was not reached at its derived base path (HTTP {2}) -- the response does not prove that the app started." -f `
+            # Rows the health path decided carry a Reason that names the health
+            # endpoint (fixed sentences in Get-WebAppHealth); only their note
+            # says the health path was checked, so the note never claims a
+            # check that did not run. The same note text flows to the console
+            # output and to the JSON Notes.
+            $healthNote = ("{0}: web app '{1}' was not reached at its derived base path (HTTP {2}) -- the response does not prove that the app started." -f `
                 $entry.HostKey, $entry.AppInstanceKey, $entry.HttpStatusCode)
+            if ($entry.Reason -match 'health endpoint') {
+                $healthNote = ("{0}: web app '{1}' was not reached at its derived base path (HTTP {2}); the health path was also checked -- the response does not prove that the app started." -f `
+                    $entry.HostKey, $entry.AppInstanceKey, $entry.HttpStatusCode)
+            }
+            $mergedNotes += $healthNote
         }
         elseif ($entry.HealthClass -eq 'NotHealthy') {
             $suffix = if ($entry.Reason) { ' ' + $entry.Reason } else { '' }
@@ -1703,7 +1772,7 @@ function Write-Snapshot {
     Write-Host ''
     $Snapshot.Hosts | Format-Table HostKey, DesiredApps, InSync, Pending, Failed, Warnings, Unclassified, HostAgentDesired, HostAgentCurrent, HostAgentUpgradePending, HostAgentAgeSeconds, OldestAppStateAgeSeconds -AutoSize | Out-String -Width 240 | Write-Host
     if (@($Snapshot.WebHealth).Count -gt 0) {
-        Write-Host 'Web app health (one GET per app, no redirects followed):'
+        Write-Host 'Web app health (base path, plus /health/ready when the base path answers 404; no redirects followed):'
         $Snapshot.WebHealth | Format-Table HostKey, AppInstanceKey, HealthClass, HttpStatusCode, Reason -AutoSize | Out-String -Width 240 | Write-Host
         # Responded apps answered with a status outside the started set and do
         # not block convergence; list them explicitly with their code so an

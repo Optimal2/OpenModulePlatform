@@ -130,6 +130,7 @@ Describe 'drift web health: URL resolution and status classification' {
         $merged.Converged | Should -Be $false
         $merged.Notes -join "`n" | Should -Match 'HTTP 404'
         $merged.Notes -join "`n" | Should -Match 'not reached'
+        $merged.Notes -join "`n" | Should -Not -Match 'health path'
         Get-DriftExitCode -Converged $merged.Converged | Should -Be 2
     }
 
@@ -152,6 +153,17 @@ Describe 'drift web health: URL resolution and status classification' {
         $output = (& { Write-Snapshot -Snapshot $snapshot } 6>&1 | Out-String)
         $output | Should -Match 'Responded apps'
         $output | Should -Match "stub: web app 'app-badreq' responded with HTTP 400"
+    }
+
+    It 'Merges a health-checked NotReached with a note that names the health path' {
+        $entries = @(
+            [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'a'; HealthClass = 'NotReached'; HttpStatusCode = 404; Reason = 'The base path returned 404 and the health endpoint did not report a healthy app; the app was not reached.' }
+        )
+        $merged = Merge-WebAppHealth -Converged $true -Notes @() -WebHealth $entries
+        $merged.Converged | Should -Be $false
+        $merged.Notes -join "`n" | Should -Match 'HTTP 404'
+        $merged.Notes -join "`n" | Should -Match 'health path was also checked'
+        Get-DriftExitCode -Converged $merged.Converged | Should -Be 2
     }
 
     It 'Merges NotHealthy as not converged and records the code' {
@@ -326,5 +338,237 @@ Describe 'drift web health: HTTP probe against a stub server' {
         $merged.Converged | Should -Be $false
         $merged.Notes -join "`n" | Should -Match 'unknown is not healthy'
         Get-DriftExitCode -Converged $merged.Converged | Should -Be 2
+    }
+}
+
+
+Describe 'drift web health: base path without a root page' {
+    BeforeAll {
+        $repositoryRoot = Split-Path -Parent $PSScriptRoot
+        . (Join-Path $PSScriptRoot 'DeploymentDriftWebHealth.TestHelpers.ps1')
+        $script:driftScript = Join-Path $repositoryRoot 'scripts/diagnostics/Get-OmpDeploymentDrift.ps1'
+        if ($env:OMP_DRIFT_SCRIPT_PATH -and (Test-Path -LiteralPath $env:OMP_DRIFT_SCRIPT_PATH -PathType Leaf)) {
+            $script:driftScript = $env:OMP_DRIFT_SCRIPT_PATH
+        }
+        . $script:driftScript
+        $script:port = Get-DriftStubFreePort
+        $script:base = ('http://127.0.0.1:{0}' -f $script:port)
+        $script:logFile = Join-Path $TestDrive 'noroot-requests.log'
+        $script:readyFile = Join-Path $TestDrive 'noroot-ready.txt'
+        $routes = @{
+            'noroot-ok'                 = @{ status = 404; body = 'no root page' }
+            'noroot-ok/health/ready'    = @{ status = 200; body = 'ready' }
+            'noroot-down'               = @{ status = 404; body = 'no root page' }
+            'noroot-down/health/ready'  = @{ status = 503; body = 'unavailable' }
+            'noroot-gone'               = @{ status = 404; body = 'no root page' }
+            'noroot-gone/health/ready'  = @{ status = 404; body = 'no such page' }
+            'noroot-empty'              = @{ status = 404; body = 'no root page' }
+            'noroot-empty/health/ready' = @{ status = 204; body = 'empty' }
+            'noroot-redir'              = @{ status = 404; body = 'no root page' }
+            'noroot-redir/health/ready' = @{ status = 302; location = '/noroot-redir-target'; body = 'redirect' }
+            'noroot-redir-target'       = @{ status = 500; body = 'must never be requested' }
+            'plain-ok'                  = @{ status = 200; body = 'ok' }
+            'plain-redir'               = @{ status = 302; location = '/plain-target'; body = 'login redirect' }
+            'plain-target'              = @{ status = 500; body = 'must never be requested' }
+            'plain-badreq'              = @{ status = 400; body = 'bad request' }
+            'plain-broken'              = @{ status = 500; body = 'broken app' }
+            'noroot-slash'              = @{ status = 404; body = 'no root page' }
+            'noroot-slash/health/ready' = @{ status = 200; body = 'ready' }
+        }
+        $script:stubJob = Start-DriftStubServer -Port $script:port `
+            -RoutesJson ($routes | ConvertTo-Json -Depth 4 -Compress) `
+            -LogFile $script:logFile -ReadyFile $script:readyFile
+        Wait-DriftStubReady -ReadyFile $script:readyFile
+    }
+
+    AfterAll {
+        Stop-DriftStubServer -Job $script:stubJob
+    }
+
+    It 'Base path 404 with a healthy health endpoint is Started, converged, exit 0' {
+        Set-Content -LiteralPath $script:logFile -Value @()
+        $rows = @(
+            [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'app-noroot'; BaseUrl = ''; RoutePath = 'noroot-ok'; PublicUrl = ''; InstallationName = '' }
+        )
+        $health = @(Get-WebAppHealth -ProbeRows $rows -TimeoutSeconds 10 -BaseUrlOverride $script:base)
+        $health.Count | Should -Be 1
+        $health[0].HealthClass | Should -Be 'Started'
+        $health[0].HttpStatusCode | Should -Be 200
+        $merged = Merge-WebAppHealth -Converged $true -Notes @() -WebHealth $health
+        $merged.Converged | Should -Be $true
+        Get-DriftExitCode -Converged $merged.Converged | Should -Be 0
+        $log = Get-DriftStubLog -LogFile $script:logFile
+        $log | Should -Contain '/noroot-ok'
+        $log | Should -Contain '/noroot-ok/health/ready'
+        $log.Count | Should -Be 2
+        @($log)[0] | Should -Be '/noroot-ok'
+        @($log)[1] | Should -Be '/noroot-ok/health/ready'
+        $health[0].Reason | Should -Match 'health endpoint'
+        $health[0].Reason | Should -Not -Match 'http'
+        $health[0].Reason | Should -Not -Match '127\.0\.0\.1'
+    }
+
+    It 'Base path 404 with an unhealthy health endpoint is NotHealthy, exit 2' {
+        Set-Content -LiteralPath $script:logFile -Value @()
+        $rows = @(
+            [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'app-noroot'; BaseUrl = ''; RoutePath = 'noroot-down'; PublicUrl = ''; InstallationName = '' }
+        )
+        $health = @(Get-WebAppHealth -ProbeRows $rows -TimeoutSeconds 10 -BaseUrlOverride $script:base)
+        $health.Count | Should -Be 1
+        $health[0].HealthClass | Should -Be 'NotHealthy'
+        $health[0].HttpStatusCode | Should -Be 503
+        $merged = Merge-WebAppHealth -Converged $true -Notes @() -WebHealth $health
+        $merged.Converged | Should -Be $false
+        $merged.Notes -join "`n" | Should -Match 'HTTP 503'
+        Get-DriftExitCode -Converged $merged.Converged | Should -Be 2
+        $log = Get-DriftStubLog -LogFile $script:logFile
+        $log | Should -Contain '/noroot-down'
+        $log | Should -Contain '/noroot-down/health/ready'
+        $log.Count | Should -Be 2
+        @($log)[0] | Should -Be '/noroot-down'
+        @($log)[1] | Should -Be '/noroot-down/health/ready'
+        $health[0].Reason | Should -Match 'health endpoint'
+        $health[0].Reason | Should -Not -Match 'http'
+        $health[0].Reason | Should -Not -Match '127\.0\.0\.1'
+    }
+
+    It 'Base path 404 with a 404 health endpoint stays NotReached with code 404, exit 2' {
+        Set-Content -LiteralPath $script:logFile -Value @()
+        $rows = @(
+            [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'app-noroot'; BaseUrl = ''; RoutePath = 'noroot-gone'; PublicUrl = ''; InstallationName = '' }
+        )
+        $health = @(Get-WebAppHealth -ProbeRows $rows -TimeoutSeconds 10 -BaseUrlOverride $script:base)
+        $health.Count | Should -Be 1
+        $health[0].HealthClass | Should -Be 'NotReached'
+        $health[0].HttpStatusCode | Should -Be 404
+        $health[0].Reason | Should -Match 'health endpoint'
+        $health[0].Reason | Should -Not -Match 'http'
+        $health[0].Reason | Should -Not -Match '127\.0\.0\.1'
+        $merged = Merge-WebAppHealth -Converged $true -Notes @() -WebHealth $health
+        $merged.Converged | Should -Be $false
+        $merged.Notes -join "`n" | Should -Match 'HTTP 404'
+        $merged.Notes -join "`n" | Should -Match 'health path was also checked'
+        Get-DriftExitCode -Converged $merged.Converged | Should -Be 2
+        $log = Get-DriftStubLog -LogFile $script:logFile
+        $log.Count | Should -Be 2
+        @($log)[0] | Should -Be '/noroot-gone'
+        @($log)[1] | Should -Be '/noroot-gone/health/ready'
+    }
+
+    It 'Base path 404 with a 204 health endpoint stays NotReached with code 404, exit 2' {
+        Set-Content -LiteralPath $script:logFile -Value @()
+        $rows = @(
+            [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'app-noroot'; BaseUrl = ''; RoutePath = 'noroot-empty'; PublicUrl = ''; InstallationName = '' }
+        )
+        $health = @(Get-WebAppHealth -ProbeRows $rows -TimeoutSeconds 10 -BaseUrlOverride $script:base)
+        $health.Count | Should -Be 1
+        $health[0].HealthClass | Should -Be 'NotReached'
+        $health[0].HttpStatusCode | Should -Be 404
+        $health[0].Reason | Should -Match 'health endpoint'
+        $health[0].Reason | Should -Not -Match 'http'
+        $health[0].Reason | Should -Not -Match '127\.0\.0\.1'
+        $merged = Merge-WebAppHealth -Converged $true -Notes @() -WebHealth $health
+        $merged.Converged | Should -Be $false
+        $merged.Notes -join "`n" | Should -Match 'HTTP 404'
+        $merged.Notes -join "`n" | Should -Match 'health path was also checked'
+        Get-DriftExitCode -Converged $merged.Converged | Should -Be 2
+        $log = Get-DriftStubLog -LogFile $script:logFile
+        $log.Count | Should -Be 2
+        @($log)[0] | Should -Be '/noroot-empty'
+        @($log)[1] | Should -Be '/noroot-empty/health/ready'
+    }
+
+    It 'A redirecting health endpoint keeps NotReached with code 404 and its target is never requested' {
+        Set-Content -LiteralPath $script:logFile -Value @()
+        $rows = @(
+            [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'app-noroot'; BaseUrl = ''; RoutePath = 'noroot-redir'; PublicUrl = ''; InstallationName = '' }
+        )
+        $health = @(Get-WebAppHealth -ProbeRows $rows -TimeoutSeconds 10 -BaseUrlOverride $script:base)
+        $health.Count | Should -Be 1
+        $health[0].HealthClass | Should -Be 'NotReached'
+        $health[0].HttpStatusCode | Should -Be 404
+        $merged = Merge-WebAppHealth -Converged $true -Notes @() -WebHealth $health
+        $merged.Converged | Should -Be $false
+        Get-DriftExitCode -Converged $merged.Converged | Should -Be 2
+        $log = Get-DriftStubLog -LogFile $script:logFile
+        $log | Should -Contain '/noroot-redir'
+        $log | Should -Not -Contain '/noroot-redir-target'
+        $log.Count | Should -Be 2
+        @($log)[0] | Should -Be '/noroot-redir'
+        @($log)[1] | Should -Be '/noroot-redir/health/ready'
+        $health[0].Reason | Should -Match 'health endpoint'
+        $health[0].Reason | Should -Not -Match 'http'
+        $health[0].Reason | Should -Not -Match '127\.0\.0\.1'
+    }
+
+    It 'A base path that answers with <Code> gets no second request' -TestCases @(
+        @{ Code = 200; Route = 'plain-ok'; Class = 'Started' }
+        @{ Code = 302; Route = 'plain-redir'; Class = 'Started' }
+        @{ Code = 400; Route = 'plain-badreq'; Class = 'Responded' }
+        @{ Code = 500; Route = 'plain-broken'; Class = 'NotHealthy' }
+    ) {
+        param($Code, $Route, $Class)
+        Set-Content -LiteralPath $script:logFile -Value @()
+        $rows = @(
+            [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'app-plain'; BaseUrl = ''; RoutePath = $Route; PublicUrl = ''; InstallationName = '' }
+        )
+        $health = @(Get-WebAppHealth -ProbeRows $rows -TimeoutSeconds 10 -BaseUrlOverride $script:base)
+        $health.Count | Should -Be 1
+        $health[0].HealthClass | Should -Be $Class
+        $health[0].HttpStatusCode | Should -Be $Code
+        $log = Get-DriftStubLog -LogFile $script:logFile
+        $log | Should -Contain ('/' + $Route)
+        $log | Should -Not -Contain ('/' + $Route + '/health/ready')
+        $log.Count | Should -Be 1
+        @($log)[0] | Should -Be ('/' + $Route)
+    }
+
+    It 'A base path with a trailing slash, query and fragment still probes the health path once' {
+        Set-Content -LiteralPath $script:logFile -Value @()
+        $rows = @(
+            [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'app-slash'; BaseUrl = ''; RoutePath = ''; PublicUrl = ($script:base + '/noroot-slash/?probe=1#top'); InstallationName = '' }
+        )
+        $health = @(Get-WebAppHealth -ProbeRows $rows -TimeoutSeconds 10 -BaseUrlOverride '')
+        $health.Count | Should -Be 1
+        $health[0].HealthClass | Should -Be 'Started'
+        $health[0].HttpStatusCode | Should -Be 200
+        $merged = Merge-WebAppHealth -Converged $true -Notes @() -WebHealth $health
+        $merged.Converged | Should -Be $true
+        Get-DriftExitCode -Converged $merged.Converged | Should -Be 0
+        $log = Get-DriftStubLog -LogFile $script:logFile
+        $log | Should -Contain '/noroot-slash/health/ready'
+        $log.Count | Should -Be 2
+        @($log)[0] | Should -Be '/noroot-slash/'
+        @($log)[1] | Should -Be '/noroot-slash/health/ready'
+    }
+
+    It 'A health endpoint that never answers keeps NotReached with the 404 code' {
+        $slowPort = Get-DriftStubFreePort
+        $slowBase = ('http://127.0.0.1:{0}' -f $slowPort)
+        $slowLog = Join-Path $TestDrive 'noroot-slow-requests.log'
+        $slowReady = Join-Path $TestDrive 'noroot-slow-ready.txt'
+        $slowRoutes = @{
+            'slowbase' = @{ status = 404; body = 'no root page' }
+            'slowbase/health/ready' = @{ status = 200; body = 'never sent'; hang = $true }
+        }
+        $slowJob = Start-DriftStubServer -Port $slowPort `
+            -RoutesJson ($slowRoutes | ConvertTo-Json -Depth 4 -Compress) `
+            -LogFile $slowLog -ReadyFile $slowReady
+        try {
+            Wait-DriftStubReady -ReadyFile $slowReady
+            $rows = @(
+                [pscustomobject]@{ HostKey = 'stub'; AppInstanceKey = 'app-slow'; BaseUrl = ''; RoutePath = 'slowbase'; PublicUrl = ''; InstallationName = '' }
+            )
+            $health = @(Get-WebAppHealth -ProbeRows $rows -TimeoutSeconds 1 -BaseUrlOverride $slowBase)
+            $health.Count | Should -Be 1
+            $health[0].HealthClass | Should -Be 'NotReached'
+            $health[0].HttpStatusCode | Should -Be 404
+            $merged = Merge-WebAppHealth -Converged $true -Notes @() -WebHealth $health
+            $merged.Converged | Should -Be $false
+            Get-DriftExitCode -Converged $merged.Converged | Should -Be 2
+        }
+        finally {
+            Stop-DriftStubServer -Job $slowJob
+        }
     }
 }

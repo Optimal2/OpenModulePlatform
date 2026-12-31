@@ -611,6 +611,12 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   twice. Query cost snapshots keep the day's totals when the server's counters
   restart. Error 51052 names the app instance that holds the placement. Setup no
   longer stops on two local user names that fold to the same name.
+- **Deployment drift web health probe.** When a web app's base path answers
+  `404`, `Get-OmpDeploymentDrift.ps1` sends one more `GET` to
+  `<base path>/health/ready`: `200` is `Started`, `500`-`599` is `NotHealthy`,
+  anything else keeps `NotReached` with the `404` code. Only the Portal and
+  the auth app map that endpoint; the module web apps map none, so an app
+  with neither a root page nor the endpoint stays `NotReached`.
 - **Scripts.** The validators and HostAgent scripts name what they could not
   check, and local CI lanes report a lane that ended without a result.
 
