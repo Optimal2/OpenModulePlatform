@@ -1062,15 +1062,7 @@ propagates). `Block` moves the package to `failed\` with every reason in the
 An unknown value (including a numeric string or an empty value) refuses startup
 in settings validation, which names the setting and the allowed values.
 
-Back up before importing. The import writes the database and the artifact store
-and moves desired-state pointers; the preflight cannot undo a missing backup.
-At minimum back up the SQL Server database and the central artifact store (see
-"Back up before an import" below), then drop the package in the import folder.
-Before the first write HostAgent reads the finish time of the latest FULL
-backup of the current database from `msdb` and warns when it is older than 24
-hours or missing; when the history itself cannot be read it records `not
-measured` instead. The notice never blocks and never takes a backup
-automatically.
+Back up before importing; see [Back up before an import](#back-up-before-an-import).
 
 Every import that wrote something leaves
 `<archived package name>.receipt.json` beside the archived package, for both
@@ -1081,26 +1073,51 @@ and version, each item with kind, path and status, the backup notice, and each
 moved pointer with table, row id, old and new artifact id and version (old
 values are null when the pointer was empty). It holds identifiers, versions and
 statuses only: no database access details and no configuration content. A
-package that wrote nothing gets no receipt. A receipt that cannot be written is
+package that wrote nothing gets no receipt. A write counts even when no pointer
+moved: restored store content, a desired-state-only change (prefix, install
+root or `IsEnabled` without a pointer move), and a partial write before a later
+failure (a registration or definition SQL that throws after earlier batches
+committed) still leave a receipt. A receipt that cannot be written is
 logged and never changes the import outcome. Receipts prune with their package
 and are never left behind alone.
 
 To move pointers back after a bad import, read the receipt and run
 `scripts/deployment/Restore-OmpArtifactPointers.ps1 -ReceiptPath <receipt>`,
-which prints the plan and changes nothing without `-Apply`. The script only
-restores pointers that still hold the receipt's new value (a pointer that has
-moved again is left alone and listed), refuses unknown tables and unknown
-receipt format versions, restores null where the column allows it, and does
-everything in one transaction. Disable the newer artifact first, or the next
-import moves the pointer forward again; schema and data are not restored. The
+which prints the whole plan first and changes nothing without `-Apply`. The
+script only restores pointers that still hold the receipt's last new value (a
+pointer that has moved again is left alone and listed; several moves of one row
+restore the first old value when the current value equals the last new value),
+refuses unknown tables and unknown receipt format versions, restores null where
+the column allows it, stamps `UpdatedUtc`, names disabled old artifacts, and
+does everything in one transaction. Disable the newer artifact first, or the
+next import moves the pointer forward again; schema and data are not restored. The
 script prints the server and database name only, never full database access
-details. To let the HostAgent login read the backup history for the notice,
-grant it, for example:
+details.
+
+## Back up before an import
+
+Back up before every folder import, because the import moves desired-state
+pointers that a re-import will not move back on its own:
+
+1. The SQL Server database (`BACKUP DATABASE ... WITH COPY_ONLY, CHECKSUM`,
+   see the example below).
+2. The central artifact store (`HostAgent:CentralArtifactRoot`).
+3. The Data Protection key ring (losing it signs out every user).
+4. The HostAgent credential store.
+
+Before the first write HostAgent reads the finish time of the latest FULL
+backup of the current database from `msdb` and warns when it is older than 24
+hours or missing; when the history itself cannot be read it records `not
+measured` in the receipt and logs it once per import with the reason type. The
+notice never blocks and never takes a backup automatically.
+
+To let the HostAgent login read the backup history for the notice, grant it
+select on the backup history only, for example:
 
 ```sql
 USE msdb;
 CREATE USER [OMP_HostAgent] FOR LOGIN [OMP_HostAgent];
-ALTER ROLE [db_datareader] ADD MEMBER [OMP_HostAgent];
+GRANT SELECT ON dbo.backupset TO [OMP_HostAgent];
 ```
 
 Take the backup itself with, for example:
@@ -1111,20 +1128,7 @@ TO DISK = N'<backup-path>.bak'
 WITH COPY_ONLY, CHECKSUM;
 ```
 
-## Back up before an import
-
-Back up before every folder import, because the import moves desired-state
-pointers that a re-import will not move back on its own:
-
-1. The SQL Server database (`BACKUP DATABASE ... WITH COPY_ONLY, CHECKSUM`,
-   see the example in "Import folder").
-2. The central artifact store (`HostAgent:CentralArtifactRoot`).
-3. The Data Protection key ring (losing it signs out every user).
-4. The HostAgent credential store.
-
-The repository contains no backup tooling; the HostAgent only warns when the
-latest FULL backup is older than 24 hours or missing (and records `not
-measured` when `msdb` cannot be read). Restore of a bad import is a two-step
+The repository contains no backup tooling. Restore of a bad import is a two-step
 manual operation: restore the database and artifact store from backup, or
 restore just the pointers with
 `scripts/deployment/Restore-OmpArtifactPointers.ps1` from the import receipt

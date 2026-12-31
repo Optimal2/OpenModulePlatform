@@ -30,16 +30,22 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   leaves `<archived package name>.receipt.json` beside the archived package
   (processed and failed alike), listing items and every moved pointer with
   table, row id, and old and new artifact id and version; the receipt holds
-  identifiers, versions and statuses only and prunes with its package.
+  identifiers, versions and statuses only and prunes with its package. A write
+  counts even when no pointer moved: restored store content, a desired-state-only
+  change, and a partial write before a later failure still leave a receipt.
   `scripts/deployment/Restore-OmpArtifactPointers.ps1` restores pointers from
-  a receipt (plan without `-Apply`, one transaction with it), leaving pointers
-  that have moved again alone. Cancelled imports keep the package in place and
+  a receipt (whole plan first without `-Apply`, one transaction with it),
+  restoring the first old value when the current value equals the last new
+  value, stamping `UpdatedUtc`, naming disabled old artifacts, and leaving
+  pointers that have moved again alone. The script runs in Windows PowerShell
+  5.1 as well as pwsh. Cancelled imports keep the package in place and
   name the moves already made in the log.
 - **Backup notice before folder imports.** Before the first write HostAgent
   reads the latest FULL backup finish time from `msdb`, warns when it is older
   than 24 hours or missing, and records `not measured` when the history cannot
-  be read. It never blocks and never backs up automatically. See "Back up
-  before an import" in `docs/HOST_AGENT.md`.
+  be read (logged once per import with the reason type). The `msdb` grant is
+  `GRANT SELECT ON dbo.backupset`. It never blocks and never backs up
+  automatically. See "Back up before an import" in `docs/HOST_AGENT.md`.
 - **Automatic global universal package retention.** After a refresh-and-stage build
   has been staged successfully, the Bootstrapper keeps the three newest automatic
   global package zips by default. The host profile's top-level

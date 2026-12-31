@@ -279,6 +279,132 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
     }
 
     [Fact]
+    public async Task RegistrationFails_AfterStoreMove_StillWritesReceipt_ToFailedArchive()
+    {
+        // R1: the artifact files reached the store before the registration threw, so
+        // the failed package must still leave a receipt even with no pointer moves.
+        _settings.ArtifactZipImport.PreflightMode = "Off";
+        SeedResolvingAppAndSlot();
+        _repository.FailRegistrationWhenTargetIs("site");
+
+        WriteArtifactOnlyPackage(("sample__sample_app__web-app__site__1.0.0.zip", "orphaned-content"));
+
+        await Scan();
+
+        var archived = Assert.Single(FailedFiles(), file => file.EndsWith(".zip", StringComparison.Ordinal));
+        var receipt = JsonDocument.Parse(File.ReadAllText(archived + ".receipt.json"));
+        var item = Assert.Single(receipt.RootElement.GetProperty("items").EnumerateArray());
+        Assert.Equal("artifact-package", item.GetProperty("kind").GetString());
+        Assert.Equal("Failed", item.GetProperty("status").GetString());
+        Assert.Empty(receipt.RootElement.GetProperty("pointerMoves").EnumerateArray());
+        Assert.True(
+            Directory.Exists(Path.Join(_settings.CentralArtifactRoot, "site", "web", "1.0.0")),
+            "The store move committed before the registration failed.");
+    }
+
+    [Fact]
+    public async Task IdenticalDefinition_PreApplyRepairFails_StillWritesReceipt_ToFailedArchive()
+    {
+        // R1: the platform-core pre-apply repairs committed some batches and then
+        // failed while the definition document itself was identical.
+        _settings.ArtifactZipImport.PreflightMode = "Off";
+        SeedResolvingAppAndSlot();
+
+        WritePackage(moduleKey: "omp_core", definitionVersion: "1.0.0", artifacts: []);
+        await Scan();
+        Assert.Single(ProcessedFiles(), file => file.EndsWith(".zip", StringComparison.Ordinal));
+        ClearArchives();
+
+        _repository.ThrowOnSqlRepair = true;
+        WritePackage(moduleKey: "omp_core", definitionVersion: "1.0.0", artifacts: []);
+        await Scan();
+
+        var archived = Assert.Single(FailedFiles(), file => file.EndsWith(".zip", StringComparison.Ordinal));
+        var receipt = JsonDocument.Parse(File.ReadAllText(archived + ".receipt.json"));
+        var item = Assert.Single(receipt.RootElement.GetProperty("items").EnumerateArray());
+        Assert.Equal("module-definition", item.GetProperty("kind").GetString());
+        Assert.Equal("Failed", item.GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task RestoredMissingStoreContent_StillWritesReceipt()
+    {
+        // R2: re-importing an identical artifact whose store content was lost puts the
+        // files back (item status Updated) and must count as a write.
+        _settings.ArtifactZipImport.PreflightMode = "Off";
+        SeedResolvingAppAndSlot();
+
+        WriteArtifactOnlyPackage(("sample__sample_app__web-app__site__1.0.0.zip", "restorable-content"));
+        await Scan();
+        Assert.Single(ProcessedFiles(), file => file.EndsWith(".zip", StringComparison.Ordinal));
+        ClearArchives();
+
+        Directory.Delete(_settings.CentralArtifactRoot, recursive: true);
+
+        WriteArtifactOnlyPackage(("sample__sample_app__web-app__site__1.0.0.zip", "restorable-content"));
+        await Scan();
+
+        var archived = Assert.Single(ProcessedFiles(), file => file.EndsWith(".zip", StringComparison.Ordinal));
+        var receipt = JsonDocument.Parse(File.ReadAllText(archived + ".receipt.json"));
+        var item = Assert.Single(receipt.RootElement.GetProperty("items").EnumerateArray());
+        Assert.Equal("artifact-package", item.GetProperty("kind").GetString());
+        Assert.Equal("Updated", item.GetProperty("status").GetString());
+        Assert.True(
+            Directory.GetFiles(_settings.CentralArtifactRoot, "*", SearchOption.AllDirectories).Length > 0,
+            "The missing store content was restored.");
+    }
+
+    [Fact]
+    public async Task DesiredStateOnlyChange_StillWritesReceipt()
+    {
+        // R3: a HostAgent desired-state change of prefix, install root or IsEnabled
+        // alone writes without moving a pointer and must still leave a receipt.
+        _settings.ArtifactZipImport.PreflightMode = "Off";
+        SeedResolvingAppAndSlot();
+
+        WriteArtifactOnlyPackage(("sample__sample_app__host-agent__host__1.0.0.zip", "hostagent-content"));
+        await Scan();
+        Assert.Single(ProcessedFiles(), file => file.EndsWith(".zip", StringComparison.Ordinal));
+        ClearArchives();
+
+        _repository.HostAgentDesiredRows = 1;
+        WriteArtifactOnlyPackage(("sample__sample_app__host-agent__host__1.0.0.zip", "hostagent-content"));
+        await Scan();
+
+        var archived = Assert.Single(ProcessedFiles(), file => file.EndsWith(".zip", StringComparison.Ordinal));
+        var receipt = JsonDocument.Parse(File.ReadAllText(archived + ".receipt.json"));
+        Assert.Empty(receipt.RootElement.GetProperty("pointerMoves").EnumerateArray());
+        var item = Assert.Single(receipt.RootElement.GetProperty("items").EnumerateArray());
+        Assert.Equal("artifact-package", item.GetProperty("kind").GetString());
+        Assert.Equal("Skipped", item.GetProperty("status").GetString());
+    }
+
+    [Fact]
+    public async Task UnreadableBackup_LogsNotMeasuredOnce_WithReasonType_AndDoesNotBlock()
+    {
+        // F7: an unreadable backup history is recorded as "not measured" and logged
+        // once per import with the reason type, without failing the import.
+        _settings.ArtifactZipImport.PreflightMode = "Off";
+        SeedResolvingAppAndSlot();
+        _repository.Backup = new DatabaseBackupStatus(
+            WasReadable: false, LatestFinish: null, AgeHours: null, ReasonType: "SqlException");
+
+        WritePackage(
+            definitionVersion: "1.0.0",
+            artifacts: [("sample__sample_app__web-app__site__1.0.0.zip", "backup-content")]);
+
+        await Scan();
+
+        var archived = Assert.Single(ProcessedFiles(), file => file.EndsWith(".zip", StringComparison.Ordinal));
+        var receipt = JsonDocument.Parse(File.ReadAllText(archived + ".receipt.json"));
+        Assert.Equal("not measured", receipt.RootElement.GetProperty("backup").GetProperty("status").GetString());
+        var notice = Assert.Single(
+            _logger.Messages,
+            message => message.Contains("not measured", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains("SqlException", notice, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task BlockedPackage_WritesNoReceipt()
     {
         _settings.ArtifactZipImport.PreflightMode = "Block";
@@ -516,6 +642,41 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
         (string FileName, string Content)[]? artifacts = null)
         => WritePackageTo(_settings.ArtifactZipImport.ImportPath, moduleKey, appKey, definitionVersion, artifacts);
 
+    private void WriteArtifactOnlyPackage(params (string FileName, string Content)[] artifacts)
+    {
+        var path = Path.Join(_settings.ArtifactZipImport.ImportPath, "package.zip");
+        using (var stream = File.Create(path))
+        using (var archive = new ZipArchive(stream, ZipArchiveMode.Create))
+        {
+            WriteEntry(archive, "omp-universal-package.json",
+                """{ "formatVersion": 1, "packageKey": "test-package", "packageVersion": "9.9.9" }""");
+            foreach (var (fileName, content) in artifacts)
+            {
+                WriteEntry(archive, $"artifacts/{fileName}", BuildArtifactZip(content));
+            }
+        }
+
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(-100));
+    }
+
+    private void ClearArchives()
+    {
+        foreach (var directory in new[]
+            {
+                _settings.ArtifactZipImport.ResolveProcessedPath(),
+                _settings.ArtifactZipImport.ResolveFailedPath()
+            })
+        {
+            if (Directory.Exists(directory))
+            {
+                foreach (var file in Directory.GetFiles(directory))
+                {
+                    File.Delete(file);
+                }
+            }
+        }
+    }
+
     private static void WritePackageTo(
         string importPath,
         string moduleKey = "sample",
@@ -718,10 +879,17 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
         }
 
         public Task<int> ApplyImportedHostAgentArtifactToCurrentHostAsync(int artifactId, string hostKey, string? serviceNamePrefix, string? installRoot, CancellationToken ct)
-            => Task.FromResult(0);
+            => Task.FromResult(HostAgentDesiredRows);
+
+        /// <summary>
+        /// Desired-state rows the host-agent apply reports without recording a pointer
+        /// move: the prefix/install-root/IsEnabled-only change, which the import must
+        /// still count as a write.
+        /// </summary>
+        public int HostAgentDesiredRows { get; set; }
 
         public Task<ArtifactPointerMoveBatch> ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync(int artifactId, string hostKey, string? serviceNamePrefix, string? installRoot, CancellationToken ct)
-            => Task.FromResult(new ArtifactPointerMoveBatch(0, 0, 0, 0, null, []));
+            => Task.FromResult(new ArtifactPointerMoveBatch(HostAgentDesiredRows, 0, 0, 0, null, []));
 
         public async Task<ArtifactPointerMoveBatch> ApplyImportedHostAgentArtifactToCurrentHostWithMovesAsync(int artifactId, string hostKey, string? serviceNamePrefix, string? installRoot, CancellationToken ct, ICollection<ArtifactPointerMove>? committedMoves)
         {
@@ -771,20 +939,25 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
                 throw new ArgumentException("Simulated unexpected failure after earlier writes.");
             }
 
-            if (DefinitionShas.TryGetValue((input.ModuleKey, input.DefinitionVersion), out var existing)
+            var hadExisting = DefinitionShas.TryGetValue((input.ModuleKey, input.DefinitionVersion), out var existing);
+            if (hadExisting
                 && !string.Equals(existing, input.DefinitionSha256, StringComparison.OrdinalIgnoreCase))
             {
                 throw new InvalidOperationException(
                     "A module definition with the same module key and version already exists, but the imported JSON is different. Use a new definition version for unattended HostAgent folder imports.");
             }
 
+            // The real repository reports an identical re-save as WasIdentical, which is
+            // what lets a repair failure after an identical save surface as a write.
+            var wasIdentical = hadExisting
+                && string.Equals(existing, input.DefinitionSha256, StringComparison.OrdinalIgnoreCase);
             DefinitionShas[(input.ModuleKey, input.DefinitionVersion)] = input.DefinitionSha256;
             foreach (var compatible in input.CompatibleArtifacts)
             {
                 CreatedApps.Add((input.ModuleKey, compatible.AppKey));
             }
 
-            return Task.FromResult(new ModuleDefinitionSaveResult(1, Created: true, Replaced: false, WasIdentical: false));
+            return Task.FromResult(new ModuleDefinitionSaveResult(1, Created: !hadExisting, Replaced: false, WasIdentical: wasIdentical));
         }
 
         public Task<string?> GetAppliedModuleDefinitionVersionAsync(string moduleKey, CancellationToken ct)
@@ -809,7 +982,14 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
             => Task.FromResult(new ArtifactContentHashGap(0, 0, 0, []));
 
         public Task<int> ExecuteImportedModuleDefinitionSqlRepairsAsync(int moduleDefinitionDocumentId, CancellationToken ct)
-            => Task.FromResult(0);
+        {
+            if (ThrowOnSqlRepair)
+            {
+                throw new InvalidOperationException("Simulated definition SQL failure after the definition was saved.");
+            }
+
+            return Task.FromResult(0);
+        }
 
         public Task<int> ExecuteImportedModuleDefinitionSqlRepairsAsync(int moduleDefinitionDocumentId, IReadOnlySet<string>? scriptKeysToRepair, CancellationToken ct, SqlConnection conn)
         {

@@ -497,11 +497,14 @@ public sealed record ArtifactPointerMoveBatch(
 /// Latest FULL backup of the current database as seen in msdb. The age is computed
 /// on the SQL Server side from <c>backup_finish_date</c>, which is server local
 /// time. <c>WasReadable</c> is false when the history is missing or unreadable.
+/// <c>ReasonType</c> names the exception type that made the history unreadable,
+/// when the failure was classified instead of thrown.
 /// </summary>
 public sealed record DatabaseBackupStatus(
     bool WasReadable,
     DateTime? LatestFinish,
-    double? AgeHours);
+    double? AgeHours,
+    string? ReasonType = null);
 
 /// <summary>
 /// Outcome of <see cref="IArtifactZipImportRepository.RegisterImportedArtifactWithConfigurationAsync" />.

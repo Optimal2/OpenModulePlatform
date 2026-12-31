@@ -114,4 +114,28 @@ public sealed class ArtifactPointerMoveSinkTests : IDisposable
         Assert.Equal(90, move.NewArtifactId);
         Assert.Equal("1.0.0", move.NewVersion);
     }
+
+    [Fact]
+    public async Task MovesStillRecorded_WhenPointerTablesHaveEnabledTriggers()
+    {
+        // Production enables AFTER INSERT/UPDATE validation triggers on all
+        // pointer tables, where a bare OUTPUT is rejected. The moves use
+        // OUTPUT INTO, so they still commit and record under triggers.
+        _database.InsertArtifactWithApp(80, "web-app", "0.9.0", "sample", "sample_app");
+        _database.InsertArtifactForExistingApp(90, "web-app", "1.0.0");
+        var templateRowId = _database.InsertTemplateAppInstance(appId: 1, artifactId: 80);
+        var appInstanceId = _database.InsertAppInstanceForApp(appId: 1, artifactId: 80);
+        _database.CreateBenignAfterUpdateTrigger("omp.InstanceTemplateAppInstances");
+        _database.CreateBenignAfterUpdateTrigger("omp.AppInstances");
+
+        var sink = new List<ArtifactPointerMove>();
+        var batch = await _repository.ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(
+            90, CancellationToken.None, sink);
+
+        Assert.Equal(1, batch.TemplateAppRowsUpdated);
+        Assert.Equal(1, batch.AppInstanceRowsUpdated);
+        Assert.Equal(2, sink.Count);
+        Assert.Equal(90, _database.GetTemplateAppDesiredArtifactId(templateRowId));
+        Assert.Equal(90, _database.GetAppInstanceArtifactId(appInstanceId));
+    }
 }

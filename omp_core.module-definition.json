@@ -141,7 +141,7 @@
         "schema": "omp",
         "name": "SystemLog",
         "source": "sql/1-setup-openmoduleplatform.sql",
-        "purpose": "The platform\u0027s central Warn-and-above log, written by NLog from every host-side process and pruned by the HostAgent."
+        "purpose": "The platform's central Warn-and-above log, written by NLog from every host-side process and pruned by the HostAgent."
       },
       {
         "schema": "omp",

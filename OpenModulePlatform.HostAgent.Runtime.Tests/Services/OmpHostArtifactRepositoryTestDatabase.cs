@@ -780,6 +780,32 @@ ELSE
         return result is null or DBNull ? null : Convert.ToInt32(result);
     }
 
+    public DateTime? GetUpdatedUtc(string table, string rowColumn, object rowId)
+    {
+        using var conn = new SqlConnection(_connectionString);
+        conn.Open();
+        using var cmd = new SqlCommand(
+            $"SELECT UpdatedUtc FROM {table} WHERE {rowColumn} = @rowId;",
+            conn);
+        cmd.Parameters.AddWithValue("@rowId", rowId);
+        var result = cmd.ExecuteScalar();
+        return result is null or DBNull ? null : Convert.ToDateTime(result);
+    }
+
+    public void SetArtifactEnabled(int artifactId, bool isEnabled)
+    {
+        Execute(
+            "UPDATE omp.Artifacts SET IsEnabled = @isEnabled WHERE ArtifactId = @artifactId;",
+            new SqlParameter("@artifactId", artifactId),
+            new SqlParameter("@isEnabled", isEnabled));
+    }
+
+    public void CreateBenignAfterUpdateTrigger(string table)
+    {
+        Execute(
+            $"CREATE TRIGGER {table.Replace("omp.", "omp.TR_Test_Benign_", StringComparison.Ordinal)} ON {table} AFTER UPDATE AS BEGIN SET NOCOUNT ON; END;");
+    }
+
     public void InsertArtifactConfigurationFile(
         int artifactId,
         string relativePath,

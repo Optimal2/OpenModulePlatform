@@ -760,13 +760,19 @@ key ring signs out every user.
 What the repository does have since the import receipt work is a backup
 *notice*: before the first write of a folder import, HostAgent reads the finish
 time of the latest FULL backup of the current database from `msdb`, warns when
-it is older than 24 hours or missing, and records `not measured` when the
-history cannot be read. The notice never blocks and never takes a backup
+it is older than 24 hours or missing, and records `not measured` in the receipt
+(and logs it once per import with the reason type) when the
+history cannot be read. A write counts even when no pointer moved — restored
+store content, a desired-state-only change, and a partial write before a later
+failure still leave a receipt. The notice never blocks and never takes a backup
 automatically. Back up before every import — see "Back up before an import" in
 [`HOST_AGENT.md`](HOST_AGENT.md) for the checklist, a `BACKUP DATABASE ...
-WITH COPY_ONLY, CHECKSUM` example, the `msdb` read grant, the import receipt
+WITH COPY_ONLY, CHECKSUM` example, the least-privilege `msdb` read grant
+(`GRANT SELECT ON dbo.backupset`), the import receipt
 (`<archived package name>.receipt.json`), and the
-`scripts/deployment/Restore-OmpArtifactPointers.ps1` pointer restore.
+`scripts/deployment/Restore-OmpArtifactPointers.ps1` pointer restore (last new
+value wins, `UpdatedUtc` is stamped, the whole plan prints before the first
+change with `-Apply`).
 
 ### Known failure modes
 

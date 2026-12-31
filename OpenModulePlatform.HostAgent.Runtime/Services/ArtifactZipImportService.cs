@@ -1346,19 +1346,25 @@ public sealed class ArtifactZipImportService
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return new DatabaseBackupStatus(WasReadable: false, LatestFinish: null, AgeHours: null);
+            return new DatabaseBackupStatus(
+                WasReadable: false, LatestFinish: null, AgeHours: null, ReasonType: ex.GetType().Name);
         }
     }
 
     /// <summary>
     /// Warns when the latest FULL backup is older than 24 hours or missing, so the
     /// import never runs silently on an unrestorable installation. An unreadable
-    /// history is recorded as "not measured" in the receipt instead.
+    /// history is recorded as "not measured" in the receipt and logged once per
+    /// import with the reason type. The notice never blocks and never fails the import.
     /// </summary>
     private void ReportBackupNotice(string importPath, DatabaseBackupStatus backup)
     {
         if (!backup.WasReadable)
         {
+            _logger.LogWarning(
+                "HostAgent import starting without a readable FULL backup history (not measured). ReasonType={ReasonType}. Back up the database and the central artifact store before importing. File={ImportPath}",
+                backup.ReasonType ?? "unknown",
+                importPath);
             return;
         }
 
@@ -2274,9 +2280,20 @@ public sealed class ArtifactZipImportService
         // schema gaps such as newly introduced columns.
         if (requiresPreApplySqlRepairs)
         {
-            preApplySqlRepairs = await _repository.ExecuteImportedModuleDefinitionSqlRepairsAsync(
-                saveResult.ModuleDefinitionDocumentId,
-                cancellationToken);
+            try
+            {
+                preApplySqlRepairs = await _repository.ExecuteImportedModuleDefinitionSqlRepairsAsync(
+                    saveResult.ModuleDefinitionDocumentId,
+                    cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // R1: repairs run in committed batches, so a failure after an
+                // identical save may still have written. The mark must survive it.
+                writeTracker.MarkWrote();
+                throw;
+            }
+
             if (preApplySqlRepairs > 0)
             {
                 writeTracker.MarkWrote();
@@ -2343,10 +2360,21 @@ public sealed class ArtifactZipImportService
                 if (missingByScript.Count > 0)
                 {
                     var scriptKeys = missingByScript.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
-                    healedCount = await _repository.ExecuteImportedModuleDefinitionSqlRepairsAsync(
-                        context.ModuleDefinitionDocumentId,
-                        scriptKeys,
-                        cancellationToken, repairScope.Connection);
+                    try
+                    {
+                        healedCount = await _repository.ExecuteImportedModuleDefinitionSqlRepairsAsync(
+                            context.ModuleDefinitionDocumentId,
+                            scriptKeys,
+                            cancellationToken, repairScope.Connection);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        // R1: repairs run in committed batches, so a failure after an
+                        // identical save may still have written. Mark and rethrow.
+                        writeTracker.MarkWrote();
+                        throw;
+                    }
+
                     repairs += healedCount;
                     healedScripts.AddRange(missingByScript.Keys);
                     missingBefore = missingByScript.SelectMany(static item => item.Value).ToArray();
@@ -2369,10 +2397,19 @@ public sealed class ArtifactZipImportService
                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
                 if (pending.Count > 0)
                 {
-                    repairs += await _repository.ExecuteImportedModuleDefinitionSqlRepairsAsync(
-                        context.ModuleDefinitionDocumentId,
-                        pending,
-                        cancellationToken, repairScope.Connection);
+                    try
+                    {
+                        repairs += await _repository.ExecuteImportedModuleDefinitionSqlRepairsAsync(
+                            context.ModuleDefinitionDocumentId,
+                            pending,
+                            cancellationToken, repairScope.Connection);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        // R1: as above, a mid-repair failure may still have written.
+                        writeTracker.MarkWrote();
+                        throw;
+                    }
                 }
             }
 
@@ -2580,7 +2617,8 @@ public sealed class ArtifactZipImportService
                         metadata.Version,
                         metadata.PackageType,
                         metadata.TargetName,
-                        cancellationToken);
+                        cancellationToken,
+                        writeTracker);
 
                     // These flags drive the import status and message below; keep
                     // them separate from the content/config file counters.
@@ -2666,6 +2704,12 @@ public sealed class ArtifactZipImportService
                             cancellationToken,
                             pointerMoves);
                         existingHostAgentDesiredRows = existingHostAgent.TemplateAppRowsUpdated;
+                        if (existingHostAgent.TemplateAppRowsUpdated > 0)
+                        {
+                            // R3: a prefix, install root or IsEnabled-only change writes
+                            // without moving a pointer, but it is a write all the same.
+                            writeTracker?.MarkWrote();
+                        }
                     }
 
                     var status = updatedConfigurationFiles > 0 || restoredMissingContent || completedMissingMetadata
@@ -2788,6 +2832,9 @@ public sealed class ArtifactZipImportService
                 try
                 {
                     MoveDirectory(package.ArtifactContentPath, finalPath);
+                    // R1: the store move committed. A registration failure below must
+                    // still leave a receipt, so the mark cannot wait for the register.
+                    writeTracker?.MarkWrote();
                 }
                 catch (IOException moveEx)
                 {
@@ -2938,6 +2985,11 @@ public sealed class ArtifactZipImportService
                     cancellationToken,
                     pointerMoves);
                 hostAgentDesiredRows = hostAgentApplied.TemplateAppRowsUpdated;
+                if (hostAgentApplied.TemplateAppRowsUpdated > 0)
+                {
+                    // R3: as above, a desired-state-only change still counts as a write.
+                    writeTracker?.MarkWrote();
+                }
             }
 
             var combinedMessage = configurationCarryForwardMessage is null
@@ -3026,7 +3078,8 @@ public sealed class ArtifactZipImportService
         string version,
         string packageType,
         string targetName,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ImportWriteTracker? writeTracker = null)
     {
         if (File.Exists(existingFinalPath))
         {
@@ -3068,6 +3121,10 @@ public sealed class ArtifactZipImportService
             Directory.CreateDirectory(existingFinalParent);
             EnsureNotReparsePoint(existingFinalPath, "artifact store target");
             MoveDirectory(packageArtifactContentPath, existingFinalPath);
+            // R2: our move put the files back in the store, so the import wrote
+            // even though no pointer moved. (The concurrent-adoption path below
+            // returns true without marking: that content was written by someone else.)
+            writeTracker?.MarkWrote();
             return true;
         }
         catch (IOException moveEx)

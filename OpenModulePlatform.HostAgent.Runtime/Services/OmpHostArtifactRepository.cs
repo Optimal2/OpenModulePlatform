@@ -2272,12 +2272,14 @@ WHERE tai.AppId = @appId
   AND tai.IsEnabled = 1
   AND ISNULL(tai.DesiredArtifactId, -1) <> @artifactId;",
             @"
+DECLARE @moved TABLE (RowId int NOT NULL, OldArtifactId int NULL, NewArtifactId int NOT NULL);
 UPDATE omp.InstanceTemplateAppInstances
 SET DesiredArtifactId = @artifactId,
     UpdatedUtc = SYSUTCDATETIME()
-OUTPUT DELETED.InstanceTemplateAppInstanceId, DELETED.DesiredArtifactId, INSERTED.DesiredArtifactId
+OUTPUT INSERTED.InstanceTemplateAppInstanceId, DELETED.DesiredArtifactId, INSERTED.DesiredArtifactId INTO @moved (RowId, OldArtifactId, NewArtifactId)
 WHERE InstanceTemplateAppInstanceId = @rowId
-  AND ISNULL(DesiredArtifactId, -1) <> @artifactId;",
+  AND ISNULL(DesiredArtifactId, -1) <> @artifactId;
+SELECT RowId, OldArtifactId, NewArtifactId FROM @moved;",
             target.AppId,
             ct,
             "omp.InstanceTemplateAppInstances",
@@ -2298,12 +2300,14 @@ WHERE ai.AppId = @appId
   AND ai.IsEnabled = 1
   AND ISNULL(ai.ArtifactId, -1) <> @artifactId;",
             @"
+DECLARE @moved TABLE (RowId uniqueidentifier NOT NULL, OldArtifactId int NULL, NewArtifactId int NOT NULL);
 UPDATE omp.AppInstances
 SET ArtifactId = @artifactId,
     UpdatedUtc = SYSUTCDATETIME()
-OUTPUT DELETED.AppInstanceId, DELETED.ArtifactId, INSERTED.ArtifactId
+OUTPUT INSERTED.AppInstanceId, DELETED.ArtifactId, INSERTED.ArtifactId INTO @moved (RowId, OldArtifactId, NewArtifactId)
 WHERE AppInstanceId = @rowId
-  AND ISNULL(ArtifactId, -1) <> @artifactId;",
+  AND ISNULL(ArtifactId, -1) <> @artifactId;
+SELECT RowId, OldArtifactId, NewArtifactId FROM @moved;",
             target.AppId,
             ct,
             "omp.AppInstances",
@@ -2331,12 +2335,14 @@ WHERE ai.AppId = @appId
   AND wi.ArtifactId IS NOT NULL
   AND wi.ArtifactId <> @artifactId;",
             @"
+DECLARE @moved TABLE (RowId uniqueidentifier NOT NULL, OldArtifactId int NULL, NewArtifactId int NOT NULL);
 UPDATE omp.WorkerInstances
 SET ArtifactId = @artifactId,
     UpdatedUtc = SYSUTCDATETIME()
-OUTPUT DELETED.WorkerInstanceId, DELETED.ArtifactId, INSERTED.ArtifactId
+OUTPUT INSERTED.WorkerInstanceId, DELETED.ArtifactId, INSERTED.ArtifactId INTO @moved (RowId, OldArtifactId, NewArtifactId)
 WHERE WorkerInstanceId = @rowId
-  AND ISNULL(ArtifactId, -1) <> @artifactId;",
+  AND ISNULL(ArtifactId, -1) <> @artifactId;
+SELECT RowId, OldArtifactId, NewArtifactId FROM @moved;",
             target.AppId,
             ct,
             "omp.WorkerInstances",
@@ -7967,8 +7973,10 @@ WHERE artifact.ArtifactId = @artifactId
         foreach (var (rowId, oldArtifactId, oldVersion) in pending)
         {
             // The UPDATE commits the move and reports it back in the same statement:
-            // OUTPUT DELETED.* carries the old pointer atomically, so the recorded old
-            // id can never be stale. The reader is closed (end of this block) before
+            // OUTPUT DELETED.* INTO a table variable carries the old pointer
+            // atomically, so the recorded old id can never be stale. INTO (rather
+            // than a bare OUTPUT) also works when the pointer table has enabled
+            // triggers. The reader is closed (end of this block) before
             // the next row runs on the connection, which has no MARS. A row that no
             // longer differs (moved by a concurrent import after the SELECT) yields
             // no OUTPUT row and is not counted, instead of being overwritten blindly.

@@ -14,9 +14,10 @@ Without -Apply the script only reads the receipt and prints the plan; nothing
 is changed. With -Apply every restore runs in ONE transaction that is rolled
 back on any error.
 
-A pointer is only restored when it still holds the receipt's new value. A
+A pointer is only restored when it still holds the receipt's last new value. A
 pointer that has moved again since the import is left alone and listed. Several
-moves of the same row restore the FIRST old value in receipt order.
+moves of the same row restore the FIRST old value when the current value equals
+the LAST new value in receipt order.
 
 Restoring the HostAgent's own pointer only changes the desired state row for
 that host; it does not install, start or stop any service. The running
@@ -152,20 +153,33 @@ Write-Output ("Package: {0}" -f $packageName)
 Write-Output ("Server: {0}" -f $ServerInstance)
 Write-Output ("Database: {0}" -f $Database)
 
-# Collapse several moves of the same row to the FIRST old value in receipt order.
+# Collapse several moves of the same row to the FIRST old value with the LAST new
+# value in receipt order: for A -> B -> C the pointer must hold C to be restored
+# to A; a pointer holding B has moved again and is left alone.
 $restores = @()
-$seenRows = @{}
+$indexByRow = @{}
 foreach ($move in $rawMoves) {
     $table = [string]$move.table
     if (-not $pointerMap.ContainsKey($table)) {
         throw "Receipt names an unknown table '{0}'. Table and column names come from a fixed list in this script; refusing the whole run before anything is changed." -f $table
     }
     $rowKey = ("{0}|{1}" -f $table, [string]$move.rowId).ToLowerInvariant()
-    if ($seenRows.ContainsKey($rowKey)) {
-        continue
+    if ($indexByRow.ContainsKey($rowKey)) {
+        $first = $restores[$indexByRow[$rowKey]]
+        $first.newArtifactId = $move.newArtifactId
+        $first.newVersion = $move.newVersion
     }
-    $seenRows[$rowKey] = $true
-    $restores += $move
+    else {
+        $indexByRow[$rowKey] = $restores.Count
+        $restores += [pscustomobject]@{
+            table = $table
+            rowId = [string]$move.rowId
+            oldArtifactId = $move.oldArtifactId
+            oldVersion = $move.oldVersion
+            newArtifactId = $move.newArtifactId
+            newVersion = $move.newVersion
+        }
+    }
 }
 
 if ($restores.Count -eq 0) {
@@ -177,7 +191,14 @@ $connectionString = "Server=$ServerInstance;Database=$Database;Integrated Securi
 $connection = New-Connection -ConnectionString $connectionString
 $connection.Open()
 try {
+    $transaction = $null
+    if ($Apply) {
+        $transaction = $connection.BeginTransaction()
+    }
+
     # Refuse before anything is changed when a recorded old artifact no longer exists.
+    # With -Apply the check runs inside the transaction, so a concurrent delete
+    # cannot slip between the check and the restore.
     $wantedOldIds = @()
     foreach ($move in $restores) {
         $oldId = Convert-ArtifactId -Value $move.oldArtifactId
@@ -189,12 +210,19 @@ try {
     if ($wantedOldIds.Count -gt 0) {
         $idList = [System.String]::Join(',', $wantedOldIds)
         $checkCommand = $connection.CreateCommand()
-        $checkCommand.CommandText = "SELECT ArtifactId FROM omp.Artifacts WHERE ArtifactId IN ($idList);"
+        if ($null -ne $transaction) {
+            $checkCommand.Transaction = $transaction
+        }
+        $checkCommand.CommandText = "SELECT ArtifactId, IsEnabled FROM omp.Artifacts WHERE ArtifactId IN ($idList);"
         $reader = $checkCommand.ExecuteReader()
         $foundIds = @()
+        $disabledIds = @()
         try {
             while ($reader.Read()) {
                 $foundIds += $reader.GetInt32(0)
+                if (-not $reader.GetBoolean(1)) {
+                    $disabledIds += $reader.GetInt32(0)
+                }
             }
         }
         finally {
@@ -204,11 +232,9 @@ try {
         if ($missingIds.Count -gt 0) {
             throw ("Recorded old artifact id(s) no longer exist in omp.Artifacts: {0}. Refusing the whole run before anything is changed." -f ([System.String]::Join(', ', $missingIds)))
         }
-    }
-
-    $transaction = $null
-    if ($Apply) {
-        $transaction = $connection.BeginTransaction()
+        foreach ($disabledId in $disabledIds) {
+            Write-Output ("Note: old artifact {0} is disabled; it is still restored." -f $disabledId)
+        }
     }
 
     $restored = 0
@@ -216,6 +242,9 @@ try {
     $notRestorable = @()
 
     try {
+        # Read every current value first, so the whole plan prints before the
+        # first change, with -Apply too.
+        $plan = @()
         foreach ($move in $restores) {
             $table = [string]$move.table
             $entry = $pointerMap[$table]
@@ -238,28 +267,6 @@ try {
             }
             else {
                 $rowDbType = [System.Data.SqlDbType]::UniqueIdentifier
-            }
-            $command = $connection.CreateCommand()
-            if ($null -ne $transaction) {
-                $command.Transaction = $transaction
-            }
-            $rowParameter = $command.Parameters.Add('@rowId', $rowDbType)
-            $rowParameter.Value = $rowValue
-            $oldParameter = $command.Parameters.Add('@oldArtifactId', [System.Data.SqlDbType]::Int)
-            if ($null -eq $oldId) {
-                $oldParameter.Value = [System.DBNull]::Value
-            }
-            else {
-                $oldParameter.Value = [int]$oldId
-            }
-
-            if ($null -eq $newId) {
-                $command.CommandText = "UPDATE $table SET $pointerColumn = @oldArtifactId WHERE $rowColumn = @rowId AND $pointerColumn IS NULL;"
-            }
-            else {
-                $newParameter = $command.Parameters.Add('@newArtifactId', [System.Data.SqlDbType]::Int)
-                $newParameter.Value = [int]$newId
-                $command.CommandText = "UPDATE $table SET $pointerColumn = @oldArtifactId WHERE $rowColumn = @rowId AND (($pointerColumn = @newArtifactId) OR ($pointerColumn IS NULL AND @newArtifactId IS NULL));"
             }
 
             # Read the current value first so the plan output can name it.
@@ -289,27 +296,69 @@ try {
                 $currentReader.Close()
             }
 
-            if ($Apply) {
-                $affected = $command.ExecuteNonQuery()
-                if ($affected -gt 0) {
-                    $restored++
-                    Write-Output ("Restored {0} {1}: {2} -> {3}." -f $table, [string]$move.rowId, $currentText, $(if ($null -eq $oldId) { 'null' } else { [string]$oldId }))
-                }
-                else {
-                    $skipped += ("{0} {1}: current value is {2}, expected the receipt's new value {3}; left alone." -f $table, [string]$move.rowId, $currentText, $(if ($null -eq $newId) { 'null' } else { [string]$newId }))
-                }
+            $plan += [pscustomobject]@{
+                Table = $table
+                RowId = [string]$move.rowId
+                RowDbType = $rowDbType
+                RowColumn = $rowColumn
+                PointerColumn = $pointerColumn
+                RowValue = $rowValue
+                OldId = $oldId
+                NewId = $newId
+                CurrentText = $currentText
+                CurrentIsNew = $currentIsNew
+            }
+        }
+
+        Write-Output ("Plan ({0} pointer move(s)):" -f $restores.Count)
+        foreach ($p in $plan) {
+            $planOldText = $(if ($null -eq $p.OldId) { 'null' } else { [string]$p.OldId })
+            $planNewText = $(if ($null -eq $p.NewId) { 'null' } else { [string]$p.NewId })
+            if ($p.CurrentIsNew) {
+                Write-Output ("Would restore {0} {1}: {2} -> {3}." -f $p.Table, $p.RowId, $p.CurrentText, $planOldText)
             }
             else {
-                if ($currentIsNew) {
-                    Write-Output ("Would restore {0} {1}: {2} -> {3}." -f $table, [string]$move.rowId, $currentText, $(if ($null -eq $oldId) { 'null' } else { [string]$oldId }))
-                }
-                else {
-                    $skipped += ("{0} {1}: current value is {2}, expected the receipt's new value {3}; would leave alone." -f $table, [string]$move.rowId, $currentText, $(if ($null -eq $newId) { 'null' } else { [string]$newId }))
-                }
+                Write-Output ("Would leave alone {0} {1}: current value is {2}, expected the receipt's last new value {3}." -f $p.Table, $p.RowId, $p.CurrentText, $planNewText)
             }
         }
 
         if ($Apply) {
+            foreach ($p in $plan) {
+                $command = $connection.CreateCommand()
+                $command.Transaction = $transaction
+                $rowParameter = $command.Parameters.Add('@rowId', $p.RowDbType)
+                $rowParameter.Value = $p.RowValue
+                $oldParameter = $command.Parameters.Add('@oldArtifactId', [System.Data.SqlDbType]::Int)
+                if ($null -eq $p.OldId) {
+                    $oldParameter.Value = [System.DBNull]::Value
+                }
+                else {
+                    $oldParameter.Value = [int]$p.OldId
+                }
+
+                # Every mapped table carries UpdatedUtc: the import stamps it when it
+                # moves a pointer, so the restore stamps it too.
+                if ($null -eq $p.NewId) {
+                    $command.CommandText = "UPDATE $($p.Table) SET $($p.PointerColumn) = @oldArtifactId, UpdatedUtc = SYSUTCDATETIME() WHERE $($p.RowColumn) = @rowId AND $($p.PointerColumn) IS NULL;"
+                }
+                else {
+                    $newParameter = $command.Parameters.Add('@newArtifactId', [System.Data.SqlDbType]::Int)
+                    $newParameter.Value = [int]$p.NewId
+                    $command.CommandText = "UPDATE $($p.Table) SET $($p.PointerColumn) = @oldArtifactId, UpdatedUtc = SYSUTCDATETIME() WHERE $($p.RowColumn) = @rowId AND (($($p.PointerColumn) = @newArtifactId) OR ($($p.PointerColumn) IS NULL AND @newArtifactId IS NULL));"
+                }
+
+                $affected = $command.ExecuteNonQuery()
+                $oldText = $(if ($null -eq $p.OldId) { 'null' } else { [string]$p.OldId })
+                $newText = $(if ($null -eq $p.NewId) { 'null' } else { [string]$p.NewId })
+                if ($affected -gt 0) {
+                    $restored++
+                    Write-Output ("Restored {0} {1}: {2} -> {3}." -f $p.Table, $p.RowId, $p.CurrentText, $oldText)
+                }
+                else {
+                    $skipped += ("{0} {1}: current value is {2}, expected the receipt's last new value {3}; left alone." -f $p.Table, $p.RowId, $p.CurrentText, $newText)
+                }
+            }
+
             $transaction.Commit()
         }
     }

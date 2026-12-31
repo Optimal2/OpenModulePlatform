@@ -26,6 +26,7 @@ public sealed class RestoreArtifactPointersScriptTests : IDisposable
         try
         {
             _database.CreateConfigurationFileResolutionTables();
+            _database.EnsureHostAgentDesiredStateImportColumns();
             _database.InsertArtifactWithApp(80, "web-app", "0.9.0", "sample", "sample_app");
             _database.InsertArtifactForExistingApp(90, "web-app", "1.0.0");
             _database.InsertArtifactForExistingApp(91, "web-app", "1.0.1");
@@ -66,10 +67,11 @@ public sealed class RestoreArtifactPointersScriptTests : IDisposable
         ArtifactImportTestScratch.Delete(_root);
     }
 
-    [Fact]
-    public void Plan_ChangesNothing()
+    [Theory]
+    [MemberData(nameof(AvailableShells))]
+    public void Plan_ChangesNothing(string shell)
     {
-        var output = RunScript(apply: false);
+        var output = RunScript(shell, apply: false);
 
         Assert.Contains("Plan only", output, StringComparison.Ordinal);
         Assert.Equal(90, _database.GetAppInstanceArtifactId(_appInstanceId));
@@ -77,10 +79,11 @@ public sealed class RestoreArtifactPointersScriptTests : IDisposable
         Assert.Equal(90, _database.GetHostAgentDesiredArtifactId(_hostId));
     }
 
-    [Fact]
-    public void Apply_RestoresPointers_ToFirstOldValue()
+    [Theory]
+    [MemberData(nameof(AvailableShells))]
+    public void Apply_RestoresPointers_ToFirstOldValue(string shell)
     {
-        var output = RunScript(apply: true);
+        var output = RunScript(shell, apply: true);
 
         Assert.Contains("Applied 3 pointer restore(s).", output, StringComparison.Ordinal);
         Assert.Equal(80, _database.GetAppInstanceArtifactId(_appInstanceId));
@@ -88,12 +91,13 @@ public sealed class RestoreArtifactPointersScriptTests : IDisposable
         Assert.Equal(80, _database.GetHostAgentDesiredArtifactId(_hostId));
     }
 
-    [Fact]
-    public void Apply_LeavesPointerThatHasMovedAgain()
+    [Theory]
+    [MemberData(nameof(AvailableShells))]
+    public void Apply_LeavesPointerThatHasMovedAgain(string shell)
     {
         _database.SetAppInstanceArtifactId(_appInstanceId, 91);
 
-        var output = RunScript(apply: true);
+        var output = RunScript(shell, apply: true);
 
         Assert.Contains("moved again", output, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(91, _database.GetAppInstanceArtifactId(_appInstanceId));
@@ -101,8 +105,95 @@ public sealed class RestoreArtifactPointersScriptTests : IDisposable
         Assert.Equal(80, _database.GetHostAgentDesiredArtifactId(_hostId));
     }
 
-    [Fact]
-    public void UnknownTable_RefusesWholeRun_BeforeAnythingChanges()
+    [Theory]
+    [MemberData(nameof(AvailableShells))]
+    public void Apply_RestoresFirstOldValue_WhenCurrentEqualsLastNew(string shell)
+    {
+        // F9: one row moved A -> B -> C. The pointer holds the last new value C,
+        // so it restores to the first old value A.
+        _database.SetAppInstanceArtifactId(_appInstanceId, 91);
+        var receipt = WriteChainedReceipt(
+            ("omp.AppInstances", _appInstanceId.ToString("D"), 80, "0.9.0", 90, "1.0.0"),
+            ("omp.AppInstances", _appInstanceId.ToString("D"), 90, "1.0.0", 91, "1.0.1"));
+
+        var output = RunScript(shell, receipt, apply: true);
+
+        Assert.Contains("Applied 1 pointer restore(s).", output, StringComparison.Ordinal);
+        Assert.Equal(80, _database.GetAppInstanceArtifactId(_appInstanceId));
+    }
+
+    [Theory]
+    [MemberData(nameof(AvailableShells))]
+    public void Apply_LeavesRow_WhenCurrentIsNotLastNew(string shell)
+    {
+        // F9: one row moved A -> B -> C, but the pointer holds the middle value B.
+        // It has moved again, so nothing is restored.
+        var receipt = WriteChainedReceipt(
+            ("omp.AppInstances", _appInstanceId.ToString("D"), 80, "0.9.0", 90, "1.0.0"),
+            ("omp.AppInstances", _appInstanceId.ToString("D"), 90, "1.0.0", 91, "1.0.1"));
+
+        var output = RunScript(shell, receipt, apply: true);
+
+        Assert.Contains("Applied 0 pointer restore(s).", output, StringComparison.Ordinal);
+        Assert.Contains("moved again", output, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(90, _database.GetAppInstanceArtifactId(_appInstanceId));
+    }
+
+    [Theory]
+    [MemberData(nameof(AvailableShells))]
+    public void Apply_SetsUpdatedUtc_OnRestoredRows(string shell)
+    {
+        // F10: the restore stamps UpdatedUtc on every table that carries it.
+        var workerId = _database.InsertWorkerInstance(_appInstanceId, artifactId: 90);
+        Assert.Null(_database.GetUpdatedUtc("omp.AppInstances", "AppInstanceId", _appInstanceId));
+        Assert.Null(_database.GetUpdatedUtc("omp.InstanceTemplateAppInstances", "InstanceTemplateAppInstanceId", _templateRowId));
+        Assert.Null(_database.GetUpdatedUtc("omp.HostAgentDesiredStates", "HostId", _hostId));
+        Assert.Null(_database.GetUpdatedUtc("omp.WorkerInstances", "WorkerInstanceId", workerId));
+        var receipt = WriteChainedReceipt(
+            ("omp.AppInstances", _appInstanceId.ToString("D"), 80, "0.9.0", 90, "1.0.0"),
+            ("omp.InstanceTemplateAppInstances", _templateRowId.ToString(), null, null, 90, "1.0.0"),
+            ("omp.HostAgentDesiredStates", _hostId.ToString("D"), 80, "0.9.0", 90, "1.0.0"),
+            ("omp.WorkerInstances", workerId.ToString("D"), 80, "0.9.0", 90, "1.0.0"));
+
+        var output = RunScript(shell, receipt, apply: true);
+
+        Assert.Contains("Applied 4 pointer restore(s).", output, StringComparison.Ordinal);
+        Assert.NotNull(_database.GetUpdatedUtc("omp.AppInstances", "AppInstanceId", _appInstanceId));
+        Assert.NotNull(_database.GetUpdatedUtc("omp.InstanceTemplateAppInstances", "InstanceTemplateAppInstanceId", _templateRowId));
+        Assert.NotNull(_database.GetUpdatedUtc("omp.HostAgentDesiredStates", "HostId", _hostId));
+        Assert.NotNull(_database.GetUpdatedUtc("omp.WorkerInstances", "WorkerInstanceId", workerId));
+    }
+
+    [Theory]
+    [MemberData(nameof(AvailableShells))]
+    public void Apply_PrintsWholePlan_BeforeFirstChange(string shell)
+    {
+        // F11: the whole plan prints before the first change, with -Apply too.
+        var output = RunScript(shell, apply: true);
+
+        var planIndex = output.IndexOf("Would restore", StringComparison.Ordinal);
+        var appliedIndex = output.IndexOf("Applied 3 pointer restore(s).", StringComparison.Ordinal);
+        Assert.True(planIndex >= 0, "Expected the plan before the changes.");
+        Assert.True(appliedIndex > planIndex, "Expected the whole plan before the first change.");
+    }
+
+    [Theory]
+    [MemberData(nameof(AvailableShells))]
+    public void Apply_SaysWhenOldArtifactIsDisabled_AndStillRestores(string shell)
+    {
+        // F11: a disabled old artifact is named but the pointer is still restored.
+        _database.SetArtifactEnabled(80, false);
+
+        var output = RunScript(shell, apply: true);
+
+        Assert.Contains("disabled", output, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Applied 3 pointer restore(s).", output, StringComparison.Ordinal);
+        Assert.Equal(80, _database.GetAppInstanceArtifactId(_appInstanceId));
+    }
+
+    [Theory]
+    [MemberData(nameof(AvailableShells))]
+    public void UnknownTable_RefusesWholeRun_BeforeAnythingChanges(string shell)
     {
         var receipt = Path.Join(_root, "unknown-table.receipt.json");
         File.WriteAllText(receipt, JsonSerializer.Serialize(new
@@ -114,7 +205,7 @@ public sealed class RestoreArtifactPointersScriptTests : IDisposable
             }
         }));
 
-        var exit = TryRunScript(receipt, apply: true, out var output);
+        var exit = TryRunScript(shell, receipt, apply: true, out var output);
         _output.WriteLine(output);
 
         Assert.NotEqual(0, exit);
@@ -122,8 +213,9 @@ public sealed class RestoreArtifactPointersScriptTests : IDisposable
         Assert.Equal(90, _database.GetAppInstanceArtifactId(_appInstanceId));
     }
 
-    [Fact]
-    public void MissingOldArtifact_RefusesWholeRun_BeforeAnythingChanges()
+    [Theory]
+    [MemberData(nameof(AvailableShells))]
+    public void MissingOldArtifact_RefusesWholeRun_BeforeAnythingChanges(string shell)
     {
         var receipt = Path.Join(_root, "missing-old.receipt.json");
         File.WriteAllText(receipt, JsonSerializer.Serialize(new
@@ -135,7 +227,7 @@ public sealed class RestoreArtifactPointersScriptTests : IDisposable
             }
         }));
 
-        var exit = TryRunScript(receipt, apply: true, out var output);
+        var exit = TryRunScript(shell, receipt, apply: true, out var output);
         _output.WriteLine(output);
 
         Assert.NotEqual(0, exit);
@@ -143,26 +235,85 @@ public sealed class RestoreArtifactPointersScriptTests : IDisposable
         Assert.Equal(90, _database.GetAppInstanceArtifactId(_appInstanceId));
     }
 
-    [Fact]
-    public void UnknownFormatVersion_IsRefused()
+    [Theory]
+    [MemberData(nameof(AvailableShells))]
+    public void UnknownFormatVersion_IsRefused(string shell)
     {
         var receipt = Path.Join(_root, "future.receipt.json");
         File.WriteAllText(receipt, JsonSerializer.Serialize(new { formatVersion = 999, pointerMoves = new object[0] }));
 
-        var exit = TryRunScript(receipt, apply: false, out var output);
+        var exit = TryRunScript(shell, receipt, apply: false, out var output);
 
         Assert.NotEqual(0, exit);
         Assert.Contains("format version", output, StringComparison.OrdinalIgnoreCase);
     }
 
-    private string RunScript(bool apply)
+    public static IEnumerable<object[]> AvailableShells()
     {
-        var exit = TryRunScript(_receiptPath, apply, out var output);
+        // F12: the script must work in Windows PowerShell 5.1 as well as pwsh;
+        // the suite exercises both shells when both exist.
+        yield return new object[] { "pwsh" };
+        if (PowerShell51Available())
+        {
+            yield return new object[] { "powershell" };
+        }
+    }
+
+    private static bool PowerShell51Available()
+    {
+        var system32 = Environment.SystemDirectory;
+        if (!string.IsNullOrWhiteSpace(system32)
+            && File.Exists(Path.Join(system32, "WindowsPowerShell", "v1.0", "powershell.exe")))
+        {
+            return true;
+        }
+
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? string.Empty).Split(Path.PathSeparator))
+        {
+            try
+            {
+                if (File.Exists(Path.Join(dir.Trim('"'), "powershell.exe")))
+                {
+                    return true;
+                }
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException or UnauthorizedAccessException)
+            {
+            }
+        }
+
+        return false;
+    }
+
+    private string WriteChainedReceipt(params (string Table, string RowId, int? OldId, string? OldVersion, int? NewId, string? NewVersion)[] moves)
+    {
+        var receipt = Path.Join(_root, Guid.NewGuid().ToString("N") + ".receipt.json");
+        File.WriteAllText(receipt, JsonSerializer.Serialize(new
+        {
+            formatVersion = 1,
+            pointerMoves = moves.Select(static move => new
+            {
+                table = move.Table,
+                rowId = move.RowId,
+                oldArtifactId = move.OldId,
+                oldVersion = move.OldVersion,
+                newArtifactId = move.NewId,
+                newVersion = move.NewVersion
+            }).ToArray()
+        }));
+        return receipt;
+    }
+
+    private string RunScript(string shell, bool apply) => RunScript(shell, _receiptPath, apply);
+
+    private string RunScript(string shell, string receipt, bool apply)
+    {
+        var exit = TryRunScript(shell, receipt, apply, out var output);
         Assert.Equal(0, exit);
         return output;
     }
 
-    private int TryRunScript(string receipt, bool apply, out string output)
+    private int TryRunScript(string shell, string receipt, bool apply, out string output)
     {
         var script = FindScript();
         var arguments = "-NoProfile -NonInteractive -File \"" + script + "\""
@@ -174,7 +325,7 @@ public sealed class RestoreArtifactPointersScriptTests : IDisposable
         {
             StartInfo = new ProcessStartInfo
             {
-                FileName = "pwsh",
+                FileName = shell,
                 Arguments = arguments,
                 UseShellExecute = false,
                 CreateNoWindow = true,
