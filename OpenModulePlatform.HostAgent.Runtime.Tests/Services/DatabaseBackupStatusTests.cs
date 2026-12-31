@@ -78,7 +78,7 @@ public sealed class DatabaseBackupStatusTests : IDisposable
         Assert.Null(status.AgeHours);
     }
 
-    [Fact]
+    [SkippableFact]
     public async Task UnreadableMsdb_ReportsNotReadable()
     {
         var login = "omp_bkptest_" + Guid.NewGuid().ToString("N");
@@ -123,8 +123,30 @@ public sealed class DatabaseBackupStatusTests : IDisposable
             {
                 IntegratedSecurity = false,
                 UserID = login,
-                Password = password
+                Password = password,
+                // A pooled connection stays logged in and makes DROP LOGIN below fail.
+                Pooling = false
             }.ConnectionString;
+
+            // Prove the reason: the login works, and only the backup history is denied.
+            await using (var probe = new SqlConnection(restrictedConnectionString))
+            {
+                try
+                {
+                    await probe.OpenAsync();
+                }
+                catch (SqlException ex) when (ex.Number is 18456 or 18452)
+                {
+                    // On a Windows-only server the login itself fails, and the test would
+                    // pass without ever reaching the denied msdb table.
+                    Skip.If(true, "The test SQL Server does not accept SQL Server authentication.");
+                }
+
+                await using var select = new SqlCommand("SELECT COUNT(*) FROM msdb.dbo.backupset;", probe);
+                var denied = await Assert.ThrowsAsync<SqlException>(() => select.ExecuteScalarAsync());
+                Assert.Equal(229, denied.Number);
+            }
+
             var restrictedConfiguration = new ConfigurationBuilder()
                 .AddInMemoryCollection(new Dictionary<string, string?>
                 {
