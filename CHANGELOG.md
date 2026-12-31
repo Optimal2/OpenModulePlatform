@@ -1494,6 +1494,24 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
 
 ### Documentation
 
+- **Import and takeover documentation matches the code.** `docs/HOST_AGENT.md`
+  now shows the timestamp-prefixed `failed/` archive names
+  (`<yyyyMMdd-HHmmss-fff>-<package-name>.zip` plus `.error.txt`), states that
+  a `host-agent` artifact must travel inside a universal package, and describes
+  the takeover as it is (an unreadable or foreign previous executable is left
+  alone with a warning; `DeletePreviousServiceAfterTakeover` governs only the
+  retirement step while the cleanup that follows normally removes the entry
+  anyway). The runbook entry for `failed/`/`processed/` now says what happens
+  on re-import (every item is processed again; identical content is skipped but
+  pointers and module SQL still run), when definition SQL is deferred, that
+  `processed/` means no item failed rather than every item imported, and when
+  to re-import the same package versus rebuild with a bumped version. Pointer
+  moves are conditional (empty or older pointer; newest compatible artifact
+  per app slot) and rollout can slip to later cycles under
+  `MaxArtifactsPerCycle`. `docs/UNIVERSAL_MODULE_PACKAGES.md` records the
+  downgrade limits (no configuration carry towards an older artifact; the next
+  import moves the pointer forward again unless the newer artifact is
+  disabled).
 - **README rewritten.** It now describes what the platform is and is not,
   shows three Mermaid diagrams derived from the code (component overview, the
   universal-package flow from build to deploy, and one HostAgent cycle, each

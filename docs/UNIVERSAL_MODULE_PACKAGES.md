@@ -542,7 +542,13 @@ Importers process universal packages item by item.
 - Desired-state updates should move forward automatically to newer compatible
   versions. Older versions can be imported as library/history objects, but a
   deliberate downgrade should be made explicitly from the Portal installation
-  administration pages.
+  administration pages — and even there it has limits: configuration rows are
+  carried only towards a newer artifact
+  (`SaveInstanceTemplateAppInstanceAsync` in `OmpAdminRepository.Editor`), and
+  the next import moves the pointer forward again unless the newer artifact is
+  disabled (see
+  [`VERSIONING_AND_IDENTITIES.md`, "Version
+  Policy"](VERSIONING_AND_IDENTITIES.md#version-policy)).
 - Standalone artifacts are imported independently and may update matching app or
   HostAgent desired state when compatibility allows it.
 - Host configuration and config overlay objects are stored in the available

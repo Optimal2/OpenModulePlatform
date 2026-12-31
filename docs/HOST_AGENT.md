@@ -1207,12 +1207,26 @@ creates or updates a versioned Windows service, and starts it with:
 ```
 
 The takeover service first validates that its own executable and required
-credential-store entries are readable. Only after that readiness check succeeds
-does it record the old service as quiescing, stop it, optionally delete it,
-reconfigure its own Windows service command line back to normal mode, and
-continue as the active HostAgent. If the readiness check fails, the new service
-marks its runtime state as failed, releases the host lease, and stops its own
-loop so the old service can resume the upgrade work on a later cycle.
+credential-store entries are readable. Only after that readiness check
+succeeds does it retire the old service — recording it as quiescing, stopping
+it, optionally deleting it — and reconfigure its own Windows service command
+line back to normal mode before continuing as the active HostAgent. If the
+old service's executable path cannot be read, or it is not the HostAgent
+executable, the old service and its folder are left alone and a warning is
+logged. `SelfUpgrade:DeletePreviousServiceAfterTakeover` controls only the
+retirement step: with `false` the old service entry is left behind, but the
+superseded-service cleanup that runs right after in the same takeover
+normally removes it anyway. That cleanup deletes every recognised superseded
+HostAgent service (and its install folder, under the same rules) without
+reading the setting; it only runs when self-upgrade is enabled, this version
+is the desired one, and the service name is the expected one, and it also
+runs about hourly during normal operation. The previous install directory is
+otherwise always a deletion candidate — a `HostAgent-*` folder below the
+install root that does not hold the active credential-store file is removed,
+and a failure to remove it is only logged. No copy of the old folder is kept.
+If the readiness check fails, the new service marks its runtime state as
+failed, releases the host lease, and stops its own loop so the old service
+can resume the upgrade work on a later cycle.
 
 A new version that cannot be prepared does not end the cycle. The current
 HostAgent logs the error, publishes the reason and the number of consecutive
@@ -1289,12 +1303,15 @@ For a desired upgrade, insert or update one row in
 `omp.HostAgentDesiredStates` for the concrete host and point it at the desired
 `host-agent` artifact. The artifact must already be present in
 `omp.Artifacts`, and its files must exist below `HostAgent:CentralArtifactRoot`.
-When the import folder is enabled and a valid `host-agent` artifact zip is
-imported by a HostAgent, the importer also points
-`omp.HostAgentDesiredStates` at that artifact for the importing host. This makes
-the file-drop import path self-contained: a new HostAgent zip can be dropped
-into the import folder and the local HostAgent will prepare the versioned
-replacement service on its next cycles.
+When the import folder is enabled and a universal package carrying a valid
+`host-agent` artifact zip is imported by a HostAgent, the importer also points
+`omp.HostAgentDesiredStates` at that artifact for the importing host. The
+`host-agent` artifact must travel inside a universal package: a bare
+`host-agent` zip dropped into the import folder is rejected as an unsupported
+import file. This makes the file-drop import path self-contained: a universal
+package with a new HostAgent zip can be dropped into the import folder and the
+local HostAgent will prepare the versioned replacement service on its next
+cycles.
 
 The HostAgent-first package builder emits a normal bootstrap HostAgent zip for
 first install and a standard `host-agent` artifact package for later
@@ -1531,18 +1548,66 @@ Sentinel prefix configuration, a read-only process check, and manual recovery.
 - **Recovery:** Do **not** bypass this check by editing the database or deleting
   the existing artifact row. The correct fix is to bump the component version in
   `omp-components.json`, rebuild the universal package, and import the new package.
-  1. Find the failed package and the error text:
+  1. Find the failed package and the error text. The archive name carries
+     a UTC timestamp prefix; the reason is appended as `.error.txt` to the
+     full archived name:
      ```text
-     <omp-root>\ArtifactImports\failed\<package-name>.zip
-     <omp-root>\ArtifactImports\failed\<package-name>.zip.error.txt
+     <omp-root>\ArtifactImports\failed\<yyyyMMdd-HHmmss-fff>-<package-name>.zip
+     <omp-root>\ArtifactImports\failed\<yyyyMMdd-HHmmss-fff>-<package-name>.zip.error.txt
      ```
   2. Read the error file to confirm the identity and hash mismatch.
   3. Update the relevant component version in `omp-components.json`, run the build
      scripts, and drop the new universal package into the import folder.
 - **Verification:** The new package is moved to `processed/` and a row appears in
   `omp.Artifacts` with the bumped `Version`, the same `AppId`, `PackageType`, and
-  `TargetName`, and the new `Sha256`. The desired app instances that reference that
-  artifact are updated on the next HostAgent cycle.
+  `TargetName`, and the new `Sha256`. The desired app instance pointers move to
+  the new artifact during the import itself
+  (`ApplyImportedArtifactToMatchingApplicationsAsync`, called from
+  `ImportArtifactPackageAsync`); provisioning and rollout of the new binaries
+  follow later in the same HostAgent cycle, which runs the import first and
+  then the web and service app deployments — unless `MaxArtifactsPerCycle`
+  moves the rest to later cycles.
+
+### What `failed/` and `processed/` mean after an import
+
+- **Symptom:** A package sits in `failed/` (or in `processed/`) and it is
+  unclear what was applied and whether re-importing is safe.
+- **Cause:** A package lands in `failed/` when at least one of its items
+  failed or the package itself could not be read — for example a non-universal
+  zip, an unreadable manifest, or a version conflict. The reason is written to
+  the `.error.txt` file beside the timestamp-prefixed archive copy.
+- **What already happened:** Items that succeeded were already imported, with
+  their desired-state pointers moved, before the package was archived.
+  Re-importing the same package processes every item again: identical
+  artifacts are skipped as content, but the pointer auto-apply runs for them
+  again and module definition SQL can run. That is still safe — nothing is
+  stored twice. A pointer moves only when it is empty or points at an older
+  version, and only the newest compatible artifact per app slot in the package
+  is applied; the rest are kept as historical packages.
+- **Deferred definition SQL:** When an artifact package of a module in the
+  package fails, that module's definition is stored but its SQL is normally
+  deferred until an import where every artifact of the module imports cleanly
+  (the `omp_core` platform definition is the exception: its repairs run
+  first). A package in `failed/` can therefore leave a module with new
+  artifacts but without its new SQL.
+- **What `processed/` does not mean:** `processed/` means no item failed, not
+  that every item was imported. Items incompatible with the installed module
+  definition, and items of an unsupported kind, are reported as skipped. The
+  per-import counts are in the HostAgent log line "Imported universal module
+  package from HostAgent import folder" (Imported/Skipped/Failed). It also
+  says nothing about the rollout: provisioning and deployment run later in
+  the cycle — or in a later cycle when `MaxArtifactsPerCycle` caps the page —
+  and a web app refused by the configuration continuity gate is left on its
+  currently deployed version and evaluated again on every cycle. That
+  re-evaluation does not depend on the previous deployment state
+  (`GetDesiredWebAppDeploymentsAsync` does not filter on it), so it also
+  applies after a takeover, when the new HostAgent runs the same cycle.
+- **Verification:** If the cause is in the installation, fix it and import the
+  same package again. If the cause is inside the package — for example a
+  version conflict — bump the version, rebuild, and import the new package
+  (see "Same-version / different-content import failure" above). Confirm the
+  rollout separately through `omp.HostAppDeploymentStates` and the deployed
+  apps, not through the archive folder.
 
 ### Load-balanced DataProtection key check
 
