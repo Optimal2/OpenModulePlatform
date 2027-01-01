@@ -48,8 +48,19 @@ Describe 'CMD wrapper process safety' {
         Mock Assert-CmdCommandLineLength { param($CommandLine) $script:measuredCommandLine = $CommandLine }
         . $preflight
         $stdout = Join-Path $TestDrive 'command-line.txt'
-        $process = Start-Process -FilePath $cmdExePath -ArgumentList $cmdArguments -WindowStyle Hidden -RedirectStandardOutput $stdout -PassThru -Wait
-        try { $process.ExitCode | Should -Be 0 }
+        $process = Start-Process -FilePath $cmdExePath -ArgumentList $cmdArguments -WindowStyle Hidden -RedirectStandardOutput $stdout -PassThru
+        try {
+            # Windows PowerShell 5.1 reports ExitCode only for a process whose handle was
+            # obtained while it was still running: reading it after -Wait lets a
+            # fast cmd.exe exit first and the property reads back $null (measured
+            # 30/30 when the first handle touch is delayed past the exit, 0/30
+            # when it happens here; same shape as test-cmd-wrappers.ps1 and the
+            # ModuleSqlGuard suite). Cache the handle before waiting so the exit
+            # code survives on both engines.
+            $null = $process.Handle
+            $process.WaitForExit()
+            $process.ExitCode | Should -Be 0
+        }
         finally { $process.Dispose() }
         # Delimit the expansion: echo also prints the trailing space that 5.1
         # adds to its own invocation, outside the closing bracket. Preserve the

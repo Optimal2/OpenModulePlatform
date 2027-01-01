@@ -108,27 +108,34 @@ Describe 'HostAgent runtime identity diagnostics' {
 
     Context 'run-once cycle' {
         BeforeAll {
-            # The function starts 'dotnet' when only the dll exists. Its arguments
-            # pass through Format-Argument, which here points dotnet at a project
-            # that prints far more than a pipe buffer holds.
+            # The function starts the exe directly when it exists. Its arguments
+            # pass through Format-Argument, which here points a copy of cmd.exe
+            # at a loop that prints far more than a pipe buffer holds (about
+            # 32 KB against a ~4 KB buffer, measured): a blocked drain still
+            # hangs it. A dotnet MSBuild project did this before, but dotnet
+            # startup scales from seconds idle to ~50 s on two loaded CPUs and
+            # past the 90 s limit on a contended hub (measured); cmd.exe starts
+            # in milliseconds, so the timeout keeps catching a real hang
+            # instead of a slow tool start.
             function Format-Argument {
                 param([string]$Argument)
-                if ($Argument.EndsWith('.dll')) { return 'msbuild noisy.proj -nologo -v:m -nr:false -tl:off' }
+                if ($Argument -eq '--run-once') {
+                    return '/d /c for /l %i in (1,1,150) do @echo line %i ' + ('x' * 200) + ' & @echo output complete'
+                }
                 return ''
             }
 
             $basePath = Join-Path $TestDrive 'hostagent'
             $null = New-Item -ItemType Directory -Path $basePath -Force
-            [System.IO.File]::WriteAllText((Join-Path $basePath 'OpenModulePlatform.HostAgent.WindowsService.dll'), '')
-            $filler = 'x' * 200
-            $messages = 1..500 | ForEach-Object { "<Message Importance=`"high`" Text=`"line $_ $filler`" />" }
-            [System.IO.File]::WriteAllText((Join-Path $basePath 'noisy.proj'),
-                ('<Project DefaultTargets="Noise"><Target Name="Noise">' + ($messages -join '') +
-                '<Message Importance="high" Text="output complete" /></Target></Project>'))
+            Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\cmd.exe') -Destination (Join-Path $basePath 'OpenModulePlatform.HostAgent.WindowsService.exe')
         }
 
         It 'lets a process with much console output finish and returns all of it' {
-            $result = Invoke-HostAgentRunOnce -BasePath $basePath -ServiceName 'sample' -TimeoutSeconds 90
+            # 240 s is about twice the slowest true drain measured under the
+            # prescribed loaded shape (125 s for the earlier 115 KB workload on
+            # two contended CPUs; the 150-line workload usually drains in well
+            # under a minute but its scheduling tail is load-, not volume-bound).
+            $result = Invoke-HostAgentRunOnce -BasePath $basePath -ServiceName 'sample' -TimeoutSeconds 240
 
             $result.TimedOut | Should -BeFalse
             $result.ExitCode | Should -Be 0
