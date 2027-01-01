@@ -197,8 +197,9 @@ try {
     }
 
     # Refuse before anything is changed when a recorded old artifact no longer exists.
-    # With -Apply the check runs inside the transaction, so a concurrent delete
-    # cannot slip between the check and the restore.
+    # With -Apply the check runs in the restore's transaction, but READ COMMITTED
+    # does not stop a concurrent delete between the two. The foreign key from each
+    # pointer column to omp.Artifacts then fails the UPDATE, and everything rolls back.
     $wantedOldIds = @()
     foreach ($move in $restores) {
         $oldId = Convert-ArtifactId -Value $move.oldArtifactId

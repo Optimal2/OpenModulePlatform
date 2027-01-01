@@ -354,6 +354,32 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
             "The missing store content was restored.");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConfigurationCarriedWithoutPointerMove_StillWritesReceipt(bool pointerMoveFails)
+    {
+        // The configuration carry commits before the pointers move. When no pointer
+        // moves afterwards, or the move fails, the carried rows are still a write.
+        _settings.ArtifactZipImport.PreflightMode = "Off";
+        SeedResolvingAppAndSlot();
+
+        WriteArtifactOnlyPackage(("sample__sample_app__web-app__site__1.0.0.zip", "carried-content"));
+        await Scan();
+        Assert.Single(ProcessedFiles(), file => file.EndsWith(".zip", StringComparison.Ordinal));
+        ClearArchives();
+
+        _repository.ConfigurationRowsCarried = 1;
+        _repository.ThrowOnPointerMove = pointerMoveFails;
+        WriteArtifactOnlyPackage(("sample__sample_app__web-app__site__1.0.0.zip", "carried-content"));
+        await Scan();
+
+        var archived = Assert.Single(
+            pointerMoveFails ? FailedFiles() : ProcessedFiles(),
+            file => file.EndsWith(".zip", StringComparison.Ordinal));
+        Assert.True(File.Exists(archived + ".receipt.json"), "Carried configuration rows are a write and must leave a receipt.");
+    }
+
     [Fact]
     public async Task DesiredStateOnlyChange_StillWritesReceipt()
     {
@@ -402,6 +428,28 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
             _logger.Messages,
             message => message.Contains("not measured", StringComparison.OrdinalIgnoreCase));
         Assert.Contains("SqlException", notice, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Block_AdoptedExistingStoreContent_SkipsIdenticalContentDuplicateCheck()
+    {
+        // A5: when the artifact folder already holds identical content, the import
+        // adopts it and skips the identical-content-under-another-component check,
+        // so the preflight must do the same instead of blocking the package.
+        _settings.ArtifactZipImport.PreflightMode = "Block";
+        SeedResolvingAppAndSlot();
+        SeedStoreWithIdenticalContent("adopted-content");
+        _repository.ShaDuplicate = sha => new ArtifactZipImportDuplicateInfo(
+            9, 8, "other_app", "0.5.0", "web-app", "site", "other/path", sha);
+
+        WritePackage(
+            definitionVersion: "1.0.0",
+            artifacts: [("sample__sample_app__web-app__site__1.0.0.zip", "adopted-content")]);
+
+        await Scan();
+
+        Assert.Single(ProcessedFiles(), file => file.EndsWith(".zip", StringComparison.Ordinal));
+        Assert.Empty(FailedFiles());
     }
 
     [Fact]
@@ -589,6 +637,47 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
         // No installed definition: the package definition is fresh, so the import stores
         // and applies it instead of reporting a same-version conflict.
         _repository.AppliedDefinitionVersion = null;
+    }
+
+    private void SeedStoreWithIdenticalContent(string content)
+    {
+        // The default relative path for target "site", web-app 1.0.0 is site/web/1.0.0.
+        var finalPath = Path.Join(_settings.CentralArtifactRoot, "site", "web", "1.0.0");
+        var zipPath = Path.Join(_root, $"seed-{Guid.NewGuid():N}.zip");
+        File.WriteAllBytes(zipPath, BuildArtifactZip(content));
+        var stagingPath = Path.Join(_root, $"seed-staging-{Guid.NewGuid():N}");
+        try
+        {
+            var extracted = new ArtifactPackageExtractor().Extract(zipPath, stagingPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(finalPath)!);
+            if (Directory.Exists(finalPath))
+            {
+                Directory.Delete(finalPath, recursive: true);
+            }
+
+            Directory.Move(extracted.ArtifactContentPath, finalPath);
+        }
+        finally
+        {
+            try
+            {
+                File.Delete(zipPath);
+            }
+            catch (IOException)
+            {
+            }
+
+            try
+            {
+                if (Directory.Exists(stagingPath))
+                {
+                    Directory.Delete(stagingPath, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+        }
     }
 
     private async Task<(string ArchiveFolder, int Registrations, int Moves)> ImportWithModeAsync(string mode, string root)
@@ -819,8 +908,10 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
                 .Select(static a => new ArtifactZipImportDuplicateInfo(a.ArtifactId, a.AppId, "app", a.Version, a.PackageType, a.TargetName, a.RelativePath, a.Sha256))
                 .FirstOrDefault());
 
+        public Func<string, ArtifactZipImportDuplicateInfo?> ShaDuplicate { get; set; } = _ => null;
+
         public Task<ArtifactZipImportDuplicateInfo?> FindImportedArtifactBySha256Async(string sha256, int appId, string packageType, CancellationToken ct)
-            => Task.FromResult<ArtifactZipImportDuplicateInfo?>(null);
+            => Task.FromResult(ShaDuplicate(sha256));
 
         public Task UpdateImportedArtifactMetadataAsync(int artifactId, string relativePath, string sha256, CancellationToken ct)
             => Task.CompletedTask;
@@ -861,8 +952,17 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
         public Task<ArtifactPointerMoveBatch> ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(int artifactId, CancellationToken ct, ICollection<ArtifactPointerMove>? committedMoves)
             => ApplyWithMovesAsync(artifactId, ct, committedMoves);
 
+        public int ConfigurationRowsCarried { get; set; }
+
+        public bool ThrowOnPointerMove { get; set; }
+
         private Task<ArtifactPointerMoveBatch> ApplyWithMovesAsync(int artifactId, CancellationToken ct, ICollection<ArtifactPointerMove>? committedMoves)
         {
+            if (ThrowOnPointerMove)
+            {
+                throw new InvalidOperationException("Simulated pointer move failure after the configuration carry.");
+            }
+
             var moves = new List<ArtifactPointerMove>();
             var drained = 0;
             while (_queuedMoves.Count > 0)
@@ -874,8 +974,8 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
             }
 
             return Task.FromResult(committedMoves is null
-                ? new ArtifactPointerMoveBatch(0, drained, 0, 0, null, moves)
-                : new ArtifactPointerMoveBatch(0, drained, 0, 0, null, []));
+                ? new ArtifactPointerMoveBatch(0, drained, 0, ConfigurationRowsCarried, null, moves)
+                : new ArtifactPointerMoveBatch(0, drained, 0, ConfigurationRowsCarried, null, []));
         }
 
         public Task<int> ApplyImportedHostAgentArtifactToCurrentHostAsync(int artifactId, string hostKey, string? serviceNamePrefix, string? installRoot, CancellationToken ct)
@@ -1032,10 +1132,10 @@ public sealed class ArtifactImportPreflightReceiptTests : IDisposable
         public Task<(int CreatedCount, int UpdatedCount, int SkippedCount, int PermissionRowCount)> SaveImportedDashboardWidgetsAsync(PortableDashboardWidgetPackage input, CancellationToken ct)
             => Task.FromResult((0, 0, 0, 0));
 
-        public Task RecordDashboardWidgetImportFindingsAsync(IReadOnlyCollection<string> importedWidgetKeys, IReadOnlyCollection<PortableDashboardWidgetSkip> skippedWidgets, string sourceName, CancellationToken ct)
-            => Task.CompletedTask;
+        public Task<int> RecordDashboardWidgetImportFindingsAsync(IReadOnlyCollection<string> importedWidgetKeys, IReadOnlyCollection<PortableDashboardWidgetSkip> skippedWidgets, string sourceName, CancellationToken ct)
+            => Task.FromResult(0);
 
-        public Task<(int DataDocumentCount, int InsertedBinaryDataCount, int ReusedBinaryDataCount)> SaveImportedWidgetRuntimeDataAsync(PortableWidgetRuntimeDataPackage input, CancellationToken ct)
-            => Task.FromResult((0, 0, 0));
+        public Task<(int DataDocumentCount, int InsertedBinaryDataCount, int ReusedBinaryDataCount, int EnabledStateUpdatedCount)> SaveImportedWidgetRuntimeDataAsync(PortableWidgetRuntimeDataPackage input, CancellationToken ct)
+            => Task.FromResult((0, 0, 0, 0));
     }
 }

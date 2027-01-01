@@ -1258,6 +1258,12 @@ public sealed class ArtifactZipImportService
                                 existingContentHash,
                                 contentHash));
                     }
+
+                    // The import adopts identical store content and skips the
+                    // identical-content-under-another-component check in that case
+                    // (adoptedExistingContent), so the preflight must skip it too:
+                    // identical content here is never a finding.
+                    return null;
                 }
 
                 if (app is not null)
@@ -1763,6 +1769,12 @@ public sealed class ArtifactZipImportService
                             definitionResult.ModuleKey,
                             cancellationToken,
                             pointerMoves);
+                        if (reapplied.ConfigurationRowsCarried > 0)
+                        {
+                            // Carried configuration rows are a write even when no pointer moved.
+                            writeTracker.MarkWrote();
+                        }
+
                         if (reapplied.TemplateAppRowsUpdated + reapplied.AppInstanceRowsUpdated + reapplied.WorkerInstanceRowsUpdated > 0)
                         {
                             reappliedNote = $" Artifact pointers filled after SQL: {reapplied.TemplateAppRowsUpdated} template, "
@@ -1790,6 +1802,9 @@ public sealed class ArtifactZipImportService
                     }
                     catch (Exception ex) when (IsExpectedImportFailure(ex))
                     {
+                        // The configuration carry commits before the pointers move, so a
+                        // failure here may still have written.
+                        writeTracker.MarkWrote();
                         reappliedNote = $" Artifact pointer re-apply after SQL failed: {ex.Message} The next import repeats it.";
                         _logger.LogWarning(
                             ex,
@@ -2135,7 +2150,7 @@ public sealed class ArtifactZipImportService
             // Package keys survive version upgrades; extraction paths and package versions do not.
             // Keep the full relative path so equal basenames in separate folders stay separate.
             var sourceName = JsonSerializer.Serialize(new[] { packageIdentity, item.Path.Replace('\\', '/') });
-            await RecordDashboardWidgetImportFindingsAsync(widgets, sourceName, cancellationToken);
+            await RecordDashboardWidgetImportFindingsAsync(widgets, sourceName, cancellationToken, writeTracker);
             return new UniversalHostAgentImportItemResult(
                 "dashboard-widget",
                 item.Path,
@@ -2158,15 +2173,19 @@ public sealed class ArtifactZipImportService
     private async Task RecordDashboardWidgetImportFindingsAsync(
         PortableDashboardWidgetPackage widgets,
         string sourceName,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ImportWriteTracker? writeTracker = null)
     {
         try
         {
-            await _repository.RecordDashboardWidgetImportFindingsAsync(
+            if (await _repository.RecordDashboardWidgetImportFindingsAsync(
                 widgets.Widgets.Select(static widget => widget.WidgetKey).ToArray(),
                 widgets.SkippedWidgets,
                 sourceName,
-                cancellationToken);
+                cancellationToken) > 0)
+            {
+                writeTracker?.MarkWrote();
+            }
         }
         catch (Exception ex) when (IsExpectedImportFailure(ex))
         {
@@ -2209,7 +2228,14 @@ public sealed class ArtifactZipImportService
             var reader = new WidgetRuntimeDataPackageReader();
             var package = reader.Read(item.ExtractedPath);
             var result = await _repository.SaveImportedWidgetRuntimeDataAsync(package, cancellationToken);
-            writeTracker.MarkWrote();
+            // A reused binary with an unchanged enabled state changes nothing: the
+            // UPDATE guard (is_enabled <> @is_enabled) matches zero rows. Data
+            // documents always upsert (MERGE refreshes updated_at), inserts always
+            // write, and a flipped enabled state writes, so only those mark.
+            if (result.DataDocumentCount + result.InsertedBinaryDataCount + result.EnabledStateUpdatedCount > 0)
+            {
+                writeTracker.MarkWrote();
+            }
             return new UniversalHostAgentImportItemResult(
                 "widget-data",
                 item.Path,
@@ -2458,6 +2484,7 @@ public sealed class ArtifactZipImportService
                 cancellationToken, count => attemptedPortalEntries = count);
             if (addedPortalEntries > 0)
             {
+                writeTracker.MarkWrote();
                 _logger.LogInformation(
                     "Added {Count} missing Portal app home entries after importing module '{ModuleKey}'.",
                     addedPortalEntries, definition.ModuleKey);
@@ -2467,6 +2494,9 @@ public sealed class ArtifactZipImportService
         {
             // Definition SQL already committed. Keep the import successful and let
             // the caller fill artifact pointers even if this reconciliation failed.
+            // No mark here: the sync runs its probe, count and MERGE in one
+            // transaction (PortalAppEntrySync.InsertMissingAsync), so a throw rolls
+            // everything back and nothing was committed.
             _logger.LogWarning(
                 ex,
                 "Portal entry sync failed after module-definition SQL; the definition SQL itself succeeded. Module={ModuleKey}, AttemptedEntries={AttemptedEntries}. The next import retries it.",
@@ -2678,12 +2708,31 @@ public sealed class ArtifactZipImportService
                         }
                     }
 
-                    var existingApplication = applyToMatchingApplications
-                        ? await _repository.ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(
-                            existingIdentity.ArtifactId,
-                            cancellationToken,
-                            pointerMoves)
-                        : new ArtifactPointerMoveBatch(0, 0, 0, 0, null, []);
+                    var existingApplication = new ArtifactPointerMoveBatch(0, 0, 0, 0, null, []);
+                    if (applyToMatchingApplications)
+                    {
+                        try
+                        {
+                            existingApplication = await _repository.ApplyImportedArtifactToMatchingApplicationsWithMovesAsync(
+                                existingIdentity.ArtifactId,
+                                cancellationToken,
+                                pointerMoves);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            // The configuration carry commits before the pointers move, so a
+                            // failure here may still have written. Mark and rethrow.
+                            writeTracker?.MarkWrote();
+                            throw;
+                        }
+
+                        if (existingApplication.ConfigurationRowsCarried > 0)
+                        {
+                            // Carried configuration rows are a write even when no pointer moved.
+                            writeTracker?.MarkWrote();
+                        }
+                    }
+
                     if (!string.IsNullOrWhiteSpace(existingApplication.ConfigurationCarryMessage))
                     {
                         _logger.LogInformation(

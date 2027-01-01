@@ -160,6 +160,153 @@ public sealed class UniversalPackageImportOutcomeTests : IDisposable
         Assert.Empty(FailedFiles());
     }
 
+    [Fact]
+    public async Task PortalEntries_AddedBySecondImport_StillWriteReceipt()
+    {
+        // A1: the Portal home-entry sync inserts rows outside every other write
+        // gate, so its insertions must mark the import or the receipt goes missing.
+        // The first import stores the definition (its own mark); the second one is
+        // otherwise write-free, isolating the portal sync.
+        _repository.AppliedVersion = "9.0.0";
+        _repository.PendingScripts.Clear();
+        WritePackage();
+        await Scan();
+        Assert.Single(ProcessedFiles());
+        ClearArchives();
+
+        _repository.PortalEntriesResult = 2;
+        WritePackage();
+        await Scan();
+
+        var archived = Assert.Single(ProcessedFiles());
+        Assert.True(File.Exists(archived + ".receipt.json"), "Added Portal entries are a write and must leave a receipt.");
+    }
+
+    [Fact]
+    public async Task PortalEntries_NothingAdded_WritesNoReceipt()
+    {
+        _repository.AppliedVersion = "9.0.0";
+        _repository.PendingScripts.Clear();
+        WritePackage();
+        await Scan();
+        Assert.Single(ProcessedFiles());
+        ClearArchives();
+
+        _repository.PortalEntriesResult = 0;
+        WritePackage();
+        await Scan();
+
+        Assert.Single(ProcessedFiles());
+        Assert.Empty(Directory.GetFiles(_settings.ArtifactZipImport.ResolveProcessedPath(), "*.receipt.json"));
+    }
+
+    [Fact]
+    public async Task PortalEntries_Throw_WritesNoReceipt()
+    {
+        // A1: the sync runs its probe, count and MERGE in one transaction, so a
+        // throw rolls everything back: nothing was committed, no mark, no receipt.
+        _repository.AppliedVersion = "9.0.0";
+        _repository.PendingScripts.Clear();
+        WritePackage();
+        await Scan();
+        Assert.Single(ProcessedFiles());
+        ClearArchives();
+
+        _repository.PortalEntriesException = new InvalidOperationException("Simulated portal sync failure.");
+        WritePackage();
+        await Scan();
+
+        Assert.Single(ProcessedFiles());
+        Assert.Empty(Directory.GetFiles(_settings.ArtifactZipImport.ResolveProcessedPath(), "*.receipt.json"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReapplyAfterSql_CarriedConfigurationWithoutMove_StillWritesReceipt(bool pointerMoveFails)
+    {
+        // The re-apply after the definition SQL carries configuration rows in their own
+        // commit before it moves pointers; its failure is reported on the item only.
+        _repository.AppliedVersion = "9.0.0";
+        _repository.PendingScripts.Clear();
+        WritePackage();
+        await Scan();
+        Assert.Single(ProcessedFiles());
+        ClearArchives();
+
+        _repository.ReapplyConfigurationRowsCarried = 1;
+        _repository.ReapplyException = pointerMoveFails
+            ? new InvalidOperationException("Simulated pointer move failure after the configuration carry.")
+            : null;
+        WritePackage();
+        await Scan();
+
+        var archived = Assert.Single(ProcessedFiles());
+        Assert.True(File.Exists(archived + ".receipt.json"), "Carried configuration rows are a write and must leave a receipt.");
+    }
+
+    [Fact]
+    public async Task WidgetRuntimeData_NothingChanged_WritesNoReceipt()
+    {
+        // A3: a binary-only package whose rows already exist with the same enabled
+        // state changes nothing, so the import must not leave a receipt.
+        _repository.WidgetRuntimeDataResult = (0, 0, 3, 0);
+        WriteWidgetDataPackage();
+
+        await Scan();
+
+        Assert.Single(ProcessedFiles());
+        Assert.Empty(Directory.GetFiles(_settings.ArtifactZipImport.ResolveProcessedPath(), "*.receipt.json"));
+    }
+
+    [Fact]
+    public async Task WidgetRuntimeData_EmptyResult_WritesNoReceipt()
+    {
+        _repository.WidgetRuntimeDataResult = (0, 0, 0, 0);
+        WriteWidgetDataPackage();
+
+        await Scan();
+
+        Assert.Single(ProcessedFiles());
+        Assert.Empty(Directory.GetFiles(_settings.ArtifactZipImport.ResolveProcessedPath(), "*.receipt.json"));
+    }
+
+    [Fact]
+    public async Task WidgetRuntimeData_InsertedBinary_WritesReceipt()
+    {
+        _repository.WidgetRuntimeDataResult = (0, 1, 0, 0);
+        WriteWidgetDataPackage();
+
+        await Scan();
+
+        var archived = Assert.Single(ProcessedFiles());
+        Assert.True(File.Exists(archived + ".receipt.json"), "An inserted binary row is a write and must leave a receipt.");
+    }
+
+    [Fact]
+    public async Task WidgetRuntimeData_EnabledStateFlipped_WritesReceipt()
+    {
+        _repository.WidgetRuntimeDataResult = (0, 0, 2, 1);
+        WriteWidgetDataPackage();
+
+        await Scan();
+
+        var archived = Assert.Single(ProcessedFiles());
+        Assert.True(File.Exists(archived + ".receipt.json"), "A flipped binary enabled state is a write and must leave a receipt.");
+    }
+
+    [Fact]
+    public async Task WidgetRuntimeData_DataDocument_WritesReceipt()
+    {
+        _repository.WidgetRuntimeDataResult = (1, 0, 0, 0);
+        WriteWidgetDataPackage();
+
+        await Scan();
+
+        var archived = Assert.Single(ProcessedFiles());
+        Assert.True(File.Exists(archived + ".receipt.json"), "An upserted data document is a write and must leave a receipt.");
+    }
+
     private Task<bool> Scan() => _service.ImportFilesAsync(_settings, CancellationToken.None);
 
     // Archived packages only: the import receipt (.receipt.json) lands beside the
@@ -197,6 +344,52 @@ public sealed class UniversalPackageImportOutcomeTests : IDisposable
         writer.Write(text);
     }
 
+    private void ClearArchives()
+    {
+        foreach (var directory in new[]
+            {
+                _settings.ArtifactZipImport.ResolveProcessedPath(),
+                _settings.ArtifactZipImport.ResolveFailedPath()
+            })
+        {
+            if (Directory.Exists(directory))
+            {
+                foreach (var file in Directory.GetFiles(directory))
+                {
+                    File.Delete(file);
+                }
+            }
+        }
+    }
+
+    private void WriteWidgetDataPackage()
+    {
+        var path = Path.Join(_settings.ArtifactZipImport.ImportPath, "package.zip");
+        using (var stream = File.Create(path))
+        using (var archive = new ZipArchive(stream, ZipArchiveMode.Create))
+        {
+            WriteEntry(archive, "omp-universal-package.json", """{ "formatVersion": 1, "items": [] }""");
+            using var buffer = new MemoryStream();
+            using (var inner = new ZipArchive(buffer, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                WriteEntry(
+                    inner,
+                    "omp-widget-runtime-data.json",
+                    """{ "formatVersion": 1, "data": [ { "widgetKey": "example:valid", "dataKey": "state", "jsonData": {} } ] }""");
+            }
+
+            WriteEntry(archive, "widget-data/example.widgetsdata.zip", buffer.ToArray());
+        }
+
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddSeconds(-100));
+    }
+
+    private static void WriteEntry(ZipArchive archive, string name, byte[] bytes)
+    {
+        using var target = archive.CreateEntry(name).Open();
+        target.Write(bytes, 0, bytes.Length);
+    }
+
     private sealed class RecordingLogger : ILogger<ArtifactZipImportService>
     {
         public List<string> Messages { get; } = [];
@@ -219,11 +412,19 @@ public sealed class UniversalPackageImportOutcomeTests : IDisposable
         public HashSet<string> PendingScripts { get; } = new(StringComparer.OrdinalIgnoreCase) { "setup" };
         public bool PointersApplied { get; private set; }
 
+        public Dictionary<(string ModuleKey, string Version), string> DefinitionShas { get; } = new();
+
         public Task<ModuleDefinitionSaveResult> SaveImportedModuleDefinitionAsync(ModuleDefinitionImportDocument input, bool replaceExisting, CancellationToken ct)
         {
             SaveCalls++;
             OnSaveDefinition?.Invoke();
-            return Task.FromResult(new ModuleDefinitionSaveResult(1, Created: true, Replaced: false, WasIdentical: false));
+            var hadExisting = DefinitionShas.TryGetValue((input.ModuleKey, input.DefinitionVersion), out var existing);
+            // The real repository reports an identical re-save as WasIdentical, which is
+            // what lets a later write-free step surface as a missing receipt.
+            var wasIdentical = hadExisting
+                && string.Equals(existing, input.DefinitionSha256, StringComparison.OrdinalIgnoreCase);
+            DefinitionShas[(input.ModuleKey, input.DefinitionVersion)] = input.DefinitionSha256;
+            return Task.FromResult(new ModuleDefinitionSaveResult(1, Created: !hadExisting, Replaced: false, WasIdentical: wasIdentical));
         }
 
         public Task<string?> GetAppliedModuleDefinitionVersionAsync(string moduleKey, CancellationToken ct)
@@ -256,8 +457,20 @@ public sealed class UniversalPackageImportOutcomeTests : IDisposable
         public Task<IReadOnlyList<string>> GetPendingDefinitionScriptsAsync(int documentId, SqlConnection conn, CancellationToken ct)
             => Task.FromResult<IReadOnlyList<string>>(PendingScripts.ToArray());
 
+        public int PortalEntriesResult { get; set; }
+
+        public Exception? PortalEntriesException { get; set; }
+
         public Task<int> InsertMissingPortalAppEntriesAsync(CancellationToken ct, Action<int>? onAttempt = null)
-            => Task.FromResult(0);
+        {
+            if (PortalEntriesException is not null)
+            {
+                throw PortalEntriesException;
+            }
+
+            onAttempt?.Invoke(PortalEntriesResult);
+            return Task.FromResult(PortalEntriesResult);
+        }
 
         public async Task<(int TemplateAppRowsUpdated, int AppInstanceRowsUpdated, int WorkerInstanceRowsUpdated, int ConfigurationRowsCarried, string? ConfigurationCarryMessage)> ApplyLatestModuleArtifactsAsync(string moduleKey, CancellationToken ct)
         {
@@ -265,10 +478,19 @@ public sealed class UniversalPackageImportOutcomeTests : IDisposable
             return (batch.TemplateAppRowsUpdated, batch.AppInstanceRowsUpdated, batch.WorkerInstanceRowsUpdated, batch.ConfigurationRowsCarried, batch.ConfigurationCarryMessage);
         }
 
+        public int ReapplyConfigurationRowsCarried { get; set; }
+
+        public Exception? ReapplyException { get; set; }
+
         public Task<ArtifactPointerMoveBatch> ApplyLatestModuleArtifactsWithMovesAsync(string moduleKey, CancellationToken ct)
         {
             PointersApplied = true;
-            return Task.FromResult(new ArtifactPointerMoveBatch(0, 0, 0, 0, null, []));
+            if (ReapplyException is not null)
+            {
+                throw ReapplyException;
+            }
+
+            return Task.FromResult(new ArtifactPointerMoveBatch(0, 0, 0, ReapplyConfigurationRowsCarried, null, []));
         }
 
         public async Task<ArtifactPointerMoveBatch> ApplyLatestModuleArtifactsWithMovesAsync(string moduleKey, CancellationToken ct, ICollection<ArtifactPointerMove>? committedMoves)
@@ -367,11 +589,13 @@ public sealed class UniversalPackageImportOutcomeTests : IDisposable
         public Task<(int CreatedCount, int UpdatedCount, int SkippedCount, int PermissionRowCount)> SaveImportedDashboardWidgetsAsync(PortableDashboardWidgetPackage input, CancellationToken ct)
             => throw Unused();
 
-        public Task RecordDashboardWidgetImportFindingsAsync(IReadOnlyCollection<string> importedWidgetKeys, IReadOnlyCollection<PortableDashboardWidgetSkip> skippedWidgets, string sourceName, CancellationToken ct)
+        public Task<int> RecordDashboardWidgetImportFindingsAsync(IReadOnlyCollection<string> importedWidgetKeys, IReadOnlyCollection<PortableDashboardWidgetSkip> skippedWidgets, string sourceName, CancellationToken ct)
             => throw Unused();
 
-        public Task<(int DataDocumentCount, int InsertedBinaryDataCount, int ReusedBinaryDataCount)> SaveImportedWidgetRuntimeDataAsync(PortableWidgetRuntimeDataPackage input, CancellationToken ct)
-            => throw Unused();
+        public (int DataDocumentCount, int InsertedBinaryDataCount, int ReusedBinaryDataCount, int EnabledStateUpdatedCount) WidgetRuntimeDataResult { get; set; }
+
+        public Task<(int DataDocumentCount, int InsertedBinaryDataCount, int ReusedBinaryDataCount, int EnabledStateUpdatedCount)> SaveImportedWidgetRuntimeDataAsync(PortableWidgetRuntimeDataPackage input, CancellationToken ct)
+            => Task.FromResult(WidgetRuntimeDataResult);
 
         private static NotSupportedException Unused() => new("Not used by a package that carries one module definition.");
     }

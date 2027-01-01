@@ -32,7 +32,9 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   table, row id, and old and new artifact id and version; the receipt holds
   identifiers, versions and statuses only and prunes with its package. A write
   counts even when no pointer moved: restored store content, a desired-state-only
-  change, and a partial write before a later failure still leave a receipt.
+  change, added Portal home entries, maintenance findings for widgets, carried
+  configuration rows, and a partial write before a later failure still leave a
+  receipt. Reused widget binary data that changed nothing does not.
   `scripts/deployment/Restore-OmpArtifactPointers.ps1` restores pointers from
   a receipt (whole plan first without `-Apply`, one transaction with it),
   restoring the first old value when the current value equals the last new
@@ -40,6 +42,10 @@ The format is inspired by Keep a Changelog and the project follows semantic vers
   pointers that have moved again alone. The script runs in Windows PowerShell
   5.1 as well as pwsh. Cancelled imports keep the package in place and
   name the moves already made in the log.
+- **HostAgent import of widget binary data.** Inserting a new binary row failed
+  with `Must declare the scalar variable "@file_name"`; the file name and content
+  type are now passed. The preflight also accepts identical content that is
+  already in the artifact store, as the import does.
 - **Backup notice before folder imports.** Before the first write HostAgent
   reads the latest FULL backup finish time from `msdb`, warns when it is older
   than 24 hours or missing, and records `not measured` when the history cannot

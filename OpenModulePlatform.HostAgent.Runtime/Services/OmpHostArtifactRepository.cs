@@ -1039,7 +1039,7 @@ WHERE OverlayKey = @overlayKey
         }
     }
 
-    public async Task<(int DataDocumentCount, int InsertedBinaryDataCount, int ReusedBinaryDataCount)> SaveImportedWidgetRuntimeDataAsync(
+    public async Task<(int DataDocumentCount, int InsertedBinaryDataCount, int ReusedBinaryDataCount, int EnabledStateUpdatedCount)> SaveImportedWidgetRuntimeDataAsync(
         PortableWidgetRuntimeDataPackage input,
         CancellationToken ct)
     {
@@ -1053,6 +1053,7 @@ WHERE OverlayKey = @overlayKey
 
             var insertedBinaryRows = 0;
             var reusedBinaryRows = 0;
+            var enabledStateUpdatedRows = 0;
             var binaryIdMap = new Dictionary<long, long>();
             var binaryHashMap = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
             foreach (var binary in input.BinaryData)
@@ -1061,7 +1062,7 @@ WHERE OverlayKey = @overlayKey
                 if (targetId.HasValue)
                 {
                     reusedBinaryRows++;
-                    await UpdateWidgetRuntimeBinaryDataEnabledStateAsync(conn, tx, targetId.Value, binary.IsEnabled, ct);
+                    enabledStateUpdatedRows += await UpdateWidgetRuntimeBinaryDataEnabledStateAsync(conn, tx, targetId.Value, binary.IsEnabled, ct);
                 }
                 else
                 {
@@ -1088,7 +1089,7 @@ WHERE OverlayKey = @overlayKey
             }
 
             await tx.CommitAsync(ct);
-            return (dataDocuments, insertedBinaryRows, reusedBinaryRows);
+            return (dataDocuments, insertedBinaryRows, reusedBinaryRows, enabledStateUpdatedRows);
         }
         catch
         {
@@ -8166,7 +8167,12 @@ ORDER BY binary_data_id;";
             : Convert.ToInt64(result);
     }
 
-    private static async Task UpdateWidgetRuntimeBinaryDataEnabledStateAsync(
+    /// <summary>
+    /// Returns the number of binary rows whose enabled state this call changed.
+    /// The <c>is_enabled &lt;&gt; @is_enabled</c> guard keeps a reuse with an
+    /// unchanged state a read, so the import receipt only counts real writes.
+    /// </summary>
+    private static async Task<int> UpdateWidgetRuntimeBinaryDataEnabledStateAsync(
         SqlConnection conn,
         SqlTransaction tx,
         long binaryDataId,
@@ -8183,7 +8189,7 @@ WHERE binary_data_id = @binary_data_id
         await using var cmd = new SqlCommand(sql, conn, tx);
         cmd.Parameters.Add("@binary_data_id", SqlDbType.BigInt).Value = binaryDataId;
         cmd.Parameters.Add("@is_enabled", SqlDbType.Bit).Value = isEnabled;
-        await cmd.ExecuteNonQueryAsync(ct);
+        return Math.Max(0, await cmd.ExecuteNonQueryAsync(ct));
     }
 
     private static async Task<long> InsertWidgetRuntimeBinaryDataAsync(
@@ -8223,6 +8229,8 @@ VALUES
 
         await using var cmd = new SqlCommand(sql, conn, tx);
         AddWidgetRuntimeBinaryIdentityParameters(cmd, binary);
+        cmd.Parameters.Add("@file_name", SqlDbType.NVarChar, 260).Value = binary.FileName;
+        cmd.Parameters.Add("@content_type", SqlDbType.NVarChar, 128).Value = binary.ContentType;
         cmd.Parameters.Add("@data_value", SqlDbType.VarBinary, -1).Value = binary.Data;
         cmd.Parameters.Add("@is_enabled", SqlDbType.Bit).Value = binary.IsEnabled;
         return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct));

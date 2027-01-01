@@ -20,8 +20,12 @@ public sealed partial class OmpHostArtifactRepository
     /// import stored is closed. Keyless skips are grouped by source and close only after
     /// that source imports without any skips. Without the maintenance schema this is a
     /// no-op, so the widget import itself never depends on it.
+    /// Returns the number of finding rows the import changed, so the caller can mark
+    /// the import as having written. A negative <c>ExecuteNonQueryAsync</c> result only
+    /// occurs when the batch short-circuited on the missing-table guard above without
+    /// running any data change, so it counts as zero rows.
     /// </summary>
-    public async Task RecordDashboardWidgetImportFindingsAsync(
+    public async Task<int> RecordDashboardWidgetImportFindingsAsync(
         IReadOnlyCollection<string> importedWidgetKeys,
         IReadOnlyCollection<PortableDashboardWidgetSkip> skippedWidgets,
         string sourceName,
@@ -80,6 +84,7 @@ WHEN NOT MATCHED THEN
 
         try
         {
+            var affectedRows = 0;
             if (importedWidgetKeys.Count > 0 || skippedWidgets.Count == 0)
             {
                 await using var cmd = new SqlCommand(resolveSql, conn, tx);
@@ -90,7 +95,7 @@ WHEN NOT MATCHED THEN
                 Add(cmd, "@openStatus", SqlDbType.TinyInt, MaintenanceFindingStatuses.Open);
                 Add(cmd, "@failedStatus", SqlDbType.TinyInt, MaintenanceFindingStatuses.Failed);
                 Add(cmd, "@cleanedStatus", SqlDbType.TinyInt, MaintenanceFindingStatuses.Cleaned);
-                await cmd.ExecuteNonQueryAsync(ct);
+                affectedRows += Math.Max(0, await cmd.ExecuteNonQueryAsync(ct));
             }
 
             foreach (var skips in skippedWidgets.GroupBy(skip => skip.WidgetKey?.Trim() ?? string.Empty, StringComparer.OrdinalIgnoreCase))
@@ -112,10 +117,11 @@ WHEN NOT MATCHED THEN
                 Add(cmd, "@safetyNotes", SqlDbType.NVarChar, -1, $"Source file: {sourceName}. No stored widget was changed.");
                 Add(cmd, "@openStatus", SqlDbType.TinyInt, MaintenanceFindingStatuses.Open);
                 Add(cmd, "@ignoredStatus", SqlDbType.TinyInt, MaintenanceFindingStatuses.Ignored);
-                await cmd.ExecuteNonQueryAsync(ct);
+                affectedRows += Math.Max(0, await cmd.ExecuteNonQueryAsync(ct));
             }
 
             await tx.CommitAsync(ct);
+            return affectedRows;
         }
         catch
         {

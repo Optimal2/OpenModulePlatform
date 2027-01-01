@@ -241,13 +241,13 @@ internal interface IArtifactZipImportRepository
         PortableDashboardWidgetPackage input,
         CancellationToken ct);
 
-    Task RecordDashboardWidgetImportFindingsAsync(
+    Task<int> RecordDashboardWidgetImportFindingsAsync(
         IReadOnlyCollection<string> importedWidgetKeys,
         IReadOnlyCollection<PortableDashboardWidgetSkip> skippedWidgets,
         string sourceName,
         CancellationToken ct);
 
-    Task<(int DataDocumentCount, int InsertedBinaryDataCount, int ReusedBinaryDataCount)> SaveImportedWidgetRuntimeDataAsync(
+    Task<(int DataDocumentCount, int InsertedBinaryDataCount, int ReusedBinaryDataCount, int EnabledStateUpdatedCount)> SaveImportedWidgetRuntimeDataAsync(
         PortableWidgetRuntimeDataPackage input,
         CancellationToken ct);
 

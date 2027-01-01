@@ -914,6 +914,48 @@ CREATE TABLE omp_portal.widget_permissions
 );");
     }
 
+    /// <summary>
+    /// Creates the Portal widget runtime-data tables in the shape the HostAgent
+    /// widget-data import probes for, without the production omp.users foreign
+    /// key (the import always stores NULL there). Call
+    /// <see cref="CreateDashboardWidgetTables" /> first for the schema and the
+    /// referenced widgets table.
+    /// </summary>
+    public void CreateWidgetRuntimeDataTables()
+    {
+        Execute(@"
+CREATE TABLE omp_portal.widget_data
+(
+    widget_id int NOT NULL,
+    data_key nvarchar(128) NOT NULL,
+    json_data nvarchar(max) NOT NULL,
+    updated_at datetime2(3) NOT NULL DEFAULT(SYSUTCDATETIME()),
+
+    CONSTRAINT PK_omp_portal_test_widget_data PRIMARY KEY(widget_id, data_key),
+    CONSTRAINT FK_omp_portal_test_widget_data_widget FOREIGN KEY(widget_id)
+        REFERENCES omp_portal.widgets(widget_id)
+        ON DELETE CASCADE,
+    CONSTRAINT CK_omp_portal_test_widget_data_json CHECK(ISJSON(json_data) = 1)
+);");
+        Execute(@"
+CREATE TABLE omp_portal.widget_binary_data
+(
+    binary_data_id bigint IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    owner_ref nvarchar(128) NOT NULL,
+    file_name nvarchar(260) NOT NULL,
+    content_type nvarchar(128) NOT NULL,
+    content_length bigint NOT NULL,
+    content_hash varbinary(32) NOT NULL,
+    data_value varbinary(max) NOT NULL,
+    is_enabled bit NOT NULL DEFAULT(1),
+    created_by_user_id int NULL,
+    created_at datetime2(3) NOT NULL DEFAULT(SYSUTCDATETIME()),
+    updated_at datetime2(3) NOT NULL DEFAULT(SYSUTCDATETIME()),
+
+    CONSTRAINT CK_omp_portal_test_widget_binary_data_length CHECK(content_length >= 0)
+);");
+    }
+
     public void InsertDashboardWidget(
         string widgetKey,
         string title,

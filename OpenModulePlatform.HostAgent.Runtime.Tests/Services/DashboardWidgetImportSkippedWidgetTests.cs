@@ -135,12 +135,85 @@ public sealed class DashboardWidgetImportSkippedWidgetTests : IDisposable
     [Fact]
     public async Task MultipleKeylessSkips_PreserveEveryReasonInOneSourceFinding()
     {
-        await _repository.RecordDashboardWidgetImportFindingsAsync([], [
+        Assert.Equal(1, await _repository.RecordDashboardWidgetImportFindingsAsync([], [
             new PortableDashboardWidgetSkip("", "first reason"),
-            new PortableDashboardWidgetSkip(" ", "second reason")], "widgets/example.widgets.json", CancellationToken.None);
+            new PortableDashboardWidgetSkip(" ", "second reason")], "widgets/example.widgets.json", CancellationToken.None));
         var finding = Assert.Single(_database.GetMaintenanceFindings());
         Assert.Contains("first reason", finding.Detail, StringComparison.Ordinal);
         Assert.Contains("second reason", finding.Detail, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task FindingsWrite_ReturnsChangedRowCount_AndZeroWhenNothingChanged()
+    {
+        // A2: the findings write reports how many rows it changed, so the import
+        // marks a write only when it changed something.
+        var changed = await _repository.RecordDashboardWidgetImportFindingsAsync(
+            ["example:valid"],
+            [new PortableDashboardWidgetSkip("example:future", "unsupported widgetType")],
+            "widgets/example.widgets.json",
+            CancellationToken.None);
+        Assert.Equal(1, changed);
+
+        // A skip-free re-import closes the open finding: also a change.
+        var closed = await _repository.RecordDashboardWidgetImportFindingsAsync(
+            ["example:valid", "example:future"],
+            [],
+            "widgets/example.widgets.json",
+            CancellationToken.None);
+        Assert.Equal(1, closed);
+
+        // Now nothing is left to change.
+        var unchanged = await _repository.RecordDashboardWidgetImportFindingsAsync(
+            ["example:valid", "example:future"],
+            [],
+            "widgets/example.widgets.json",
+            CancellationToken.None);
+        Assert.Equal(0, unchanged);
+    }
+
+    [Fact]
+    public async Task FindingsWrite_WithoutMaintenanceSchema_ReturnsZero()
+    {
+        // A2: without omp.MaintenanceFindings the batches short-circuit before any
+        // data change and ExecuteNonQueryAsync reports -1, which must count as zero.
+        using var bare = new OmpHostArtifactRepositoryTestDatabase();
+        bare.CreateDashboardWidgetTables();
+        var repository = new OmpHostArtifactRepository(bare.CreateFactory());
+
+        var changed = await repository.RecordDashboardWidgetImportFindingsAsync(
+            [],
+            [new PortableDashboardWidgetSkip("example:future", "unsupported widgetType")],
+            "widgets/example.widgets.json",
+            CancellationToken.None);
+
+        Assert.Equal(0, changed);
+    }
+
+    [Fact]
+    public async Task ReimportedSkips_TouchFindings_SoTrackerMarksWrite()
+    {
+        // A2: re-importing an identical widget file stores nothing, but the findings
+        // upsert still touches the open finding: that write must mark the import.
+        await ImportAsync(MixedDocument(futureWidgetType: "future-widget"));
+
+        var tracker = new ArtifactZipImportService.ImportWriteTracker();
+        var result = await ImportAsync(MixedDocument(futureWidgetType: "future-widget"), tracker: tracker);
+
+        Assert.Equal("Skipped", result.Status);
+        Assert.True(tracker.WroteSomething, "The findings upsert changed a row and must mark the import.");
+    }
+
+    [Fact]
+    public async Task CleanReimport_ChangesNothing_SoTrackerStaysUnmarked()
+    {
+        await ImportAsync(MixedDocument(futureWidgetType: "portal"));
+
+        var tracker = new ArtifactZipImportService.ImportWriteTracker();
+        var result = await ImportAsync(MixedDocument(futureWidgetType: "portal"), tracker: tracker);
+
+        Assert.Equal("Skipped", result.Status);
+        Assert.False(tracker.WroteSomething, "An identical clean re-import changes nothing and must not mark the import.");
     }
 
     [Fact]
@@ -157,7 +230,10 @@ public sealed class DashboardWidgetImportSkippedWidgetTests : IDisposable
     }
 
     private async Task<ArtifactZipImportService.UniversalHostAgentImportItemResult> ImportAsync(
-        string json, string sourcePath = "widgets/example.widgets.json", string? packageIdentity = null)
+        string json,
+        string sourcePath = "widgets/example.widgets.json",
+        string? packageIdentity = null,
+        ArtifactZipImportService.ImportWriteTracker? tracker = null)
     {
         var path = Path.Combine(_tempDirectory, $"{Guid.NewGuid():N}.widgets.json");
         await File.WriteAllTextAsync(path, json);
@@ -168,7 +244,7 @@ public sealed class DashboardWidgetImportSkippedWidgetTests : IDisposable
                 path,
                 "example.widgets.json",
                 "1.0.0"),
-            CancellationToken.None, packageIdentity);
+            CancellationToken.None, packageIdentity, tracker);
     }
 
     private static string MixedDocument(string futureWidgetType)

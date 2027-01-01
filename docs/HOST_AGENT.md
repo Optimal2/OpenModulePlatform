@@ -1061,6 +1061,8 @@ propagates). `Block` moves the package to `failed\` with every reason in the
 `.error.txt` and writes nothing — no database rows, no artifact store content.
 An unknown value (including a numeric string or an empty value) refuses startup
 in settings validation, which names the setting and the allowed values.
+`Warn` and `Block` unpack and hash every artifact package one extra time per
+import, which takes time for packages of several GB; `Off` avoids it.
 
 Back up before importing; see [Back up before an import](#back-up-before-an-import).
 
@@ -1075,7 +1077,8 @@ values are null when the pointer was empty). It holds identifiers, versions and
 statuses only: no database access details and no configuration content. A
 package that wrote nothing gets no receipt. A write counts even when no pointer
 moved: restored store content, a desired-state-only change (prefix, install
-root or `IsEnabled` without a pointer move), and a partial write before a later
+root or `IsEnabled` without a pointer move), added Portal home entries, widget
+maintenance findings, carried configuration rows, and a partial write before a later
 failure (a registration or definition SQL that throws after earlier batches
 committed) still leave a receipt. A receipt that cannot be written is
 logged and never changes the import outcome. Receipts prune with their package
