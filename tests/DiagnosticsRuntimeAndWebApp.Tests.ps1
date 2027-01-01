@@ -135,9 +135,9 @@ Describe 'HostAgent runtime identity diagnostics' {
         }
 
         It 'lets a process with much console output finish and returns all of it' {
-            # 30 s is about a hundred times the slowest drained run measured
-            # for this workload; a run that stops draining blocks on the full
-            # pipe and hits the timeout instead.
+            # 30 s is about fifteen times the slowest drained run measured
+            # for this workload (up to 2.0 s under load); a run that stops
+            # draining blocks on the full pipe and hits the timeout instead.
             $result = Invoke-HostAgentRunOnce -BasePath $basePath -ServiceName 'sample' -TimeoutSeconds 30
 
             $result.TimedOut | Should -BeFalse

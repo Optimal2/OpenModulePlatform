@@ -55,21 +55,27 @@ Describe 'CMD wrapper process safety' {
         # are bounded: the batch gives up by itself after its tries run out,
         # and the test kills a straggler after its own timeout, so a failure
         # ends the test and leaves no process behind.
+        # The batch and its arguments use relative ASCII names only, resolved
+        # through -WorkingDirectory $TestDrive below: the batch file is
+        # written as ASCII and cmd.exe prints the command line in the OEM
+        # code page, so a TEMP path with a non-ASCII character would come
+        # back corrupted, the gate file would never be found, and the test
+        # would time out.
         [System.IO.File]::WriteAllLines($batchPath, @(
             '@echo off'
             'echo [%cmdcmdline%]'
             ':wait'
-            ('if exist "' + $gatePath + '" exit /b 0')
+            'if exist cmdline-gate.txt exit /b 0'
             'set /a tries+=1'
             'if %tries% GEQ 120 exit /b 1'
             'ping -n 2 127.0.0.1 >nul'
             'goto wait'
         ), [System.Text.Encoding]::ASCII)
-        $cmdArguments = @('/d', '/c', ('call "' + $batchPath + '"'))
+        $cmdArguments = @('/d', '/c', 'call .\print-cmdline.cmd')
         Mock Assert-CmdCommandLineLength { param($CommandLine) $script:measuredCommandLine = $CommandLine }
         . $preflight
         $stdout = Join-Path $TestDrive 'command-line.txt'
-        $process = Start-Process -FilePath $cmdExePath -ArgumentList $cmdArguments -WindowStyle Hidden -RedirectStandardOutput $stdout -PassThru
+        $process = Start-Process -FilePath $cmdExePath -ArgumentList $cmdArguments -WorkingDirectory $TestDrive -WindowStyle Hidden -RedirectStandardOutput $stdout -PassThru
         try {
             # Read the handle while cmd.exe is still waiting for the gate
             # file, then release it and wait for the exit with a timeout.
