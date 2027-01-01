@@ -108,39 +108,45 @@ Describe 'HostAgent runtime identity diagnostics' {
 
     Context 'run-once cycle' {
         BeforeAll {
-            # The function starts the exe directly when it exists. Its arguments
-            # pass through Format-Argument, which here points a copy of cmd.exe
-            # at a loop that prints far more than a pipe buffer holds (about
-            # 32 KB against a ~4 KB buffer, measured): a blocked drain still
-            # hangs it. A dotnet MSBuild project did this before, but dotnet
-            # startup scales from seconds idle to ~50 s on two loaded CPUs and
-            # past the 90 s limit on a contended hub (measured); cmd.exe starts
-            # in milliseconds, so the timeout keeps catching a real hang
-            # instead of a slow tool start.
+            # The function starts the exe directly when it exists. Its
+            # arguments pass through Format-Argument, which here points the
+            # copied findstr.exe at a 105 KB input file: far more than a pipe
+            # buffer holds, so an implementation that stops draining the
+            # output while the process runs blocks it until the timeout.
+            # findstr writes the file in large blocks, so the drain finishes
+            # quickly and the timeout only catches a real hang, even on two
+            # contended CPUs. No shell is copied or renamed; findstr.exe is a
+            # text tool.
+            $script:noisePath = Join-Path $TestDrive 'hostagent-noise.txt'
+            $noiseLines = 1..500 | ForEach-Object { 'line ' + $_ + ' ' + ('x' * 200) }
+            $noiseLines += 'output complete'
+            Set-Content -LiteralPath $script:noisePath -Value $noiseLines -Encoding ASCII
             function Format-Argument {
                 param([string]$Argument)
                 if ($Argument -eq '--run-once') {
-                    return '/d /c for /l %i in (1,1,150) do @echo line %i ' + ('x' * 200) + ' & @echo output complete'
+                    return '"^" "' + $script:noisePath + '"'
                 }
                 return ''
             }
 
             $basePath = Join-Path $TestDrive 'hostagent'
             $null = New-Item -ItemType Directory -Path $basePath -Force
-            Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\cmd.exe') -Destination (Join-Path $basePath 'OpenModulePlatform.HostAgent.WindowsService.exe')
+            Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\findstr.exe') -Destination (Join-Path $basePath 'OpenModulePlatform.HostAgent.WindowsService.exe')
         }
 
         It 'lets a process with much console output finish and returns all of it' {
-            # 240 s is about twice the slowest true drain measured under the
-            # prescribed loaded shape (125 s for the earlier 115 KB workload on
-            # two contended CPUs; the 150-line workload usually drains in well
-            # under a minute but its scheduling tail is load-, not volume-bound).
-            $result = Invoke-HostAgentRunOnce -BasePath $basePath -ServiceName 'sample' -TimeoutSeconds 240
+            # 30 s is about a hundred times the slowest drained run measured
+            # for this workload; a run that stops draining blocks on the full
+            # pipe and hits the timeout instead.
+            $result = Invoke-HostAgentRunOnce -BasePath $basePath -ServiceName 'sample' -TimeoutSeconds 30
 
             $result.TimedOut | Should -BeFalse
             $result.ExitCode | Should -Be 0
-            $result.StandardOutput | Should -Match 'line 1 '
-            $result.StandardOutput | Should -Match 'output complete'
+            $outputLines = @($result.StandardOutput -split "`r?`n" | Where-Object { $_ -ne '' })
+            $outputLines[0] | Should -Match 'line 1 '
+            $outputLines[-2] | Should -Match 'line 500 '
+            $outputLines[-1] | Should -BeExactly 'output complete'
+            ([regex]::Matches($result.StandardOutput, 'output complete')).Count | Should -Be 1
         }
     }
 }

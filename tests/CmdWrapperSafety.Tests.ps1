@@ -44,27 +44,51 @@ Describe 'CMD wrapper process safety' {
 
     It 'measures the actual command line received by cmd.exe' {
         $cmdExePath = Join-Path $env:SystemRoot 'System32\cmd.exe'
-        $cmdArguments = @('/d', '/c', 'echo [%cmdcmdline%]')
+        $gatePath = Join-Path $TestDrive 'cmdline-gate.txt'
+        if (Test-Path -LiteralPath $gatePath) { Remove-Item -LiteralPath $gatePath -Force }
+        $batchPath = Join-Path $TestDrive 'print-cmdline.cmd'
+        # The batch prints the command line cmd.exe received and then waits
+        # for the gate file, so cmd.exe cannot exit before the test has read
+        # the process handle. Windows PowerShell 5.1 reports ExitCode only
+        # for a handle obtained while the process is still running; a handle
+        # read after a fast cmd.exe has exited loses the exit code. Both waits
+        # are bounded: the batch gives up by itself after its tries run out,
+        # and the test kills a straggler after its own timeout, so a failure
+        # ends the test and leaves no process behind.
+        [System.IO.File]::WriteAllLines($batchPath, @(
+            '@echo off'
+            'echo [%cmdcmdline%]'
+            ':wait'
+            ('if exist "' + $gatePath + '" exit /b 0')
+            'set /a tries+=1'
+            'if %tries% GEQ 120 exit /b 1'
+            'ping -n 2 127.0.0.1 >nul'
+            'goto wait'
+        ), [System.Text.Encoding]::ASCII)
+        $cmdArguments = @('/d', '/c', ('call "' + $batchPath + '"'))
         Mock Assert-CmdCommandLineLength { param($CommandLine) $script:measuredCommandLine = $CommandLine }
         . $preflight
         $stdout = Join-Path $TestDrive 'command-line.txt'
         $process = Start-Process -FilePath $cmdExePath -ArgumentList $cmdArguments -WindowStyle Hidden -RedirectStandardOutput $stdout -PassThru
         try {
-            # Windows PowerShell 5.1 reports ExitCode only for a process whose handle was
-            # obtained while it was still running: reading it after -Wait lets a
-            # fast cmd.exe exit first and the property reads back $null (measured
-            # 30/30 when the first handle touch is delayed past the exit, 0/30
-            # when it happens here; same shape as test-cmd-wrappers.ps1 and the
-            # ModuleSqlGuard suite). Cache the handle before waiting so the exit
-            # code survives on both engines.
+            # Read the handle while cmd.exe is still waiting for the gate
+            # file, then release it and wait for the exit with a timeout.
             $null = $process.Handle
-            $process.WaitForExit()
+            Set-Content -LiteralPath $gatePath -Value 'go' -Encoding ASCII
+            $completed = $process.WaitForExit(60000)
+            $completed | Should -BeTrue
             $process.ExitCode | Should -Be 0
         }
-        finally { $process.Dispose() }
-        # Delimit the expansion: echo also prints the trailing space that 5.1
-        # adds to its own invocation, outside the closing bracket. Preserve the
-        # space inside the brackets because it belongs to lpCommandLine.
+        finally {
+            if (-not $process.HasExited) {
+                try { $process.Kill() } catch { $null = $_ }
+            }
+            $process.Dispose()
+        }
+        # Delimit the expansion: the batch echoes the command line inside
+        # brackets, including the trailing space that 5.1 adds to its own
+        # invocation. Preserve the space inside the brackets because it
+        # belongs to lpCommandLine.
         $echoOutput = [System.IO.File]::ReadAllText($stdout).TrimEnd([char[]]" `r`n")
         $echoOutput | Should -BeLike '[[]*]'
         $received = $echoOutput.Substring(1, $echoOutput.Length - 2)
