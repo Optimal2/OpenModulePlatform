@@ -220,6 +220,26 @@ public sealed class UniversalPackageImportOutcomeTests : IDisposable
         Assert.Empty(Directory.GetFiles(_settings.ArtifactZipImport.ResolveProcessedPath(), "*.receipt.json"));
     }
 
+    [Fact]
+    public async Task ReapplyAfterSql_UnexpectedFailure_StillWritesReceipt()
+    {
+        // An exception outside the expected import failures leaves the whole import;
+        // configuration rows may already have been carried in their own commit.
+        _repository.AppliedVersion = "9.0.0";
+        _repository.PendingScripts.Clear();
+        WritePackage();
+        await Scan();
+        Assert.Single(ProcessedFiles());
+        ClearArchives();
+
+        _repository.ReapplyException = new ArgumentException("Simulated unexpected failure after the configuration carry.");
+        WritePackage();
+        await Scan();
+
+        var archived = Assert.Single(FailedFiles(), file => file.EndsWith(".zip", StringComparison.Ordinal));
+        Assert.True(File.Exists(archived + ".receipt.json"), "A failure that may have written must leave a receipt.");
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -243,6 +263,30 @@ public sealed class UniversalPackageImportOutcomeTests : IDisposable
 
         var archived = Assert.Single(ProcessedFiles());
         Assert.True(File.Exists(archived + ".receipt.json"), "Carried configuration rows are a write and must leave a receipt.");
+    }
+
+    [Fact]
+    public async Task RepairSucceeds_ThenLaterCheckThrows_StillWritesReceipt()
+    {
+        // The repair scripts commit on their own. A later check that throws fails the
+        // item, but the executed scripts are still a write.
+        _repository.AppliedVersion = "9.0.0";
+        _repository.PendingScripts.Clear();
+        WritePackage();
+        await Scan();
+        Assert.Single(ProcessedFiles());
+        ClearArchives();
+
+        var checks = 0;
+        _repository.Missing = () => checks++ == 0
+            ? MissingTable
+            : throw new InvalidOperationException("Simulated failure after the committed repair.");
+        WritePackage();
+        await Scan();
+
+        Assert.Equal(2, checks);
+        var archived = Assert.Single(FailedFiles(), file => file.EndsWith(".zip", StringComparison.Ordinal));
+        Assert.True(File.Exists(archived + ".receipt.json"), "An executed repair script is a write and must leave a receipt.");
     }
 
     [Fact]

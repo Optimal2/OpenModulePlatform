@@ -74,6 +74,7 @@ public sealed class DatabaseBackupStatusTests : IDisposable
         var status = await repository.GetLatestFullDatabaseBackupStatusAsync(CancellationToken.None);
 
         Assert.False(status.WasReadable);
+        Assert.Equal(nameof(SqlException), status.ReasonType);
         Assert.Null(status.LatestFinish);
         Assert.Null(status.AgeHours);
     }

@@ -1811,6 +1811,12 @@ public sealed class ArtifactZipImportService
                             "Artifact pointer re-apply failed after module-definition SQL; the definition SQL itself succeeded. Module={ModuleKey}",
                             definitionResult.ModuleKey);
                     }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        // As above, for a failure that ends the whole import.
+                        writeTracker.MarkWrote();
+                        throw;
+                    }
 
                     var status = definitionResult.Applied ? "Applied" : "Stored";
                     var incompleteNote = string.Empty;
@@ -2306,24 +2312,11 @@ public sealed class ArtifactZipImportService
         // schema gaps such as newly introduced columns.
         if (requiresPreApplySqlRepairs)
         {
-            try
-            {
-                preApplySqlRepairs = await _repository.ExecuteImportedModuleDefinitionSqlRepairsAsync(
+            preApplySqlRepairs = await RunMarkedSqlRepairsAsync(
+                writeTracker,
+                () => _repository.ExecuteImportedModuleDefinitionSqlRepairsAsync(
                     saveResult.ModuleDefinitionDocumentId,
-                    cancellationToken);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                // R1: repairs run in committed batches, so a failure after an
-                // identical save may still have written. The mark must survive it.
-                writeTracker.MarkWrote();
-                throw;
-            }
-
-            if (preApplySqlRepairs > 0)
-            {
-                writeTracker.MarkWrote();
-            }
+                    cancellationToken));
         }
 
         var applied = false;
@@ -2386,21 +2379,12 @@ public sealed class ArtifactZipImportService
                 if (missingByScript.Count > 0)
                 {
                     var scriptKeys = missingByScript.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
-                    try
-                    {
-                        healedCount = await _repository.ExecuteImportedModuleDefinitionSqlRepairsAsync(
+                    healedCount = await RunMarkedSqlRepairsAsync(
+                        writeTracker,
+                        () => _repository.ExecuteImportedModuleDefinitionSqlRepairsAsync(
                             context.ModuleDefinitionDocumentId,
                             scriptKeys,
-                            cancellationToken, repairScope.Connection);
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        // R1: repairs run in committed batches, so a failure after an
-                        // identical save may still have written. Mark and rethrow.
-                        writeTracker.MarkWrote();
-                        throw;
-                    }
-
+                            cancellationToken, repairScope.Connection));
                     repairs += healedCount;
                     healedScripts.AddRange(missingByScript.Keys);
                     missingBefore = missingByScript.SelectMany(static item => item.Value).ToArray();
@@ -2423,19 +2407,12 @@ public sealed class ArtifactZipImportService
                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
                 if (pending.Count > 0)
                 {
-                    try
-                    {
-                        repairs += await _repository.ExecuteImportedModuleDefinitionSqlRepairsAsync(
+                    repairs += await RunMarkedSqlRepairsAsync(
+                        writeTracker,
+                        () => _repository.ExecuteImportedModuleDefinitionSqlRepairsAsync(
                             context.ModuleDefinitionDocumentId,
                             pending,
-                            cancellationToken, repairScope.Connection);
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        // R1: as above, a mid-repair failure may still have written.
-                        writeTracker.MarkWrote();
-                        throw;
-                    }
+                            cancellationToken, repairScope.Connection));
                 }
             }
 
@@ -2503,11 +2480,6 @@ public sealed class ArtifactZipImportService
                 definition.ModuleKey, attemptedPortalEntries);
         }
 
-        if (repairs > context.PreApplySqlRepairCount)
-        {
-            writeTracker.MarkWrote();
-        }
-
         var result = new ModuleDefinitionImportResult(
             definition.ModuleKey,
             definition.DefinitionVersion,
@@ -2518,6 +2490,32 @@ public sealed class ArtifactZipImportService
             HealedScripts = healedScripts
         };
         return (result, stillMissing);
+    }
+
+    /// <summary>
+    /// Runs definition SQL repairs and marks the import as having written as soon as they
+    /// return. The repairs run in committed batches, so a failure inside them may also have
+    /// written, and a later check that throws must not hide the scripts already executed.
+    /// </summary>
+    private static async Task<int> RunMarkedSqlRepairsAsync(
+        ImportWriteTracker writeTracker,
+        Func<Task<int>> runRepairs)
+    {
+        try
+        {
+            var executed = await runRepairs();
+            if (executed > 0)
+            {
+                writeTracker.MarkWrote();
+            }
+
+            return executed;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            writeTracker.MarkWrote();
+            throw;
+        }
     }
 
     private async Task<IReadOnlyList<string>> GetMissingRequiredObjectsAsync(

@@ -856,7 +856,8 @@ ORDER BY backup_finish_date DESC;";
         }
         catch (Exception ex) when (ex is SqlException or IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            return new DatabaseBackupStatus(WasReadable: false, LatestFinish: null, AgeHours: null);
+            return new DatabaseBackupStatus(
+                WasReadable: false, LatestFinish: null, AgeHours: null, ReasonType: ex.GetType().Name);
         }
     }
 
